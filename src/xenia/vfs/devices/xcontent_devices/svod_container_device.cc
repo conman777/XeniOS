@@ -8,6 +8,9 @@
  */
 
 #include "xenia/vfs/devices/xcontent_devices/svod_container_device.h"
+
+#include <algorithm>
+
 #include "xenia/base/logging.h"
 #include "xenia/vfs/devices/xcontent_devices/svod_container_entry.h"
 
@@ -22,53 +25,51 @@ SvodContainerDevice::SvodContainerDevice(const std::string_view mount_path,
   SetName("FATX");
 }
 
-SvodContainerDevice::~SvodContainerDevice() {
-  for (auto& file : files_) {
-    fclose(file.second);
-  }
-  files_.clear();
-  files_total_size_ = 0;
-}
+SvodContainerDevice::~SvodContainerDevice() = default;
 
 SvodContainerDevice::Result SvodContainerDevice::LoadHostFiles() {
   std::filesystem::path data_fragment_path = host_path_;
   data_fragment_path += ".data";
-  if (!std::filesystem::exists(data_fragment_path)) {
-    XELOGE("STFS container is multi-file, but path {} does not exist.",
-           data_fragment_path);
+  std::error_code ec;
+  if (!std::filesystem::is_directory(data_fragment_path, ec)) {
+    XELOGE("Cannot open SVOD data directory {}.", data_fragment_path);
     return Result::kFileMismatch;
   }
 
-  // Ensure data fragment files are sorted
-  auto fragment_files = filesystem::ListFiles(data_fragment_path);
-  std::sort(fragment_files.begin(), fragment_files.end(),
-            [](filesystem::FileInfo& left, filesystem::FileInfo& right) {
-              return left.name < right.name;
-            });
-
-  if (fragment_files.size() != header_->content_metadata.data_file_count) {
+  // Ignore hidden OS metadata, including Android's .nomedia marker.
+  auto fragments = filesystem::ListFiles(data_fragment_path);
+  fragments.erase(std::remove_if(fragments.begin(), fragments.end(),
+                                 [](const auto& fragment) {
+                                   return !fragment.name.empty() &&
+                                          fragment.name.native().front() == '.';
+                                 }),
+                  fragments.end());
+  if (fragments.empty() ||
+      fragments.size() != header_->content_metadata.data_file_count) {
     XELOGE("SVOD expecting {} data fragments, but {} are present.",
-           header_->content_metadata.data_file_count.get(),
-           fragment_files.size());
+           header_->content_metadata.data_file_count.get(), fragments.size());
     return Result::kFileMismatch;
   }
+  std::sort(fragments.begin(), fragments.end(),
+            [](const auto& a, const auto& b) { return a.name < b.name; });
 
-  for (size_t i = 0; i < fragment_files.size(); i++) {
-    auto& fragment = fragment_files.at(i);
+  files_.clear();
+  files_.reserve(fragments.size());
+  for (const auto& fragment : fragments) {
+    if (fragment.type != filesystem::FileInfo::Type::kFile ||
+        !fragment.total_size) {
+      return Result::kFileMismatch;
+    }
     auto path = fragment.path / fragment.name;
-    auto file = xe::filesystem::OpenFile(path, "rb");
+    auto file = filesystem::FileHandle::OpenExisting(
+        path, filesystem::FileAccess::kGenericRead);
     if (!file) {
-      XELOGI("Failed to map SVOD file {}.", path);
-      // CloseFiles();
+      XELOGE("Failed to open SVOD fragment {}.", path);
       return Result::kReadError;
     }
-
-    xe::filesystem::Seek(file, 0L, SEEK_END);
-    files_total_size_ += xe::filesystem::Tell(file);
-    // no need to seek back, any reads from this file will seek first anyway
-    files_.emplace(std::make_pair(i, file));
+    files_total_size_ += fragment.total_size;
+    files_.push_back({std::move(file), fragment.total_size});
   }
-  XELOGI("SVOD successfully mapped {} files.", fragment_files.size());
   return Result::kSuccess;
 }
 
@@ -76,13 +77,12 @@ XContentContainerDevice::Result SvodContainerDevice::Read() {
   // SVOD Systems can have different layouts. The root block is
   // denoted by the magic "MICROSOFT*XBOX*MEDIA" and is always in
   // the first "actual" data fragment of the system.
-  auto& svod_header = files_.at(0);
-
+  const auto& svod_header = files_.front();
   size_t magic_offset;
-  SetLayout(svod_header, magic_offset);
-
-  // Parse the root directory
-  xe::filesystem::Seek(svod_header, magic_offset + 0x14, SEEK_SET);
+  auto layout = SetLayout(svod_header, magic_offset);
+  if (layout != Result::kSuccess) {
+    return layout;
+  }
 
   struct {
     uint32_t block;
@@ -92,7 +92,8 @@ XContentContainerDevice::Result SvodContainerDevice::Read() {
   } root_data;
   static_assert_size(root_data, 0x10);
 
-  if (fread(&root_data, sizeof(root_data), 1, svod_header) != 1) {
+  if (!svod_header.ReadExact(magic_offset + 0x14, &root_data,
+                             sizeof(root_data))) {
     XELOGE("ReadSVOD failed to read root block data at 0x{:016X}",
            magic_offset + 0x14);
     return Result::kReadError;
@@ -108,30 +109,28 @@ XContentContainerDevice::Result SvodContainerDevice::Read() {
   root_entry->write_timestamp_ = root_creation_timestamp;
   root_entry_ = std::unique_ptr<Entry>(root_entry);
 
-  // Traverse all child entries
-  return ReadEntry(root_data.block, 0, root_entry);
+  std::unordered_set<uint64_t> seen;
+  return ReadEntry(root_data.block, root_data.size, 0, root_entry, seen, 0);
 }
 
 SvodContainerDevice::Result SvodContainerDevice::ReadEntry(
-    uint32_t block, uint32_t ordinal, SvodContainerEntry* parent) {
-  // For games with a large amount of files, the ordinal offset can overrun
-  // the current block and potentially hit a hash block.
-  size_t ordinal_offset = ordinal * 0x4;
-  size_t block_offset = ordinal_offset / 0x800;
-  size_t true_ordinal_offset = ordinal_offset % 0x800;
-
-  // Calculate the file & address of the block
-  size_t entry_address, entry_file;
-  BlockToOffset(block + block_offset, &entry_address, &entry_file);
-  entry_address += true_ordinal_offset;
-
-  // Read directory entry
-  auto& file = files_.at(entry_file);
-  if (!xe::filesystem::Seek(file, entry_address, SEEK_SET)) {
-    XELOGE("{} Failed: Cannot seek file {} with offset: {} ordinal: {}",
-           __func__, entry_file, entry_address, ordinal);
-    return Result::kReadError;
+    uint32_t block, uint32_t directory_size, uint32_t ordinal,
+    SvodContainerEntry* parent, std::unordered_set<uint64_t>& seen,
+    size_t depth) {
+  // Ordinals are relative to the entire directory, across hash pages.
+  const size_t ordinal_offset = ordinal * 4;
+  const uint64_t logical_offset = uint64_t(block) * 0x800 + ordinal_offset;
+  if (depth >= 128 || ordinal_offset >= directory_size ||
+      !seen.insert(logical_offset).second) {
+    return Result::kDamagedFile;
   }
+  size_t entry_address, entry_file;
+  if (!BlockToOffset(block + ordinal_offset / 0x800, &entry_address,
+                     &entry_file)) {
+    return Result::kDamagedFile;
+  }
+  entry_address += ordinal_offset % 0x800;
+  const auto& file = files_[entry_file];
 
 #pragma pack(push, 1)
   struct {
@@ -145,22 +144,21 @@ SvodContainerDevice::Result SvodContainerDevice::ReadEntry(
   static_assert_size(dir_entry, 0xE);
 #pragma pack(pop)
 
-  if (fread(&dir_entry, sizeof(dir_entry), 1, file) != 1) {
-    XELOGE("ReadEntrySVOD failed to read directory entry at {:016X}",
-           entry_address);
-    return Result::kReadError;
+  const size_t remaining = directory_size - ordinal_offset;
+  if (remaining < sizeof(dir_entry) ||
+      !file.ReadExact(entry_address, &dir_entry, sizeof(dir_entry)) ||
+      !dir_entry.name_length ||
+      dir_entry.name_length > remaining - sizeof(dir_entry)) {
+    return Result::kDamagedFile;
   }
 
-  auto name_buffer = std::make_unique<char[]>(dir_entry.name_length);
-  if (fread(name_buffer.get(), 1, dir_entry.name_length, file) !=
-      dir_entry.name_length) {
-    XELOGE("ReadEntrySVOD failed to read directory entry name at {:016X}",
-           entry_address);
+  std::string ansi_name(dir_entry.name_length, '\0');
+  if (!file.ReadExact(entry_address + sizeof(dir_entry), ansi_name.data(),
+                      ansi_name.size())) {
     return Result::kReadError;
   }
 
   // Filename is stored as Windows-1252, convert it to UTF-8.
-  auto ansi_name = std::string(name_buffer.get(), dir_entry.name_length);
   auto name = xe::win1252_to_utf8(ansi_name);
 
   // Fallback to normal name if for whatever reason conversion from 1252 code
@@ -171,15 +169,12 @@ SvodContainerDevice::Result SvodContainerDevice::ReadEntry(
 
   // Read the left node
   if (dir_entry.node_l) {
-    auto node_result = ReadEntry(block, dir_entry.node_l, parent);
+    auto node_result = ReadEntry(block, directory_size, dir_entry.node_l,
+                                 parent, seen, depth + 1);
     if (node_result != Result::kSuccess) {
       return node_result;
     }
   }
-
-  // Read file & address of block's data
-  size_t data_address, data_file;
-  BlockToOffset(dir_entry.data_block, &data_address, &data_file);
 
   // Create the entry
   // NOTE: SVOD entries don't have timestamps for individual files, which can
@@ -198,7 +193,8 @@ SvodContainerDevice::Result SvodContainerDevice::ReadEntry(
 
     if (dir_entry.length) {
       // If length is greater than 0, traverse the directory's children
-      auto directory_result = ReadEntry(dir_entry.data_block, 0, entry.get());
+      auto directory_result = ReadEntry(dir_entry.data_block, dir_entry.length,
+                                        0, entry.get(), seen, depth + 1);
       if (directory_result != Result::kSuccess) {
         return directory_result;
       }
@@ -207,41 +203,36 @@ SvodContainerDevice::Result SvodContainerDevice::ReadEntry(
     // Entry is a file
     entry->attributes_ = kFileAttributeNormal | kFileAttributeReadOnly;
     entry->size_ = dir_entry.length;
-    entry->allocation_size_ = xe::round_up(dir_entry.length, kBlockSize);
-    entry->data_offset_ = data_address;
+    entry->allocation_size_ =
+        xe::round_up(static_cast<size_t>(dir_entry.length), kBlockSize);
+    entry->data_offset_ = 0;
     entry->data_size_ = dir_entry.length;
     entry->block_ = dir_entry.data_block;
     entry->access_timestamp_ = root_entry_->create_timestamp();
     entry->create_timestamp_ = root_entry_->create_timestamp();
     entry->write_timestamp_ = root_entry_->create_timestamp();
 
-    // Fill in all block records, sector by sector.
-    if (entry->attributes() & X_FILE_ATTRIBUTE_NORMAL) {
-      uint32_t block_index = dir_entry.data_block;
-      size_t remaining_size = xe::round_up(dir_entry.length, 0x800);
-
-      size_t last_record = -1;
-      size_t last_offset = -1;
-      while (remaining_size) {
-        constexpr size_t BLOCK_SIZE = 0x800;
-
-        size_t offset, file_index;
-        BlockToOffset(block_index, &offset, &file_index);
-
-        block_index++;
-        remaining_size -= BLOCK_SIZE;
-
-        if (offset - last_offset == BLOCK_SIZE) {
-          // Consecutive, so append to last entry.
-          entry->block_list_[last_record].length += BLOCK_SIZE;
-          last_offset = offset;
-          continue;
-        }
-
-        entry->block_list_.push_back({file_index, offset, BLOCK_SIZE});
-        last_record = entry->block_list_.size() - 1;
-        last_offset = offset;
+    // Merge only physically adjacent sectors of the same fragment.
+    size_t remaining_size = dir_entry.length;
+    size_t block_index = dir_entry.data_block;
+    while (remaining_size) {
+      const size_t length = std::min<size_t>(remaining_size, 0x800);
+      size_t offset, file_index;
+      if (!BlockToOffset(block_index++, &offset, &file_index) ||
+          !files_[file_index].Contains(offset, length)) {
+        return Result::kDamagedFile;
       }
+      auto& records = entry->block_list_;
+      if (!records.empty() && records.back().file == file_index &&
+          records.back().offset + records.back().length == offset) {
+        records.back().length += length;
+      } else {
+        records.push_back({file_index, offset, length});
+      }
+      remaining_size -= length;
+    }
+    if (!entry->block_list_.empty()) {
+      entry->data_offset_ = entry->block_list_.front().offset;
     }
   }
 
@@ -249,7 +240,8 @@ SvodContainerDevice::Result SvodContainerDevice::ReadEntry(
 
   // Read the right node.
   if (dir_entry.node_r) {
-    auto node_result = ReadEntry(block, dir_entry.node_r, parent);
+    auto node_result = ReadEntry(block, directory_size, dir_entry.node_r,
+                                 parent, seen, depth + 1);
     if (node_result != Result::kSuccess) {
       return node_result;
     }
@@ -259,114 +251,47 @@ SvodContainerDevice::Result SvodContainerDevice::ReadEntry(
 }
 
 XContentContainerDevice::Result SvodContainerDevice::SetLayout(
-    FILE* header, size_t& magic_offset) {
-  if (IsEDGFLayout()) {
-    return SetEDGFLayout(header, magic_offset);
-  }
-
-  if (IsXSFLayout(header)) {
-    return SetXSFLayout(header, magic_offset);
-  }
-
-  return SetNormalLayout(header, magic_offset);
-}
-
-XContentContainerDevice::Result SvodContainerDevice::SetEDGFLayout(
-    FILE* header, size_t& magic_offset) {
-  uint8_t magic_buf[20];
-  xe::filesystem::Seek(header, 0x2000, SEEK_SET);
-  if (fread(magic_buf, 1, countof(magic_buf), header) != countof(magic_buf)) {
-    XELOGE("ReadSVOD failed to read SVOD magic at 0x2000");
-    return Result::kReadError;
-  }
-
-  if (std::memcmp(magic_buf, MEDIA_MAGIC, countof(magic_buf)) != 0) {
-    XELOGE("SVOD uses an EGDF layout, but the magic block was not found.");
-    return Result::kFileMismatch;
-  }
-
-  svod_base_offset_ = 0x0000;
-  magic_offset = 0x2000;
-  svod_layout_ = SvodLayoutType::kEnhancedGDF;
-  XELOGI("SVOD uses an EGDF layout. Magic block present at 0x2000.");
-  return Result::kSuccess;
-}
-
-const bool SvodContainerDevice::IsXSFLayout(FILE* header) const {
-  uint8_t magic_buf[20];
-  xe::filesystem::Seek(header, 0x12000, SEEK_SET);
-
-  if (fread(magic_buf, 1, countof(magic_buf), header) != countof(magic_buf)) {
-    XELOGE("ReadSVOD failed to read SVOD magic at 0x12000");
-    return false;
-  }
-
-  return std::memcmp(magic_buf, MEDIA_MAGIC, countof(magic_buf)) == 0;
-}
-
-XContentContainerDevice::Result SvodContainerDevice::SetXSFLayout(
-    FILE* header, size_t& magic_offset) {
-  uint8_t magic_buf[20];
-  const char* XSF_MAGIC = "XSF";
-
-  xe::filesystem::Seek(header, 0x2000, SEEK_SET);
-  if (fread(magic_buf, 1, 3, header) != 3) {
-    XELOGE("ReadSVOD failed to read SVOD XSF magic at 0x2000");
-    return Result::kReadError;
-  }
-
-  svod_base_offset_ = 0x10000;
-  magic_offset = 0x12000;
-
-  if (std::memcmp(magic_buf, XSF_MAGIC, 3) != 0) {
-    svod_layout_ = SvodLayoutType::kUnknown;
-    XELOGI("SVOD appears to use an XSF layout, but no header is present.");
-    XELOGI("SVOD magic block found at 0x12000");
-    return Result::kSuccess;
-  }
-
-  svod_layout_ = SvodLayoutType::kXSF;
-  XELOGI("SVOD uses an XSF layout. Magic block present at 0x12000.");
-  XELOGI("Game was likely converted using a third-party tool.");
-  return Result::kSuccess;
-}
-
-XContentContainerDevice::Result SvodContainerDevice::SetNormalLayout(
-    FILE* header, size_t& magic_offset) {
-  uint8_t magic_buf[20];
-
-  const uint32_t magic_pos =
-      header_->content_metadata.data_file_count == 1 ? 0xD000 : 0x2000;
-  xe::filesystem::Seek(header, magic_pos, SEEK_SET);
-  if (fread(magic_buf, 1, countof(magic_buf), header) != countof(magic_buf)) {
-    XELOGE("ReadSVOD failed to read SVOD magic at 0x{:04X}", magic_pos);
-    return Result::kReadError;
-  }
-
-  if (std::memcmp(magic_buf, MEDIA_MAGIC, 20) != 0) {
-    XELOGE("Could not locate SVOD magic block.");
-    return Result::kReadError;
-  }
-
-  // If the SVOD's magic block is at 0xD000, it most likely means that it
-  // is a single-file system. The STFS Header is 0xB000 bytes and the
-  // remaining 0x2000 is from hash tables. In most cases, these will be
-  // STFS, not SVOD.
-  if (header_->content_metadata.data_file_count == 1) {
+    const SvodFragment& header, size_t& magic_offset) {
+  auto has_magic = [&header](size_t pos) {
+    char magic[sizeof(kMediaMagic) - 1];
+    return header.ReadExact(pos, magic, sizeof(magic)) &&
+           std::memcmp(magic, kMediaMagic, sizeof(magic)) == 0;
+  };
+  svod_base_offset_ = 0;
+  if (header_->content_metadata.volume_descriptor.svod.features.bits
+          .enhanced_gdf_layout) {
+    if (!has_magic(0x2000)) {
+      return Result::kFileMismatch;
+    }
+    magic_offset = 0x2000;
+    svod_layout_ = SvodLayoutType::kEnhancedGDF;
+  } else if (has_magic(0x12000)) {
+    magic_offset = 0x12000;
+    svod_base_offset_ = 0x10000;
+    char xsf[3];
+    if (!header.ReadExact(0x2000, xsf, sizeof(xsf))) {
+      return Result::kReadError;
+    }
+    svod_layout_ = std::memcmp(xsf, "XSF", sizeof(xsf)) == 0
+                       ? SvodLayoutType::kXSF
+                       : SvodLayoutType::kUnknown;
+  } else if (files_.size() == 1 && has_magic(0xD000)) {
+    // A combined header occupies 0xB000 bytes before the two hash pages.
+    magic_offset = 0xD000;
     svod_base_offset_ = 0xB000;
     svod_layout_ = SvodLayoutType::kSingleFile;
-    XELOGI("SVOD is a single file. Magic block present at 0xD000.");
-    magic_offset = 0xD000;
-  } else {
-    svod_base_offset_ = 0x0000;
-    svod_layout_ = SvodLayoutType::kMultipleFiles;
-    XELOGI("SVOD is a multiple files. Magic block present at 0x2000.");
+  } else if (has_magic(0x2000)) {
+    // A small title may also have only one ordinary, separate fragment.
     magic_offset = 0x2000;
+    svod_layout_ = SvodLayoutType::kMultipleFiles;
+  } else {
+    XELOGE("Could not locate SVOD magic block.");
+    return Result::kFileMismatch;
   }
   return Result::kSuccess;
 }
 
-void SvodContainerDevice::BlockToOffset(size_t block, size_t* out_address,
+bool SvodContainerDevice::BlockToOffset(size_t block, size_t* out_address,
                                         size_t* out_file_index) const {
   // SVOD Systems use hash blocks for integrity checks. These hash blocks
   // cause blocks to be discontinuous in memory, and must be accounted for.
@@ -391,12 +316,14 @@ void SvodContainerDevice::BlockToOffset(size_t block, size_t* out_address,
       header_->content_metadata.volume_descriptor.svod.start_data_block();
 
   // Resolve the true block address and file index
-  size_t true_block = block - (BLOCK_OFFSET * 2);
+  // Enhanced layouts add two sectors before applying the block origin.
   if (svod_layout_ == SvodLayoutType::kEnhancedGDF) {
-    // EGDF has an 0x1000 byte offset, which is two blocks
-    true_block += 0x2;
+    block += 2;
   }
-
+  if (block < BLOCK_OFFSET * 2) {
+    return false;
+  }
+  const size_t true_block = block - BLOCK_OFFSET * 2;
   size_t file_block = true_block % BLOCKS_PER_FILE;
   size_t file_index = true_block / BLOCKS_PER_FILE;
   size_t offset = 0;
@@ -423,8 +350,12 @@ void SvodContainerDevice::BlockToOffset(size_t block, size_t* out_address,
     block_address += 0x2000;
   }
 
+  if (file_index >= files_.size()) {
+    return false;
+  }
   *out_address = block_address;
   *out_file_index = file_index;
+  return true;
 }
 
 }  // namespace vfs

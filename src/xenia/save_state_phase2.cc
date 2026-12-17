@@ -369,7 +369,7 @@ SnapshotCodecValidation ValidateCpuSnapshot(const CpuSnapshot& snapshot) {
         (thread.resume_pc & 3) != 0 ||
         (thread.flags & ~kCpuThreadFlagReservationValid) != 0 ||
         thread.xer_ca > 1 || thread.xer_ov > 1 || thread.xer_so > 1 ||
-        thread.vscr_sat > 1 || thread.njm_enabled > 1) {
+        thread.vscr_sat > 1 || thread.njm_enabled > 1 || thread.xer_bc > 127) {
       return CodecError(SnapshotCodecError::kInvalidThread,
                         "CPU snapshot contains invalid thread state.");
     }
@@ -472,7 +472,10 @@ SnapshotCodecValidation EncodeCpuSnapshot(const CpuSnapshot& snapshot,
     writer.WriteLittleEndian(thread.xer_so);
     writer.WriteLittleEndian(thread.vscr_sat);
     writer.WriteLittleEndian(thread.njm_enabled);
-    writer.WriteZeros(3);
+    // The first previously reserved byte is zero in older snapshots.
+    // Keep the record size and all other field offsets unchanged.
+    writer.WriteLittleEndian(thread.xer_bc);
+    writer.WriteZeros(2);
     writer.WriteLittleEndian(uint32_t(thread.stackpoints.size()));
     for (const CpuStackpointSnapshot& stackpoint : thread.stackpoints) {
       writer.WriteLittleEndian(stackpoint.guest_stack_pointer);
@@ -512,7 +515,7 @@ SnapshotCodecValidation DecodeCpuSnapshot(const uint8_t* data, size_t data_size,
   for (uint32_t index = 0; index < thread_count; ++index) {
     CpuThreadSnapshot thread;
     uint32_t reserved = 0;
-    std::array<uint8_t, 3> tail_reserved = {};
+    std::array<uint8_t, 2> tail_reserved = {};
     if (!reader.ReadLittleEndian(&thread.thread_id) ||
         !reader.ReadLittleEndian(&thread.resume_pc) ||
         !reader.ReadLittleEndian(&thread.flags) ||
@@ -569,6 +572,7 @@ SnapshotCodecValidation DecodeCpuSnapshot(const uint8_t* data, size_t data_size,
         !reader.ReadLittleEndian(&thread.xer_so) ||
         !reader.ReadLittleEndian(&thread.vscr_sat) ||
         !reader.ReadLittleEndian(&thread.njm_enabled) ||
+        !reader.ReadLittleEndian(&thread.xer_bc) ||
         !reader.ReadBytes(tail_reserved.data(), tail_reserved.size())) {
       return CodecError(SnapshotCodecError::kTruncated,
                         "CPU tail state is truncated.");

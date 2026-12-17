@@ -19,3 +19,12 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# Keep all native methods and Java classes/callbacks invoked from JNI.
+-keepclasseswithmembernames,includedescriptorclasses class * {
+    native <methods>;
+}
+-keep class jp.xenios.XeniosRuntimeException { *; }
+-keep class jp.xenios.emulator.WindowedAppActivity {
+    protected void postInvalidateWindowSurface();
+}

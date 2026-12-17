@@ -9,6 +9,8 @@
 
 #include "xenia/kernel/xthread.h"
 
+#include <atomic>
+
 #include "xenia/base/byte_stream.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/platform.h"
@@ -53,7 +55,7 @@ size_t GuestHostThreadStackSize() {
 }
 }  // namespace
 
-uint32_t next_xthread_id_ = 0;
+static std::atomic<uint32_t> next_xthread_id_{0};
 
 XThread::XThread(KernelState* kernel_state)
     : XObject(kernel_state, kObjectType), guest_thread_(true) {}
@@ -63,7 +65,7 @@ XThread::XThread(KernelState* kernel_state, uint32_t stack_size,
                  uint32_t start_context, uint32_t creation_flags,
                  bool guest_thread, bool main_thread, uint32_t guest_process)
     : XObject(kernel_state, kObjectType, !guest_thread),
-      thread_id_(++next_xthread_id_),
+      thread_id_(next_xthread_id_.fetch_add(1, std::memory_order_relaxed) + 1),
       guest_thread_(guest_thread),
       main_thread_(main_thread) {
   creation_params_.stack_size = stack_size;
@@ -173,12 +175,11 @@ void XThread::set_name(const std::string_view name) {
   }
 }
 
-static uint8_t next_cpu = 0;
 static uint8_t GetFakeCpuNumber(uint8_t proc_mask) {
   // NOTE: proc_mask is logical processors, not physical processors or cores.
   if (!proc_mask) {
-    next_cpu = (next_cpu + 1) % 6;
-    return next_cpu;  // is this reasonable?
+    static std::atomic<uint32_t> next_cpu{0};
+    return uint8_t((next_cpu.fetch_add(1, std::memory_order_relaxed) + 1) % 6);
     // TODO(Triang3l): Does the following apply here?
     // https://docs.microsoft.com/en-us/windows/win32/dxtecharts/coding-for-multiple-cores
     // "On Xbox 360, you must explicitly assign software threads to a particular
@@ -391,9 +392,6 @@ X_STATUS XThread::Create() {
   uint8_t cpu_index = GetFakeCpuNumber(
       static_cast<uint8_t>(creation_params_.creation_flags >> 24));
 
-  // Initialize the KTHREAD object.
-  InitializeGuestObject();
-
   X_KPCR* pcr = memory()->TranslateVirtual<X_KPCR*>(pcr_address_);
 
   pcr->tls_ptr = tls_static_address_;
@@ -405,9 +403,6 @@ X_STATUS XThread::Create() {
   pcr->stack_end_ptr = stack_limit_;
 
   pcr->prcb_data.dpc_active = 0;  // DPC active bool?
-
-  // Always retain when starting - the thread owns itself until exited.
-  RetainHandle();
 
   xe::threading::Thread::CreationParameters params;
 
@@ -448,6 +443,12 @@ X_STATUS XThread::Create() {
         creation_params_.creation_flags, creation_params_.start_address);
     return X_STATUS_NO_MEMORY;
   }
+
+  // The host thread is still suspended. Link the guest thread into the
+  // process and take its running reference only after host creation succeeds.
+  // A failed Create must leave neither a list entry nor a running reference.
+  InitializeGuestObject();
+  RetainHandle();
 
   // Set the thread name based on host ID (for easier debugging).
   if (thread_name_.empty()) {
@@ -720,6 +721,9 @@ bool XThread::SetTLSValue(uint32_t slot, uint32_t value) {
 }
 
 uint32_t XThread::suspend_count() {
+#if XE_PLATFORM_LINUX || XE_PLATFORM_APPLE
+  std::lock_guard lock(suspend_mutex_);
+#endif
   return guest_object<X_KTHREAD>()->suspend_count;
 }
 
@@ -733,9 +737,8 @@ uint32_t XThread::start_address() {
 
 X_STATUS XThread::Resume(uint32_t* out_suspend_count) {
   auto guest_thread = guest_object<X_KTHREAD>();
-  uint32_t unused_host_suspend_count = 0;
-
 #if XE_PLATFORM_WIN32
+  uint32_t unused_host_suspend_count = 0;
   uint8_t previous_suspend_count =
       reinterpret_cast<std::atomic_uint8_t*>(&guest_thread->suspend_count)
           ->fetch_sub(1);
@@ -749,24 +752,23 @@ X_STATUS XThread::Resume(uint32_t* out_suspend_count) {
     return X_STATUS_UNSUCCESSFUL;
   }
 #elif XE_PLATFORM_LINUX || XE_PLATFORM_APPLE
-  // Use mutex to protect suspend_count access and coordinate with SelfSuspend.
-  bool should_resume_host = false;
-  {
-    std::lock_guard<std::mutex> lock(suspend_mutex_);
-    uint8_t previous = guest_thread->suspend_count;
-    if (previous > 0) {
-      guest_thread->suspend_count--;
-    }
-    if (out_suspend_count) {
-      *out_suspend_count = previous;
-    }
-    should_resume_host = (guest_thread->suspend_count == 0);
-    suspend_cv_.notify_all();
+  // A nonzero guest count owns one host pause. Leave any independent
+  // debugger or emulator pause intact, even for redundant resumes.
+  std::lock_guard lock(suspend_mutex_);
+  uint8_t previous = guest_thread->suspend_count;
+  if (out_suspend_count) {
+    *out_suspend_count = previous;
   }
-
-  // Try to resume host thread if fully resumed (for non-self-suspended case).
-  if (should_resume_host) {
-    thread_->Resume(&unused_host_suspend_count);
+  if (!previous) {
+    return X_STATUS_SUCCESS;
+  }
+  if (--guest_thread->suspend_count == 0) {
+    if (!self_suspended_ && (!thread_ || !thread_->Resume())) {
+      guest_thread->suspend_count = previous;
+      return X_STATUS_UNSUCCESSFUL;
+    }
+    self_suspended_ = false;
+    suspend_cv_.notify_all();
   }
   return X_STATUS_SUCCESS;
 #else
@@ -780,6 +782,7 @@ X_STATUS XThread::Suspend(uint32_t* out_suspend_count) {
 
   X_KTHREAD* guest_thread = guest_object<X_KTHREAD>();
 
+#if XE_PLATFORM_WIN32
   uint8_t previous_suspend_count =
       reinterpret_cast<std::atomic_uint8_t*>(&guest_thread->suspend_count)
           ->fetch_add(1);
@@ -800,39 +803,45 @@ X_STATUS XThread::Suspend(uint32_t* out_suspend_count) {
   } else {
     return X_STATUS_UNSUCCESSFUL;
   }
-}
+#elif XE_PLATFORM_LINUX || XE_PLATFORM_APPLE
+  std::unique_lock lock(suspend_mutex_);
+  const uint8_t previous = guest_thread->suspend_count;
+  if (out_suspend_count) {
+    *out_suspend_count = previous;
+  }
+  if (!thread_ || guest_thread->terminated) {
+    return X_STATUS_THREAD_IS_TERMINATING;
+  }
+  if (previous == UINT8_MAX) {
+    return X_STATUS_UNSUCCESSFUL;
+  }
 
-#if XE_PLATFORM_LINUX || XE_PLATFORM_APPLE
-uint32_t XThread::SelfSuspend() {
-  auto guest_thread = guest_object<X_KTHREAD>();
-  std::unique_lock<std::mutex> lock(suspend_mutex_);
-  uint32_t previous = guest_thread->suspend_count;
-  guest_thread->suspend_count++;
-  suspend_cv_.wait(
-      lock, [guest_thread]() { return guest_thread->suspend_count == 0; });
-  return previous;
-}
+  // Serialize the 0 -> 1 transition with Resume. A voluntary suspension
+  // sleeps here so another thread can resume it without sending a signal.
+  const bool self = IsInThread(this);
+  if (!previous) {
+    if (!self && !thread_->Suspend()) {
+      return X_STATUS_UNSUCCESSFUL;
+    }
+    self_suspended_ = self;
+  }
+  ++guest_thread->suspend_count;
+  if (self) {
+    suspend_cv_.wait(lock, [guest_thread] {
+      return guest_thread->suspend_count == 0;
+    });
+  }
+  return X_STATUS_SUCCESS;
+#else
+#error "Unsupported platform"
 #endif
+}
 
 X_STATUS XThread::Delay(uint32_t processor_mode, uint32_t alertable,
                         uint64_t interval) {
   auto wait_admission = kernel_state()->AcquireSaveStateKernelAsyncAdmission(
       save_state::KernelAsyncDomain::kWait);
-  int64_t timeout_ticks = interval;
-  uint32_t timeout_ms;
-  if (timeout_ticks > 0) {
-    // Absolute time, based on January 1, 1601.
-    // TODO(benvanik): convert time to relative time.
-    assert_always();
-    timeout_ms = 0;
-  } else if (timeout_ticks < 0) {
-    // Relative time.
-    timeout_ms = uint32_t(-timeout_ticks / 10000);  // Ticks -> MS
-  } else {
-    timeout_ms = 0;
-  }
-
-  timeout_ms = Clock::ScaleGuestDurationMillis(timeout_ms);
+  const auto timeout = TimeoutDuration(static_cast<int64_t>(interval));
   struct SaveStateDelayScope {
     explicit SaveStateDelayScope(XThread* thread) : thread(thread) {
       if (thread->is_guest_thread()) {
@@ -852,8 +861,7 @@ X_STATUS XThread::Delay(uint32_t processor_mode, uint32_t alertable,
   } save_state_delay_scope(this);
 
   if (alertable) {
-    auto result =
-        xe::threading::AlertableSleep(std::chrono::milliseconds(timeout_ms));
+    auto result = xe::threading::AlertableSleep(timeout);
     switch (result) {
       default:
       case xe::threading::SleepResult::kSuccess:
@@ -862,14 +870,14 @@ X_STATUS XThread::Delay(uint32_t processor_mode, uint32_t alertable,
         return X_STATUS_USER_APC;
     }
   } else {
-    if (timeout_ms == 0) {
+    if (timeout.count() == 0) {
       if (priority_ <= xe::threading::ThreadPriority::kBelowNormal) {
         xe::threading::NanoSleep(100);
       } else {
         xe::threading::MaybeYield();
       }
     } else {
-      xe::threading::Sleep(std::chrono::milliseconds(timeout_ms));
+      xe::threading::Sleep(timeout);
     }
   }
 
@@ -900,7 +908,9 @@ struct ThreadSavedState {
     vec128_t v[128];
     uint32_t cr[8];
     uint32_t fpscr;
-    uint8_t xer_ca;
+    // The low bit stores carry as before. Legacy records have zero in
+    // the seven high bits, now used for the byte count.
+    uint8_t xer_ca_bc;
     uint8_t xer_ov;
     uint8_t xer_so;
     uint8_t vscr_sat;
@@ -972,7 +982,8 @@ bool XThread::Save(ByteStream* stream) {
     state.context.cr[6] = context->cr6.value;
     state.context.cr[7] = context->cr7.value;
     state.context.fpscr = context->fpscr.value;
-    state.context.xer_ca = context->xer_ca;
+    state.context.xer_ca_bc =
+        uint8_t((context->xer_bc << 1) | (context->xer_ca & 1));
     state.context.xer_ov = context->xer_ov;
     state.context.xer_so = context->xer_so;
     state.context.vscr_sat = context->vscr_sat;
@@ -1055,7 +1066,8 @@ object_ref<XThread> XThread::Restore(KernelState* kernel_state,
     context->cr6.value = state.context.cr[6];
     context->cr7.value = state.context.cr[7];
     context->fpscr.value = state.context.fpscr;
-    context->xer_ca = state.context.xer_ca;
+    context->xer_ca = state.context.xer_ca_bc & 1;
+    context->xer_bc = state.context.xer_ca_bc >> 1;
     context->xer_ov = state.context.xer_ov;
     context->xer_so = state.context.xer_so;
     context->vscr_sat = state.context.vscr_sat;

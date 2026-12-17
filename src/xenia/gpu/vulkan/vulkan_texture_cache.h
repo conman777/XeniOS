@@ -11,9 +11,13 @@
 #define XENIA_GPU_VULKAN_VULKAN_TEXTURE_CACHE_H_
 
 #include <array>
+#include <functional>
+#include <map>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include "xenia/base/hash.h"
 #include "xenia/gpu/texture_cache.h"
@@ -149,6 +153,197 @@ class VulkanTextureCache final : public TextureCache {
                                  uint32_t& width_scaled_out,
                                  uint32_t& height_scaled_out,
                                  xenos::TextureFormat& format_out);
+
+  // For vulkan_direct_rt_to_texture_resolve (see VulkanRenderTargetCache): an
+  // unscaled resolve that has just written raw 32bpp or 64bpp texels
+  // (bit-identical to the texels of source_image) to the shared memory as a
+  // tiled 2D texture.
+  // How the resolved data reaches the textures.
+  enum class DirectResolveTransfer : uint32_t {
+    // vkCmdCopyImage - the texture texels are the source texels bit for bit
+    // (raw copy load into the source host format).
+    kImageCopy,
+    // vulkan_direct_rt_to_texture_blit_resolve, a fullscreen draw into the
+    // texture used as a color attachment (the conversion is done by the
+    // fragment shader of the render target cache). The resolve writes the
+    // texels of the UNORM source_format (8 or 10 bits per component, possibly
+    // with red and blue swapped), and the texture loads them with a raw copy
+    // into the same host format.
+    kBlitUNormTexels,
+    // Same, but the resolve converts the source to 16-bit UNORM components
+    // (k_16_16 or k_16_16_16_16), and the texture holds them either as host
+    // UNORM16 (raw copy load) or as float16 (*UNormToFloat load).
+    kBlitUNorm16,
+    // vulkan_direct_rt_to_texture_blit_depth: the resolve copies the 24-bit
+    // depth (kD24S8 UNORM24 or kD24FS8 20e4, the stencil in the low 8 bits) to
+    // a k_24_8 or k_24_8_FLOAT texture, which holds it converted to float32
+    // in VK_FORMAT_R32_SFLOAT by the DepthUnorm / DepthFloat load shader (the
+    // fragment shader writes that float32).
+    kBlitDepth,
+    // vulkan_direct_rt_to_texture_blit_extended: the resolve converts the
+    // source to float16 components (k_16_16_16_16_FLOAT, packed with
+    // pack_half_2x16), and the texture holds them in
+    // VK_FORMAT_R16G16B16A16_SFLOAT loaded with a raw copy (the fragment
+    // shader writes the values already rounded to float16 the same way).
+    kBlitFloat16,
+  };
+  struct DirectResolveDest {
+    // Page-aligned guest address of the destination origin (with no offset of
+    // the resolved area from it).
+    uint32_t base_address;
+    // Tiled row pitch of the destination in texels (a multiple of 32).
+    uint32_t pitch_texels;
+    // Size of the area written from the origin.
+    uint32_t width;
+    uint32_t height;
+    xenos::TextureFormat format;
+    // Endianness the texels were written to the memory with - the texture
+    // must load them with the same swap for the result to be the source bits.
+    xenos::Endian endianness;
+    // Host format of source_image. Its texels must hold exactly the guest
+    // bits; it must be the host format of the texture, loaded with a raw copy
+    // (32bpb or 64bpb). For DirectResolveTransfer::kBlitUNormTexels, the UNORM
+    // format of the texels written by the resolve (may differ from the host
+    // format of the source if the resolve reinterprets its bits). Not used for
+    // DirectResolveTransfer::kBlitUNorm16, kBlitDepth and kBlitFloat16.
+    VkFormat source_format;
+    DirectResolveTransfer transfer;
+  };
+  // What the fragment shader of a direct resolve blit must output for the
+  // texture to contain exactly what loading the resolved memory would give.
+  enum class DirectResolveBlitEncoding : uint32_t {
+    // UNORM attachment holding the guest bits - the normalized value (for
+    // 16-bit, of the integer the resolve would write, n / 65535).
+    kUNorm,
+    // Float16 attachment loaded through R[G[BA]]16UNormToFloat - n / 65535
+    // rounded to float16 the way the load shader rounds it (packHalf2x16).
+    kUNorm16ToHalf,
+  };
+  struct DirectResolveBlitTarget {
+    // Host format of the texture (and of the attachment).
+    VkFormat format;
+    DirectResolveBlitEncoding encoding;
+    // Compatible with the framebuffer, with DONT_CARE loading and the final
+    // layout for sampling.
+    VkRenderPass render_pass;
+    VkFramebuffer framebuffer;
+    uint32_t width;
+    uint32_t height;
+    // The rows of the texture written by the resolve - all of them (0 and the
+    // height) normally. With partial coverage
+    // (vulkan_direct_rt_to_texture_blit_extended), only these rows must be
+    // drawn (the render area and the scissor), the source rows for them
+    // starting from the source origin (the row row_first of the texture is
+    // the first row of the resolved area), and the render pass loads and
+    // preserves the rest of the texture.
+    uint32_t row_first;
+    uint32_t row_count;
+    uint32_t col_count;
+    // Whether render_pass is the variant loading and preserving the texture
+    // (not compatible with the normal one - pipelines must be created for it
+    // separately).
+    bool preserve;
+  };
+  // Why the textures at the destination base page were not updated (for the
+  // miss diagnostics), the first candidate's reason.
+  enum class DirectResolveTextureReject : uint32_t {
+    kNone,
+    kNoCandidate,
+    kKey,         // Dimension, tiling, mips, signedness, 3D tiling.
+    kFormat,      // Different guest format or endianness.
+    kSize,        // Not fully covered by the resolved area.
+    kLayout,      // Packed mip tail or a different row pitch.
+    kHostFormat,  // Not a raw load into a host format of the same size.
+    kAndroid,     // Android Halo load override.
+    // Partially covered, but not up to date before the resolve (the rows not
+    // written by the resolve can't be preserved).
+    kNotUpToDate,
+  };
+  // vulkan_direct_rt_to_texture_blit_extended, partial coverage: a resolve may
+  // write only a part of the rows of a texture (a tile of a frame rendered
+  // with predicated tiling - the destination of the resolve of each tile is
+  // the address of the first row of the tile in the same texture, a whole
+  // number of 32-row macro tile rows from its base). Such a texture can be
+  // updated by a blit of only those rows if the rest of it is up to date,
+  // which is only known before the resolve invalidates the textures in its
+  // range. Must be called for the resolve right before MarkRangeAsResolved if
+  // DirectResolveBlit may be called for it after (the validity is consumed by
+  // DirectResolveBlit, or by the next call of this function).
+  void CaptureDirectResolvePartialValidity(const DirectResolveDest& dest,
+                                           uint32_t source_width_max,
+                                           uint32_t source_height_max);
+  // Gathers (CPU only) the textures that DirectResolveFromImage would update.
+  uint32_t CountDirectResolveTextures(
+      const DirectResolveDest& dest, uint32_t source_width_max,
+      uint32_t source_height_max,
+      DirectResolveTextureReject* reject_out = nullptr);
+  // vulkan_direct_rt_to_texture_resolve_skip_shared_memory skip invariants
+  // checked by the texture cache, CPU only.
+  enum class DirectResolveSkipCheck : uint32_t {
+    kAllowed,
+    // Allowed by vulkan_direct_rt_to_texture_resolve_skip_allow_overlap even
+    // though textures other than the directly updated ones overlap the range.
+    kAllowedWithOverlap,
+    kNoTexture,
+    kBlockedPage,
+    kOverlap,
+    kRingFull,
+  };
+  DirectResolveSkipCheck CheckDirectResolveSkip(const DirectResolveDest& dest,
+                                                uint32_t extent_start,
+                                                uint32_t extent_length,
+                                                uint32_t source_width_max,
+                                                uint32_t source_height_max);
+  // Remembers that the shared memory of [start, start + length) was not
+  // written by the resolve to dest (to the textures directly instead) - a
+  // later texture load from that range counts as a stale load of the base
+  // page and the format of dest, and
+  // vulkan_direct_rt_to_texture_resolve_skip_stale_limit of them block
+  // resolves to that page in that format from skipping.
+  void RecordSkippedResolveMemoryWrite(uint32_t start, uint32_t length,
+                                       const DirectResolveDest& dest);
+  // A resolve has written the shared memory of the range normally - skipped
+  // ranges fully within it are up to date again.
+  void NoteResolveMemoryWritten(uint32_t start, uint32_t length);
+  // Cumulative count of texture loads that hit a skipped range.
+  uint64_t direct_resolve_skip_stale_loads() const {
+    return direct_resolve_skip_stale_loads_;
+  }
+  // Must be called right after the resolve's shared memory write has been
+  // recorded and the destination range has been marked as resolved (which
+  // invalidates the textures there). Copies the source region starting at
+  // (source_x, source_y) into every existing texture that would load exactly
+  // those texels from the destination (2D, tiled, unscaled, a single level,
+  // same base, pitch, format and endianness, fully covered by the written
+  // area, no host-side load overrides), and makes them up to date without
+  // loading from the shared memory. source_width_max / source_height_max
+  // limit the region to the source image. prepare_source is invoked before the
+  // copy if there's anything to copy, and must transition the source to
+  // VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL for transfer reading (the barrier may
+  // be pending). Returns the number of textures updated. copy_failed_out is
+  // set if there were textures to update, but the copy couldn't be done (they
+  // stay outdated and will be loaded from the shared memory as usual).
+  uint32_t DirectResolveFromImage(const DirectResolveDest& dest,
+                                  VkImage source_image, int32_t source_x,
+                                  int32_t source_y, uint32_t source_width_max,
+                                  uint32_t source_height_max,
+                                  const std::function<void()>& prepare_source,
+                                  bool& copy_failed_out);
+  // The DirectResolveTransfer::kBlit* counterpart of DirectResolveFromImage
+  // (same requirements for when it's called, same textures except for the host
+  // format conditions, which are those of dest.transfer). For every texture,
+  // draw is called with the render pass and the framebuffer to draw the
+  // converted source region to (the whole texture must be written, in one
+  // render pass begun and ended by draw, with all pending barriers submitted
+  // before it), and if it returns true, the texture is made up to date and
+  // transitioned to the sampled usage (by the render pass). Returns the number
+  // of textures updated. blit_failed_out is set if any texture couldn't be
+  // updated (it stays outdated and will be loaded from the shared memory).
+  uint32_t DirectResolveBlit(
+      const DirectResolveDest& dest, uint32_t source_width_max,
+      uint32_t source_height_max,
+      const std::function<bool(const DirectResolveBlitTarget&)>& draw,
+      bool& blit_failed_out);
 
   // Scaled resolve buffer management (for use by VulkanRenderTargetCache)
   // Simple non-overlapping buffer (fallback when sparse binding unavailable)
@@ -367,10 +562,29 @@ class VulkanTextureCache final : public TextureCache {
       }
     }
 
+    friend class VulkanTextureCache;
+
     VkImage image_;
     VmaAllocation allocation_;
 
     Usage usage_ = Usage::kUndefined;
+
+    // Whether the texture is in direct_resolve_textures_ of the cache.
+    bool direct_resolve_indexed_ = false;
+
+    // vulkan_direct_rt_to_texture_blit_resolve: whether the image has been
+    // created with the color attachment usage (in the unsigned host format of
+    // the key), and the lazily created single-level 2D attachment view and
+    // framebuffer.
+    bool supports_direct_blit_attachment_ = false;
+    // direct_resolve_partial_serial_ of the cache when the texture was last
+    // found up to date by CaptureDirectResolvePartialValidity.
+    uint64_t direct_resolve_partial_valid_serial_ = 0;
+    VkImageView direct_blit_view_ = VK_NULL_HANDLE;
+    VkFramebuffer direct_blit_framebuffer_ = VK_NULL_HANDLE;
+    // For the render pass preserving the rows not written (partial coverage)
+    // - it's not compatible with the normal one (different dependencies).
+    VkFramebuffer direct_blit_preserve_framebuffer_ = VK_NULL_HANDLE;
 
     std::unordered_map<ViewKey, VkImageView, ViewKey::Hasher> views_;
 
@@ -484,6 +698,105 @@ class VulkanTextureCache final : public TextureCache {
 
   std::array<VulkanTextureBinding, xenos::kTextureFetchConstantCount>
       vulkan_texture_bindings_;
+
+  // Textures (created by CreateTexture, participating in caching) by the base
+  // page, for DirectResolveFromImage (the textures map itself is private to
+  // the common texture cache). Ordered for overlap queries (with the largest
+  // base level span seen, in pages, to bound the lookback).
+  std::multimap<uint32_t, VulkanTexture*> direct_resolve_textures_;
+  uint32_t direct_resolve_max_base_span_pages_ = 0;
+  // Textures with mips stored separately from the base, by the mip page.
+  std::multimap<uint32_t, VulkanTexture*> direct_resolve_mip_textures_;
+  uint32_t direct_resolve_max_mips_span_pages_ = 0;
+  // Whether any texture overlaps [start, end) other than the excluded ones.
+  bool IsAnyOtherTextureInRange(uint32_t start, uint32_t end,
+                                VulkanTexture* const* excluded,
+                                uint32_t excluded_count) const;
+  // Gathers the textures DirectResolveFromImage updates.
+  static constexpr uint32_t kMaxDirectResolveTextures = 8;
+  // The rows of a gathered texture written by the resolve (0 and the height
+  // of the texture unless it's covered partially).
+  struct DirectResolveTextureRows {
+    uint32_t first;
+    uint32_t count;
+    uint32_t col_count;
+  };
+  // If rows_out is null, only the textures covered completely are gathered
+  // (as with partial coverage disabled).
+  uint32_t GatherDirectResolveTextures(
+      const DirectResolveDest& dest, uint32_t source_width_max,
+      uint32_t source_height_max,
+      std::array<VulkanTexture*, kMaxDirectResolveTextures>& textures_out,
+      DirectResolveTextureReject* reject_out,
+      std::array<DirectResolveTextureRows, kMaxDirectResolveTextures>*
+          rows_out = nullptr);
+  // Incremented by CaptureDirectResolvePartialValidity and when its result is
+  // consumed by DirectResolveBlit, so the validity of a texture
+  // (VulkanTexture::direct_resolve_partial_valid_serial_) never outlives the
+  // resolve it was captured for.
+  uint64_t direct_resolve_partial_serial_ = 1;
+  // vulkan_direct_rt_to_texture_blit_resolve: whether the texture can be a
+  // target of a direct resolve blit for dest.transfer (the host format and
+  // the load conversion only - the key conditions are checked by
+  // GatherDirectResolveTextures), and what must be written to it.
+  bool GetDirectResolveBlitEncoding(
+      const VulkanTexture& texture, const DirectResolveDest& dest,
+      DirectResolveBlitEncoding& encoding_out) const;
+  // Whether the host formats of the textures that may be direct resolve blit
+  // targets (and their signed counterparts, for the mutable format images)
+  // can be color attachments on the device, by VkFormat (checked once in
+  // Initialize, false for all other formats).
+  std::unordered_map<uint32_t, bool> direct_blit_color_attachment_formats_;
+  bool IsDirectBlitColorAttachmentFormat(VkFormat format) const {
+    auto it = direct_blit_color_attachment_formats_.find(uint32_t(format));
+    return it != direct_blit_color_attachment_formats_.end() && it->second;
+  }
+  // Whether VkImageViewUsageCreateInfo (Vulkan 1.1) can be used to create a
+  // sampled-only view in a format that can't be a color attachment.
+  bool direct_blit_view_usage_supported_ = false;
+  // Render passes for direct resolve blits by the attachment format
+  // (VK_NULL_HANDLE if failed to create).
+  std::unordered_map<uint32_t, VkRenderPass> direct_blit_render_passes_;
+  // The same for the blits covering a texture partially - loading the
+  // attachment from, and leaving it in, the layout for sampling.
+  std::unordered_map<uint32_t, VkRenderPass>
+      direct_blit_preserve_render_passes_;
+  VkRenderPass GetDirectResolveBlitRenderPass(VkFormat format,
+                                              bool preserve = false);
+  // Checks a texture load against the skipped resolve ranges.
+  void CheckLoadAgainstSkippedResolves(const VulkanTexture& texture,
+                                       bool load_base, bool load_mips);
+
+  // Shared memory ranges whose resolve was done only directly to textures.
+  // block_key identifies the resolve that skipped the write - its destination
+  // base page and guest texture format (GetDirectResolveSkipBlockKey), so a
+  // format that keeps causing stale loads doesn't stop the resolves of the
+  // other formats reusing the same scratch address from skipping.
+  struct SkippedResolveRange {
+    uint32_t start;
+    uint32_t end;
+    uint32_t block_key;
+  };
+  static uint32_t GetDirectResolveSkipBlockKey(const DirectResolveDest& dest) {
+    return (((dest.base_address >> 12) & 0x1FFFF) << 8) |
+           (uint32_t(dest.format) & 0xFF);
+  }
+  static constexpr size_t kMaxSkippedResolveRanges = 64;
+  std::vector<SkippedResolveRange> direct_resolve_skipped_ranges_;
+  // Removes [start, end) from the skipped ranges (splitting a range containing
+  // it in the middle if the second part can still be tracked, otherwise
+  // conservatively keeping that range whole).
+  void SubtractFromSkippedResolveRanges(uint32_t start, uint32_t end);
+  // Resolve destinations (GetDirectResolveSkipBlockKey) that may not be
+  // skipped anymore (texture loads have read their stale memory
+  // vulkan_direct_rt_to_texture_resolve_skip_stale_limit times - one stale
+  // load is expected when a texture is created after the first skipped
+  // resolve to its address with a cold cache, later resolves update it
+  // directly).
+  std::unordered_set<uint32_t> direct_resolve_skip_blocked_keys_;
+  // Stale loads so far by GetDirectResolveSkipBlockKey.
+  std::unordered_map<uint32_t, uint32_t> direct_resolve_skip_stale_counts_;
+  uint64_t direct_resolve_skip_stale_loads_ = 0;
 
   uint32_t sampler_max_count_;
 

@@ -18,6 +18,9 @@ android {
                 arguments 'NDK_APPLICATION_MK:=../../../build/xenia.Application.mk',
                         'PREMAKE_ANDROIDNDK_PLATFORMS:=Android-ARM64',
                         'PREMAKE_ANDROIDNDK_PLATFORMS+=Android-x86_64',
+                        // With r25, increasing common-page-size too leaves
+                        // RELRO holes on 4 KiB devices. Test both page sizes.
+                        'APP_LDFLAGS+=-Wl,-z,max-page-size=16384',
                         // ndk.jobs doesn't work as of Gradle 7.1.0.
                         "-j${Runtime.runtime.availableProcessors()}",
                         // Work around "Bad file descriptor" on Windows on NDK r22+.
@@ -77,6 +80,13 @@ android {
         }
     }
 
+    // adrenotools needs real hook files in ApplicationInfo.nativeLibraryDir.
+    packagingOptions {
+        jniLibs {
+            useLegacyPackaging true
+        }
+    }
+
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_1_8
         targetCompatibility JavaVersion.VERSION_1_8
@@ -88,6 +98,19 @@ android {
         }
     }
 }
+
+// Keep the helper build separate from the hand-maintained ndk-build projects.
+android.sourceSets.main.jniLibs.srcDir("$buildDir/adrenotools/jniLibs")
+tasks.register('buildAdrenotools', Exec) {
+    inputs.dir('../../../third_party/libadrenotools')
+    inputs.file('../../build-adrenotools.ps1')
+    outputs.dir("$buildDir/adrenotools/jniLibs")
+    commandLine 'powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass',
+            '-File', file('../../build-adrenotools.ps1').absolutePath,
+            '-SdkRoot', android.sdkDirectory.absolutePath,
+            '-OutputRoot', file("$buildDir/adrenotools").absolutePath
+}
+tasks.named('preBuild').configure { dependsOn 'buildAdrenotools' }
 
 dependencies {
     implementation 'org.jetbrains:annotations:15.0'

@@ -585,7 +585,8 @@ void SpirvShaderTranslator::CompleteFragmentShaderInMain() {
 
   uint32_t color_targets_written = current_shader().writes_color_targets();
 
-  if ((color_targets_written & 0b1) && !IsExecutionModeEarlyFragmentTests()) {
+  if ((color_targets_written & 0b1) && !IsExecutionModeEarlyFragmentTests() &&
+      !GetSpirvShaderModification().pixel.no_alpha_coverage) {
     spv::Id fsi_sample_mask_in_rt_0_alpha_tests = spv::NoResult;
     spv::Block* block_rt_0_alpha_tests_rt_written_head = nullptr;
     spv::Block* block_rt_0_alpha_tests_rt_written_merge = nullptr;
@@ -924,13 +925,10 @@ void SpirvShaderTranslator::CompleteFragmentShaderInMain() {
             id_vector_temp_.push_back(builder_->makeFloatConstant(float(c + 1)));
           }
           color = builder_->makeCompositeConstant(type_float4_, id_vector_temp_);
-        } else if (source >= 0 && var_main_registers_ != spv::NoResult) {
-          id_vector_temp_.clear();
-          id_vector_temp_.push_back(builder_->makeIntConstant(source));
-          color = builder_->createLoad(
-              builder_->createAccessChain(spv::StorageClassFunction,
-                                          var_main_registers_, id_vector_temp_),
-              spv::NoPrecision);
+        } else if (source >= 0 &&
+                   (var_main_registers_ != spv::NoResult ||
+                    use_scalar_registers_)) {
+          color = LoadRegisterVec4(uint32_t(source));
         } else if (source < 0) {
           id_vector_temp_.clear();
           id_vector_temp_.push_back(const_int_0_);
@@ -974,6 +972,22 @@ void SpirvShaderTranslator::CompleteFragmentShaderInMain() {
                                         uniform_system_constants_,
                                         id_vector_temp_),
             spv::NoPrecision);
+        // With none of the flags that change the color set (such as for
+        // k_8_8_8_8, where the flags are 0), every select below passes the
+        // color through, so skip the work in a uniform branch.
+        spv::Id rt_color_needs_host_clamp = builder_->createBinOp(
+            spv::OpINotEqual, type_bool_,
+            builder_->createBinOp(
+                spv::OpBitwiseAnd, type_uint_, rt_format_flags,
+                builder_->makeUintConstant(uint32_t(
+                    RenderTargetCache::kPSIColorFormatFlag_FixedPointAlpha |
+                    RenderTargetCache::kHostColorFormatFlag_ClampColor |
+                    RenderTargetCache::kHostColorFormatFlag_ScaledUNormColor))),
+            const_uint_0_);
+        spv::Id color_before_host_clamp = color;
+        SpirvBuilder::IfBuilder if_rt_color_needs_host_clamp(
+            rt_color_needs_host_clamp, spv::SelectionControlDontFlattenMask,
+            *builder_);
         spv::Id rt_alpha_is_fixed_point = builder_->createBinOp(
             spv::OpINotEqual, type_bool_,
             builder_->createBinOp(
@@ -1033,9 +1047,16 @@ void SpirvShaderTranslator::CompleteFragmentShaderInMain() {
             const_float3_0_,
             builder_->smearScalar(spv::NoPrecision, color_clamp_max,
                                   type_float3_));
+        // Before SPIR-V 1.4, OpSelect requires a boolean per result lane.
+        auto rgb_condition = [&](spv::Id condition) {
+          return features_.spirv_version >= spv::Spv_1_4
+                     ? condition
+                     : builder_->smearScalar(spv::NoPrecision, condition,
+                                             type_bool3_);
+        };
         color_rgb = builder_->createTriOp(spv::OpSelect, type_float3_,
-                                          rt_clamp_color, color_rgb_clamped,
-                                          color_rgb);
+                                          rgb_condition(rt_clamp_color),
+                                          color_rgb_clamped, color_rgb);
         spv::Id color_rgb_scaled_unorm = builder_->createBinOp(
             spv::OpFMul, type_float3_, color_rgb,
             builder_->smearScalar(spv::NoPrecision,
@@ -1045,9 +1066,10 @@ void SpirvShaderTranslator::CompleteFragmentShaderInMain() {
             spv::OpLogicalAnd, type_bool_, rt_color_is_scaled_unorm,
             builder_->createUnaryOp(spv::OpLogicalNot, type_bool_,
                                     rt_scaled_unorm_source_color));
-        color_rgb = builder_->createTriOp(
-            spv::OpSelect, type_float3_, scale_color_for_scaled_unorm,
-            color_rgb_scaled_unorm, color_rgb);
+        color_rgb =
+            builder_->createTriOp(spv::OpSelect, type_float3_,
+                                  rgb_condition(scale_color_for_scaled_unorm),
+                                  color_rgb_scaled_unorm, color_rgb);
         spv::Id alpha_scaled =
             builder_->createCompositeExtract(color, type_float_, 3);
         spv::Id alpha_unbiased =
@@ -1069,6 +1091,9 @@ void SpirvShaderTranslator::CompleteFragmentShaderInMain() {
         id_vector_temp_.push_back(alpha);
         color = builder_->createCompositeConstruct(type_float4_,
                                                    id_vector_temp_);
+        if_rt_color_needs_host_clamp.makeEndIf();
+        color = if_rt_color_needs_host_clamp.createMergePhi(
+            color, color_before_host_clamp);
       }
 
       if (edram_fragment_shader_interlock_) {
@@ -4152,15 +4177,7 @@ void SpirvShaderTranslator::FSI_AlphaToMask() {
     return;
   }
 
-  // Initialize OMask to full coverage (in case alpha to mask is disabled).
-  // gl_SampleMask is an array, so we need to access element [0].
-  id_vector_temp_.clear();
-  id_vector_temp_.push_back(builder_->makeIntConstant(0));
-  spv::Id sample_mask_element = builder_->createAccessChain(
-      spv::StorageClassOutput, output_fragment_sample_mask_, id_vector_temp_);
-  spv::Id full_coverage = builder_->makeIntConstant(-1);  // All bits set
-  builder_->createStore(full_coverage, sample_mask_element);
-
+  // StartFragmentShaderInMain has already initialized full coverage.
   // Load alpha_to_mask constant and check if enabled.
   id_vector_temp_.clear();
   id_vector_temp_.push_back(

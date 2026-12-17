@@ -34,6 +34,7 @@
 #include "xenia/gpu/spirv_builder.h"
 #include "xenia/gpu/spirv_compatibility.h"
 #include "xenia/gpu/spirv_shader_translator.h"
+#include "xenia/gpu/vulkan/deferred_command_buffer.h"
 #include "xenia/gpu/vulkan/vulkan_command_processor.h"
 #include "xenia/gpu/vulkan/vulkan_shader.h"
 #include "xenia/gpu/vulkan/vulkan_shared_memory.h"
@@ -59,13 +60,13 @@ namespace shaders {
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/placeholder_ps.h"
 }  // namespace shaders
 
-DEFINE_int32(
-    vulkan_pipeline_creation_threads,
 #if XE_PLATFORM_ANDROID
-    1,
+constexpr int32_t kDefaultVulkanPipelineCreationThreads = 1;
 #else
-    -1,
+constexpr int32_t kDefaultVulkanPipelineCreationThreads = -1;
 #endif
+DEFINE_int32(
+    vulkan_pipeline_creation_threads, kDefaultVulkanPipelineCreationThreads,
     "Number of threads used for graphics pipeline creation. -1 to calculate "
     "automatically (75% of logical CPU cores), a positive number to specify "
     "the number of threads explicitly (up to the number of logical CPU cores), "
@@ -113,7 +114,28 @@ DEFINE_uint32(
     "spilling to scratch memory that the driver allocates per pipeline.",
     "Vulkan");
 
+#if XE_PLATFORM_ANDROID
+DEFINE_bool(
+    vulkan_defer_pipeline_warmup, true,
+    "Load stored Vulkan pipelines in small batches during gameplay when "
+    "async shader compilation is enabled. Disable to queue the entire cache "
+    "during startup.",
+    "Vulkan");
+
+static constexpr bool kMemExportRasterizerDiscardDefault = true;
+#else
+static constexpr bool kMemExportRasterizerDiscardDefault = false;
+#endif
+DEFINE_bool(
+    vulkan_memexport_rasterizer_discard, kMemExportRasterizerDiscardDefault,
+    "For memory exporting draws without a pixel shader and with depth and "
+    "stencil disabled (no rasterization output), enable rasterizer discard "
+    "and don't use a geometry shader for primitive type emulation. Not "
+    "applied while a guest occlusion query is active.",
+    "Vulkan");
+
 DECLARE_bool(vulkan_dynamic_rendering);
+DECLARE_bool(halo_android_diagnostics);
 
 namespace xe {
 namespace gpu {
@@ -342,6 +364,12 @@ void VulkanPipelineCache::Shutdown() {
     }
   }
   pipelines_.clear();
+  for (const auto& compute_pair : compute_memexport_pipelines_) {
+    if (compute_pair.second.pipeline != VK_NULL_HANDLE) {
+      dfn.vkDestroyPipeline(device, compute_pair.second.pipeline, nullptr);
+    }
+  }
+  compute_memexport_pipelines_.clear();
 
   // Destroy the pipeline cache.
   if (vk_pipeline_cache_ != VK_NULL_HANDLE) {
@@ -436,6 +464,36 @@ VulkanPipelineCache::GetCurrentVertexShaderModification(
           host_vertex_shader_type));
 
   modification.vertex.interpolator_mask = interpolator_mask;
+#if XE_PLATFORM_ANDROID
+  uint32_t common_endian = 0;
+  bool mixed_endian = false;
+  const auto& fetches = shader.constant_register_map().vertex_fetch_bitmap;
+  for (uint32_t group = 0; group < xe::countof(fetches) && !mixed_endian;
+       ++group) {
+    uint32_t bits = fetches[group], index;
+    while (xe::bit_scan_forward(bits, &index)) {
+      bits = xe::clear_lowest_bit(bits);
+      uint32_t endian =
+          1 + uint32_t(regs.GetVertexFetch(group * 32 + index).endian);
+      if (common_endian && common_endian != endian) {
+        mixed_endian = true;
+        break;
+      }
+      common_endian = endian;
+    }
+  }
+  modification.vertex.common_fetch_endian = mixed_endian ? 0 : common_endian;
+#endif
+
+  // User clip planes and rasterizer outputs are unused for compute memexport.
+  if (host_vertex_shader_type ==
+      Shader::HostVertexShaderType::kMemExportCompute) {
+    modification.vertex.interpolator_mask = 0;
+    modification.vertex.user_clip_plane_count = 0;
+    modification.vertex.user_clip_plane_cull = 0;
+    modification.vertex.output_point_parameters = 0;
+    return modification;
+  }
 
   // User clip planes.
   auto pa_cl_clip_cntl = regs.Get<reg::PA_CL_CLIP_CNTL>();
@@ -495,10 +553,18 @@ VulkanPipelineCache::GetCurrentPixelShaderModification(
       RenderTargetCache::Path::kHostRenderTargets) {
     using DepthStencilMode =
         SpirvShaderTranslator::Modification::DepthStencilMode;
+    const auto coverage_control = regs.Get<reg::RB_COLORCONTROL>();
+    const bool alpha_coverage =
+        draw_util::DoesCoverageDependOnAlpha(coverage_control);
+#if XE_PLATFORM_ANDROID
+    // An alpha test may discard pixels without ever writing a sample mask.
+    // Keep a single key when both features are disabled.
+    modification.pixel.no_alpha_coverage = !alpha_coverage;
+    modification.pixel.no_alpha_to_mask =
+        alpha_coverage && !coverage_control.alpha_to_mask_enable;
+#endif
     if (shader.implicit_early_z_write_allowed() &&
-        (!shader.writes_color_target(0) ||
-         !draw_util::DoesCoverageDependOnAlpha(
-             regs.Get<reg::RB_COLORCONTROL>()))) {
+        (!shader.writes_color_target(0) || !alpha_coverage)) {
       modification.pixel.depth_stencil_mode = DepthStencilMode::kEarlyHint;
     } else {
       modification.pixel.depth_stencil_mode = DepthStencilMode::kNoModifiers;
@@ -588,7 +654,8 @@ void VulkanPipelineCache::TryRecoverUnqueuedPipeline(
     VulkanShader::VulkanTranslation* vertex_shader,
     VulkanShader::VulkanTranslation* pixel_shader,
     uint32_t normalized_color_mask,
-    VulkanRenderTargetCache::RenderPassKey render_pass_key) {
+    VulkanRenderTargetCache::RenderPassKey render_pass_key,
+    bool storage_warmup) {
   Pipeline& pipeline = pipeline_pair.second;
   if (pipeline.pipeline.load(std::memory_order_acquire) != VK_NULL_HANDLE ||
       pipeline.creation_queued.load(std::memory_order_acquire) ||
@@ -633,7 +700,7 @@ void VulkanPipelineCache::TryRecoverUnqueuedPipeline(
       return;
     }
   }
-  if (pixel_shader) {
+  if (pixel_shader && !storage_warmup) {
     arguments.priority = pipeline_util::CalculatePipelinePriority(
         pipeline_util::GetBoundRTMaskFromNormalizedColorMask(
             normalized_color_mask),
@@ -646,7 +713,7 @@ void VulkanPipelineCache::TryRecoverUnqueuedPipeline(
 #endif
   if (use_async) {
     TryEnqueuePipelineCreation(arguments);
-  } else if (!EnsurePipelineCreated(arguments)) {
+  } else if (!storage_warmup && !EnsurePipelineCreated(arguments)) {
     pipeline.creation_failed.store(true, std::memory_order_release);
   }
 }
@@ -676,6 +743,8 @@ bool VulkanPipelineCache::TryEnqueuePipelineCreation(
   // finishes the request clears it, preventing duplicate in-flight compiles.
   pipeline.creation_queued.store(true, std::memory_order_release);
   creation_queue_.push(creation_arguments);
+  creation_queue_size_.store(creation_queue_.size(),
+                             std::memory_order_release);
   lock.unlock();
   creation_request_cond_.notify_one();
   return true;
@@ -829,8 +898,9 @@ bool VulkanPipelineCache::ConfigurePipeline(
       post_restore_sync_active_.load(std::memory_order_acquire);
 #endif
   bool use_async = !post_restore_sync && cvars::async_shader_compilation &&
-                   !creation_threads_.empty() && pixel_shader &&
-                   placeholder_pixel_shader_ != VK_NULL_HANDLE;
+                   !creation_threads_.empty() &&
+                   (!pixel_shader ||
+                    placeholder_pixel_shader_ != VK_NULL_HANDLE);
 
   if (use_async) {
     PipelineCreationArguments arguments = {};
@@ -842,11 +912,15 @@ bool VulkanPipelineCache::ConfigurePipeline(
     arguments.tessellation_control_shader = tessellation_control_shader;
     arguments.render_pass = render_pass;
     arguments.render_pass_key = render_pass_key;
-    arguments.priority = pipeline_util::CalculatePipelinePriority(
-        pipeline_util::GetBoundRTMaskFromNormalizedColorMask(
-            normalized_color_mask),
-        pixel_shader->shader().writes_color_targets(),
-        pixel_shader->shader().writes_depth());
+    if (pixel_shader) {
+      arguments.priority = pipeline_util::CalculatePipelinePriority(
+          pipeline_util::GetBoundRTMaskFromNormalizedColorMask(
+              normalized_color_mask),
+          pixel_shader->shader().writes_color_targets(),
+          pixel_shader->shader().writes_depth());
+    } else {
+      arguments.priority = 1;
+    }
     TryEnqueuePipelineCreation(arguments);
   }
 
@@ -902,6 +976,11 @@ size_t VulkanPipelineCache::deferred_pipeline_count() {
 }
 
 void VulkanPipelineCache::EndSubmission() {
+#if XE_PLATFORM_ANDROID
+  if (!storage_warmup_.empty()) {
+    ProcessStoredPipelineWarmup();
+  }
+#endif
   if (shader_storage_file_flush_needed_ ||
       pipeline_storage_file_flush_needed_) {
     storage_writer_.RequestFlush(shader_storage_file_flush_needed_,
@@ -919,6 +998,50 @@ void VulkanPipelineCache::EndSubmission() {
 
   ProcessDeferredDestructions();
 }
+
+#if XE_PLATFORM_ANDROID
+void VulkanPipelineCache::ProcessStoredPipelineWarmup() {
+  // Leave room in the 16-entry queue for draws and stay below the Android
+  // backlog throttle. Limit CPU work even if the worker drains immediately.
+  constexpr size_t kWarmupBatch = 4;
+  if (post_restore_sync_active_.load(std::memory_order_acquire)) {
+    return;
+  }
+  for (size_t i = 0; i < kWarmupBatch && !storage_warmup_.empty(); ++i) {
+    if (creation_queue_size_.load(std::memory_order_acquire) >= kWarmupBatch) {
+      return;
+    }
+    auto pipeline = pipelines_.find(storage_warmup_.front());
+    storage_warmup_.pop_front();
+    // A draw may already have requested the pipeline, or a trim removed it.
+    if (pipeline == pipelines_.end() || pipeline->second.last_used_sequence) {
+      continue;
+    }
+    const auto& description = pipeline->first;
+    auto translation =
+        [this](uint64_t hash,
+               uint64_t modification) -> VulkanShader::VulkanTranslation* {
+      auto shader = shaders_.find(hash);
+      if (shader == shaders_.end()) {
+        return nullptr;
+      }
+      auto* result = static_cast<VulkanShader::VulkanTranslation*>(
+          shader->second->GetTranslation(modification));
+      return result && result->is_valid() ? result : nullptr;
+    };
+    auto* vs = translation(description.vertex_shader_hash,
+                           description.vertex_shader_modification);
+    auto* ps = description.pixel_shader_hash
+                   ? translation(description.pixel_shader_hash,
+                                 description.pixel_shader_modification)
+                   : nullptr;
+    if (vs && (ps || !description.pixel_shader_hash)) {
+      TryRecoverUnqueuedPipeline(*pipeline, vs, ps, 0,
+                                 description.render_pass_key, true);
+    }
+  }
+}
+#endif  // XE_PLATFORM_ANDROID
 
 void VulkanPipelineCache::MaybeSaveVkPipelineCacheInBackground() {
   if (!cvars::vulkan_pipeline_cache_save_interval_s ||
@@ -1031,6 +1154,9 @@ void VulkanPipelineCache::DrainCreationThreads() {
 }
 
 void VulkanPipelineCache::ClearCache() {
+#if XE_PLATFORM_ANDROID
+  storage_warmup_.clear();
+#endif
   // Cache clearing is called only after the GPU queue has been idled. Also
   // drain asynchronous creation so no worker retains a pointer into pipelines_.
   DrainCreationThreads();
@@ -1064,6 +1190,13 @@ void VulkanPipelineCache::ClearCache() {
     }
   }
   pipelines_.clear();
+  for (const auto& compute_pair : compute_memexport_pipelines_) {
+    if (compute_pair.second.pipeline != VK_NULL_HANDLE) {
+      dfn.vkDestroyPipeline(device, compute_pair.second.pipeline, nullptr);
+      ++destroyed_pipeline_count;
+    }
+  }
+  compute_memexport_pipelines_.clear();
 
   if (vk_pipeline_cache_ != VK_NULL_HANDLE) {
     dfn.vkDestroyPipelineCache(device, vk_pipeline_cache_, nullptr);
@@ -1279,6 +1412,10 @@ VulkanPipelineCache::CreationStats VulkanPipelineCache::GetCreationStats() {
     stats.queued = creation_queue_.size();
     stats.busy = creation_threads_busy_.load(std::memory_order_relaxed);
   }
+#if XE_PLATFORM_ANDROID
+  // These descriptions have not been submitted to the bounded worker queue.
+  stats.warmup_remaining = storage_warmup_.size();
+#endif
   {
     std::lock_guard<std::mutex> lock(deferred_destroy_mutex_);
     stats.deferred = deferred_destroy_pipelines_.size();
@@ -1289,9 +1426,10 @@ VulkanPipelineCache::CreationStats VulkanPipelineCache::GetCreationStats() {
 VulkanPipelineCache::CreationStats
 VulkanPipelineCache::GetCreationQueueStats() {
   CreationStats stats;
-  std::lock_guard<std::mutex> lock(creation_request_lock_);
-  stats.queued = creation_queue_.size();
-  stats.busy = creation_threads_busy_.load(std::memory_order_relaxed);
+  // Queued first, then busy: CreationThread increments busy before lowering
+  // the queue size, so a hand-off is never seen as neither.
+  stats.queued = creation_queue_size_.load(std::memory_order_acquire);
+  stats.busy = creation_threads_busy_.load(std::memory_order_acquire);
   return stats;
 }
 
@@ -1359,6 +1497,8 @@ void VulkanPipelineCache::CreationThread() {
       creation_arguments = creation_queue_.top();
       creation_queue_.pop();
       ++creation_threads_busy_;
+      creation_queue_size_.store(creation_queue_.size(),
+                                 std::memory_order_release);
     }
     creation_queue_space_cond_.notify_one();
 
@@ -1462,7 +1602,11 @@ bool VulkanPipelineCache::TranslateAnalyzedShader(
     shader.DumpUcode(cvars::dump_shaders);
   }
 
-  // Set up the texture binding layout.
+  // Storage warmup translates multiple shaders concurrently. The per-shader
+  // guard alone cannot protect a lookup from another shader rehashing the
+  // shared map or reallocating the binding vector. Keep translation and
+  // Vulkan calls outside this short critical section.
+  std::lock_guard<std::mutex> layout_lock(layouts_mutex_);
   if (shader.EnterBindingLayoutUserUIDSetup()) {
     // Obtain the unique IDs of the binding layout if there are any texture
     // bindings, for invalidation in the command processor.
@@ -1687,6 +1831,247 @@ void VulkanPipelineCache::WritePipelineRenderTargetDescription(
   render_target_out.color_write_mask = write_mask;
 }
 
+void VulkanPipelineCache::FillMemExportSpecConstants(
+    const Shader& vertex_shader_ucode, uint32_t& format_spec_out,
+    uint32_t& format_mask_spec_out, uint32_t& flags_spec_out,
+    uint32_t (&stream_format_specs_out)
+        [SpirvShaderTranslator::kMaxMemExportSpecStreams]) const {
+  format_spec_out = 0;
+  format_mask_spec_out = 0;
+  flags_spec_out = 0;
+  for (uint32_t i = 0; i < SpirvShaderTranslator::kMaxMemExportSpecStreams;
+       ++i) {
+    stream_format_specs_out[i] = 0;
+  }
+  if (!SpirvShaderTranslator::IsMemExportSpecializationEnabled()) {
+    return;
+  }
+  const RegisterFile& regs = register_file_;
+  uint32_t float_constants_base = regs.Get<reg::SQ_VS_CONST>().base;
+  uint32_t stream_format_dwords[256];
+  size_t stream_count = 0;
+  uint32_t stream_slot = 0;
+  for (uint32_t constant_index :
+       vertex_shader_ucode.memexport_stream_constants()) {
+    if (stream_count >= xe::countof(stream_format_dwords)) {
+      stream_count = 0;
+      break;
+    }
+    xenos::xe_gpu_memexport_stream_t stream =
+        regs.GetMemExportStream(float_constants_base + constant_index);
+    uint32_t current_stream_slot = stream_slot++;
+    if ((stream.dword_0 >> 30) != 0x1 || (stream.dword_2 >> 23) != 0x96 ||
+        (stream.dword_3 >> 23) != 0x96 || !stream.index_count) {
+      continue;
+    }
+    stream_format_dwords[stream_count++] = stream.dword_2;
+    if (current_stream_slot <
+        SpirvShaderTranslator::kMaxMemExportSpecStreams) {
+      stream_format_specs_out[current_stream_slot] =
+          SpirvShaderTranslator::GetMemExportStreamFormatSpec(stream.dword_2);
+    }
+  }
+  if (!stream_count) {
+    for (uint32_t i = 0; i < SpirvShaderTranslator::kMaxMemExportSpecStreams;
+         ++i) {
+      stream_format_specs_out[i] = 0;
+    }
+  }
+  format_spec_out = SpirvShaderTranslator::GetMemExportFormatSpec(
+      stream_format_dwords, stream_count);
+  SpirvShaderTranslator::GetMemExportFormatMaskSpec(
+      stream_format_dwords, stream_count, format_mask_spec_out, flags_spec_out);
+}
+
+bool VulkanPipelineCache::ConfigureComputeMemExportPipeline(
+    VulkanShader::VulkanTranslation* vertex_shader, VkPipeline* pipeline_out,
+    const PipelineLayoutProvider** pipeline_layout_out) {
+  assert_not_null(vertex_shader);
+  assert_true(vertex_shader->is_translated());
+  if (!vertex_shader->is_valid() ||
+      vertex_shader->shader_module() == VK_NULL_HANDLE) {
+    return false;
+  }
+
+  const Shader& vertex_shader_ucode = vertex_shader->shader();
+  ComputeMemExportPipelineKey key;
+  key.vertex_shader_hash = vertex_shader_ucode.ucode_data_hash();
+  key.vertex_shader_modification = vertex_shader->modification();
+  FillMemExportSpecConstants(vertex_shader_ucode, key.memexport_format_spec,
+                             key.memexport_format_mask_spec,
+                             key.memexport_flags_spec,
+                             key.memexport_stream_format_specs);
+
+  auto existing_it = compute_memexport_pipelines_.find(key);
+  if (existing_it != compute_memexport_pipelines_.end()) {
+    *pipeline_out = existing_it->second.pipeline;
+    *pipeline_layout_out = existing_it->second.pipeline_layout;
+    return existing_it->second.pipeline != VK_NULL_HANDLE;
+  }
+
+  const auto& vulkan_vs =
+      static_cast<const VulkanShader&>(vertex_shader_ucode);
+  const PipelineLayoutProvider* pipeline_layout =
+      command_processor_.GetPipelineLayout(
+          0, 0, vulkan_vs.GetTextureBindingsAfterTranslation().size(),
+          vulkan_vs.GetSamplerBindingsAfterTranslation().size());
+  if (!pipeline_layout) {
+    return false;
+  }
+
+  static constexpr uint32_t kSpecCountMax =
+      3 + SpirvShaderTranslator::kMaxMemExportSpecStreams;
+  std::array<VkSpecializationMapEntry, kSpecCountMax> spec_entries;
+  std::array<uint32_t, kSpecCountMax> spec_data;
+  uint32_t spec_count = 0;
+  auto add_spec = [&](uint32_t constant_id, uint32_t value) {
+    if (!value) {
+      return;
+    }
+    VkSpecializationMapEntry& entry = spec_entries[spec_count];
+    entry.constantID = constant_id;
+    entry.offset = uint32_t(sizeof(uint32_t) * spec_count);
+    entry.size = sizeof(uint32_t);
+    spec_data[spec_count] = value;
+    ++spec_count;
+  };
+  add_spec(SpirvShaderTranslator::kSpecConstantMemExportFormat,
+           key.memexport_format_spec);
+  for (uint32_t i = 0; i < SpirvShaderTranslator::kMaxMemExportSpecStreams;
+       ++i) {
+    add_spec(SpirvShaderTranslator::kSpecConstantMemExportStreamBase + i,
+             key.memexport_stream_format_specs[i]);
+  }
+  add_spec(SpirvShaderTranslator::kSpecConstantMemExportFormatMask,
+           key.memexport_format_mask_spec);
+  add_spec(SpirvShaderTranslator::kSpecConstantMemExportFlags,
+           key.memexport_flags_spec);
+  VkSpecializationInfo spec_info = {};
+  spec_info.mapEntryCount = spec_count;
+  spec_info.pMapEntries = spec_entries.data();
+  spec_info.dataSize = sizeof(uint32_t) * spec_count;
+  spec_info.pData = spec_data.data();
+
+  const ui::vulkan::VulkanDevice* const vulkan_device =
+      command_processor_.GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+
+  VkPipelineShaderStageRequiredSubgroupSizeCreateInfo required_subgroup_size = {
+      VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
+  const bool use_required_subgroup_size =
+      cvars::vulkan_required_subgroup_size &&
+      vulkan_device->properties().subgroupSizeControl &&
+      cvars::vulkan_required_subgroup_size >=
+          vulkan_device->properties().minSubgroupSize &&
+      cvars::vulkan_required_subgroup_size <=
+          vulkan_device->properties().maxSubgroupSize;
+  required_subgroup_size.requiredSubgroupSize =
+      cvars::vulkan_required_subgroup_size;
+
+  VkComputePipelineCreateInfo create_info = {};
+  create_info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+  const bool log_pipeline_statistics =
+      cvars::vulkan_log_pipeline_statistics &&
+      vulkan_device->properties().pipelineExecutableInfo;
+  if (log_pipeline_statistics) {
+    create_info.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
+  }
+  create_info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+  create_info.stage.pNext =
+      use_required_subgroup_size ? &required_subgroup_size : nullptr;
+  create_info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+  create_info.stage.module = vertex_shader->shader_module();
+  create_info.stage.pName = "main";
+  create_info.stage.pSpecializationInfo = spec_count ? &spec_info : nullptr;
+  create_info.layout = pipeline_layout->GetPipelineLayout();
+
+  VkPipeline pipeline = VK_NULL_HANDLE;
+  VkResult result;
+  {
+    std::unique_lock<std::shared_mutex> driver_lock(pipeline_driver_mutex_);
+    result = dfn.vkCreateComputePipelines(
+        device,
+        cvars::vulkan_driver_pipeline_cache ? vk_pipeline_cache_
+                                            : VK_NULL_HANDLE,
+        1, &create_info, nullptr, &pipeline);
+  }
+  if (result != VK_SUCCESS || pipeline == VK_NULL_HANDLE) {
+    XELOGE("Failed to create compute memexport pipeline for VS {:016X} ({})",
+           key.vertex_shader_hash, int(result));
+    return false;
+  }
+
+  DeferredCommandBuffer::NameComputePipeline(
+      pipeline, fmt::format("memexport_cs_{:016X}", key.vertex_shader_hash));
+  XELOGI(
+      "Created compute memexport pipeline for VS {:016X} (spec {:08X}, "
+      "mask {:08X}, flags {:08X}, spec_count {})",
+      key.vertex_shader_hash, key.memexport_format_spec,
+      key.memexport_format_mask_spec, key.memexport_flags_spec, spec_count);
+
+  if (log_pipeline_statistics) {
+    auto get_executables = PFN_vkGetPipelineExecutablePropertiesKHR(
+        vulkan_device->vulkan_instance()->functions().vkGetDeviceProcAddr(
+            device, "vkGetPipelineExecutablePropertiesKHR"));
+    auto get_statistics = PFN_vkGetPipelineExecutableStatisticsKHR(
+        vulkan_device->vulkan_instance()->functions().vkGetDeviceProcAddr(
+            device, "vkGetPipelineExecutableStatisticsKHR"));
+    VkPipelineInfoKHR pipeline_info = {VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR};
+    pipeline_info.pipeline = pipeline;
+    uint32_t executable_count = 0;
+    if (get_executables && get_statistics &&
+        get_executables(device, &pipeline_info, &executable_count, nullptr) ==
+            VK_SUCCESS) {
+      std::vector<VkPipelineExecutablePropertiesKHR> executables(
+          executable_count, {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR});
+      get_executables(device, &pipeline_info, &executable_count,
+                      executables.data());
+      for (uint32_t i = 0; i < executable_count; ++i) {
+        VkPipelineExecutableInfoKHR executable_info = {
+            VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR};
+        executable_info.pipeline = pipeline;
+        executable_info.executableIndex = i;
+        uint32_t statistic_count = 0;
+        get_statistics(device, &executable_info, &statistic_count, nullptr);
+        std::vector<VkPipelineExecutableStatisticKHR> statistics(
+            statistic_count,
+            {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR});
+        get_statistics(device, &executable_info, &statistic_count,
+                       statistics.data());
+        std::string line;
+        for (const VkPipelineExecutableStatisticKHR& statistic : statistics) {
+          line += fmt::format(" {}=", statistic.name);
+          switch (statistic.format) {
+            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR:
+              line += std::to_string(statistic.value.b32);
+              break;
+            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR:
+              line += std::to_string(statistic.value.i64);
+              break;
+            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR:
+              line += std::to_string(statistic.value.u64);
+              break;
+            default:
+              line += fmt::format("{:.3f}", statistic.value.f64);
+              break;
+          }
+        }
+        XELOGI("PipelineStats CS {:016X} [{}]{}", key.vertex_shader_hash,
+               executables[i].name, line);
+      }
+    }
+  }
+
+  ComputeMemExportPipeline entry;
+  entry.pipeline = pipeline;
+  entry.pipeline_layout = pipeline_layout;
+  compute_memexport_pipelines_.emplace(key, entry);
+  *pipeline_out = pipeline;
+  *pipeline_layout_out = pipeline_layout;
+  return true;
+}
+
 bool VulkanPipelineCache::GetCurrentStateDescription(
     const VulkanShader::VulkanTranslation* vertex_shader,
     const VulkanShader::VulkanTranslation* pixel_shader,
@@ -1710,8 +2095,71 @@ bool VulkanPipelineCache::GetCurrentStateDescription(
     description_out.pixel_shader_hash =
         pixel_shader->shader().ucode_data_hash();
     description_out.pixel_shader_modification = pixel_shader->modification();
+    // spirv_specialize_texture_sign: only the fetch constants actually sampled
+    // by the pixel shader, so unused fetch constants don't create pipeline
+    // permutations. The same register state is used for the texture bindings
+    // and the swizzled signs system constants of this draw.
+    if (SpirvShaderTranslator::IsTextureSignSpecializationEnabled()) {
+      uint32_t textures_remaining =
+          static_cast<const VulkanShader&>(pixel_shader->shader())
+              .GetUsedTextureMaskAfterTranslation() &
+          ((UINT32_C(1)
+            << SpirvShaderTranslator::kTextureSignStateFetchConstantCount) -
+           1);
+      uint32_t texture_sign_states = 0;
+      uint32_t texture_index;
+      while (xe::bit_scan_forward(textures_remaining, &texture_index)) {
+        textures_remaining = xe::clear_lowest_bit(textures_remaining);
+        texture_sign_states |=
+            uint32_t(SpirvShaderTranslator::GetTextureSignState(
+                regs.GetTextureFetch(texture_index).dword_0 >> 2))
+            << (SpirvShaderTranslator::kTextureSignStateBits * texture_index);
+      }
+      description_out.pixel_texture_sign_states = texture_sign_states;
+    }
   }
   description_out.render_pass_key = render_pass_key;
+
+  const Shader& vertex_shader_ucode = vertex_shader->shader();
+  bool vertex_shader_memexport =
+      vertex_shader_ucode.memexport_eM_written() != 0 &&
+      device_properties.vertexPipelineStoresAndAtomics;
+
+  // spirv_specialize_memexport (not for the tessellation evaluation shader).
+  if (vertex_shader_memexport &&
+      SpirvShaderTranslator::IsMemExportSpecializationEnabled() &&
+      !primitive_processing_result.IsTessellated()) {
+    uint32_t format_spec = 0, format_mask_spec = 0, flags_spec = 0;
+    uint32_t stream_format_specs[SpirvShaderTranslator::kMaxMemExportSpecStreams] =
+        {};
+    FillMemExportSpecConstants(vertex_shader_ucode, format_spec,
+                               format_mask_spec, flags_spec,
+                               stream_format_specs);
+    description_out.vertex_memexport_format_spec = format_spec;
+    description_out.vertex_memexport_format_mask_spec = format_mask_spec;
+    description_out.vertex_memexport_flags_spec = flags_spec;
+    for (uint32_t i = 0; i < SpirvShaderTranslator::kMaxMemExportSpecStreams;
+         ++i) {
+      description_out.vertex_memexport_stream_format_specs[i] =
+          stream_format_specs[i];
+    }
+  }
+
+  // vulkan_memexport_rasterizer_discard: no pixel shader, and either
+  // rasterization is not done at all (the pixel shader is null then) or depth
+  // and stencil are disabled - nothing is rasterized to any render target, so
+  // only the vertex shader's memory export has an effect. Checking the actual
+  // draw state rather than the render pass key, which may be a reused one with
+  // attachments.
+  bool rasterizer_discard =
+      cvars::vulkan_memexport_rasterizer_discard && vertex_shader_memexport &&
+      !pixel_shader && !primitive_processing_result.IsTessellated() &&
+      !guest_occlusion_query_active_ &&
+      (!draw_util::IsRasterizationPotentiallyDone(
+           regs, draw_util::IsPrimitivePolygonal(regs)) ||
+       (!normalized_depth_control.z_enable &&
+        !normalized_depth_control.stencil_enable));
+  description_out.rasterizer_discard = rasterizer_discard ? 1 : 0;
 
   // TODO(Triang3l): Implement primitive types currently using geometry shaders
   // without them.
@@ -1801,6 +2249,10 @@ bool VulkanPipelineCache::GetCurrentStateDescription(
         // TODO(Triang3l): Remaining primitive types.
         return false;
     }
+  }
+  if (rasterizer_discard) {
+    // The geometry shaders only convert primitives for rasterization.
+    geometry_shader = PipelineGeometryShader::kNone;
   }
   description_out.geometry_shader = geometry_shader;
   description_out.primitive_topology = primitive_topology;
@@ -2161,8 +2613,11 @@ VkShaderModule VulkanPipelineCache::GetGeometryShader(GeometryShaderKey key) {
                           int(SpirvShaderTranslator::kDescriptorSetConstants));
     builder.addDecoration(uniform_system_constants, spv::DecorationBinding,
                           int(SpirvShaderTranslator::kConstantBufferSystem));
-    // Generating SPIR-V 1.0, no need to add bindings to the entry point's
-    // interface until SPIR-V 1.4.
+    // SPIR-V 1.4 requires all statically used global variables in the
+    // entry point interface, including uniform buffers.
+    if (spirv_version_ >= spv::Spv_1_4) {
+      main_interface.push_back(uniform_system_constants);
+    }
   }
 
   // Inputs and outputs - matching glslang order, in gl_PerVertex gl_in[],
@@ -3123,6 +3578,60 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
     return false;
   }
 
+  // spirv_specialize_memexport (the constant has the dynamic default when not
+  // specified, and the value is ignored if the shader doesn't use it).
+  // Only the constants with non-zero values in the description are provided
+  // (0 means "not provided" for all of them - the default values in the shader
+  // are the dynamic ones), so pipelines without memory export have no
+  // specialization info at all. The map entries and the data are in the scope
+  // of this function, the same as the vkCreateGraphicsPipelines call.
+  static constexpr uint32_t kVertexSpecializationConstantCountMax =
+      3 + SpirvShaderTranslator::kMaxMemExportSpecStreams;
+  std::array<VkSpecializationMapEntry, kVertexSpecializationConstantCountMax>
+      vertex_specialization_map_entries;
+  std::array<uint32_t, kVertexSpecializationConstantCountMax>
+      vertex_specialization_data;
+  uint32_t vertex_specialization_constant_count = 0;
+  auto add_vertex_specialization_constant = [&](uint32_t constant_id,
+                                                uint32_t value) {
+    if (!value) {
+      return;
+    }
+    assert_true(vertex_specialization_constant_count <
+                kVertexSpecializationConstantCountMax);
+    VkSpecializationMapEntry& map_entry =
+        vertex_specialization_map_entries[vertex_specialization_constant_count];
+    map_entry.constantID = constant_id;
+    map_entry.offset =
+        uint32_t(sizeof(uint32_t) * vertex_specialization_constant_count);
+    map_entry.size = sizeof(uint32_t);
+    vertex_specialization_data[vertex_specialization_constant_count] = value;
+    ++vertex_specialization_constant_count;
+  };
+  add_vertex_specialization_constant(
+      SpirvShaderTranslator::kSpecConstantMemExportFormat,
+      description.vertex_memexport_format_spec);
+  for (uint32_t i = 0; i < SpirvShaderTranslator::kMaxMemExportSpecStreams;
+       ++i) {
+    add_vertex_specialization_constant(
+        SpirvShaderTranslator::kSpecConstantMemExportStreamBase + i,
+        description.vertex_memexport_stream_format_specs[i]);
+  }
+  add_vertex_specialization_constant(
+      SpirvShaderTranslator::kSpecConstantMemExportFormatMask,
+      description.vertex_memexport_format_mask_spec);
+  add_vertex_specialization_constant(
+      SpirvShaderTranslator::kSpecConstantMemExportFlags,
+      description.vertex_memexport_flags_spec);
+  VkSpecializationInfo vertex_specialization_info;
+  vertex_specialization_info.mapEntryCount =
+      vertex_specialization_constant_count;
+  vertex_specialization_info.pMapEntries =
+      vertex_specialization_map_entries.data();
+  vertex_specialization_info.dataSize =
+      sizeof(uint32_t) * vertex_specialization_constant_count;
+  vertex_specialization_info.pData = vertex_specialization_data.data();
+
   if (is_tessellated) {
     // For tessellation: use our pre-compiled VS for passing data to TCS,
     // then TCS (hull shader), then the translated Xenos vertex shader as TES
@@ -3178,7 +3687,9 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
         creation_arguments.vertex_shader->shader_module();
     assert_true(shader_stage_vertex.module != VK_NULL_HANDLE);
     shader_stage_vertex.pName = "main";
-    shader_stage_vertex.pSpecializationInfo = nullptr;
+    shader_stage_vertex.pSpecializationInfo =
+        vertex_specialization_constant_count ? &vertex_specialization_info
+                                             : nullptr;
   }
 
   // Geometry shader.
@@ -3217,6 +3728,20 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
   shader_stage_fragment.module = VK_NULL_HANDLE;
   shader_stage_fragment.pName = "main";
   shader_stage_fragment.pSpecializationInfo = nullptr;
+  // spirv_specialize_texture_sign (the constant has the dynamic default when
+  // not specified).
+  const uint32_t fragment_texture_sign_states =
+      description.pixel_texture_sign_states;
+  VkSpecializationMapEntry fragment_specialization_map_entry;
+  fragment_specialization_map_entry.constantID =
+      SpirvShaderTranslator::kSpecConstantTextureSignStates;
+  fragment_specialization_map_entry.offset = 0;
+  fragment_specialization_map_entry.size = sizeof(uint32_t);
+  VkSpecializationInfo fragment_specialization_info;
+  fragment_specialization_info.mapEntryCount = 1;
+  fragment_specialization_info.pMapEntries = &fragment_specialization_map_entry;
+  fragment_specialization_info.dataSize = sizeof(uint32_t);
+  fragment_specialization_info.pData = &fragment_texture_sign_states;
   if (fragment_shader_override != VK_NULL_HANDLE) {
     // Use the override shader (for placeholder pipelines).
     shader_stage_fragment.module = fragment_shader_override;
@@ -3228,10 +3753,19 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
     shader_stage_fragment.module =
         creation_arguments.pixel_shader->shader_module();
     assert_true(shader_stage_fragment.module != VK_NULL_HANDLE);
+    if (fragment_texture_sign_states) {
+      shader_stage_fragment.pSpecializationInfo =
+          &fragment_specialization_info;
+    }
   } else {
     if (edram_fragment_shader_interlock) {
       shader_stage_fragment.module = depth_only_fragment_shader_;
     }
+  }
+  if (description.rasterizer_discard) {
+    // Fragment shader state is not required with rasterizer discard, and the
+    // stage must not be specified then.
+    shader_stage_fragment.module = VK_NULL_HANDLE;
   }
   if (shader_stage_fragment.module == VK_NULL_HANDLE) {
     --shader_stage_count;
@@ -3313,6 +3847,8 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
       VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
   rasterization_state.depthClampEnable =
       description.depth_clamp_enable ? VK_TRUE : VK_FALSE;
+  rasterization_state.rasterizerDiscardEnable =
+      description.rasterizer_discard ? VK_TRUE : VK_FALSE;
   switch (description.polygon_mode) {
     case PipelinePolygonMode::kFill:
       rasterization_state.polygonMode = VK_POLYGON_MODE_FILL;
@@ -3507,7 +4043,7 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
     color_blend_state.pAttachments = color_blend_attachments;
   }
 
-  std::array<VkDynamicState, 7> dynamic_states;
+  std::array<VkDynamicState, 8> dynamic_states;
   VkPipelineDynamicStateCreateInfo dynamic_state;
   dynamic_state.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
   dynamic_state.pNext = nullptr;
@@ -3531,6 +4067,13 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
         VK_DYNAMIC_STATE_STENCIL_WRITE_MASK;
     dynamic_states[dynamic_state.dynamicStateCount++] =
         VK_DYNAMIC_STATE_STENCIL_REFERENCE;
+    // Coarse shading (vulkan_coarse_shading): only when the device feature
+    // was enabled at startup, so pipelines are unchanged otherwise.
+    if (command_processor_.GetVulkanDevice()
+            ->cmd_set_fragment_shading_rate()) {
+      dynamic_states[dynamic_state.dynamicStateCount++] =
+          VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR;
+    }
   }
 
   // Tessellation state (only used when tessellation is active).
@@ -3652,6 +4195,116 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
   if (result == VK_SUCCESS) {
     pipelines_created_since_cache_save_.fetch_add(1,
                                                   std::memory_order_relaxed);
+    if (creation_arguments.vertex_shader->shader().memexport_eM_written()) {
+      uint32_t spec = description.vertex_memexport_format_spec;
+      const char* spec_mode;
+      if (spec & SpirvShaderTranslator::kMemExportFormatSpecExact) {
+        memexport_pipelines_spec_exact_.fetch_add(1,
+                                                  std::memory_order_relaxed);
+        spec_mode = "exact";
+      } else if (spec & SpirvShaderTranslator::kMemExportFormatSpecNoSubdword) {
+        memexport_pipelines_spec_no_subdword_.fetch_add(
+            1, std::memory_order_relaxed);
+        spec_mode = "no_subdword";
+      } else {
+        memexport_pipelines_spec_dynamic_.fetch_add(1,
+                                                    std::memory_order_relaxed);
+        spec_mode = "dynamic";
+      }
+      if (description.rasterizer_discard) {
+        memexport_pipelines_rasterizer_discard_.fetch_add(
+            1, std::memory_order_relaxed);
+      }
+      // What the translated shader actually does with the constants - the
+      // numbers of its memory export points using the per-stream constants
+      // and the draw-wide ones (the format, or the format mask and the
+      // flags).
+      const Shader& memexport_shader =
+          creation_arguments.vertex_shader->shader();
+      uint32_t per_stream_sites = 0, generic_sites = 0;
+      bool specialization_used = false;
+      bool sites_known = SpirvShaderTranslator::GetMemExportSpecializationInfo(
+          memexport_shader.ucode_data_hash(), per_stream_sites, generic_sites,
+          specialization_used);
+      uint32_t stream_constant_count =
+          uint32_t(memexport_shader.memexport_stream_constants().size());
+      uint32_t stream_specs_provided = 0;
+      for (uint32_t i = 0; i < SpirvShaderTranslator::kMaxMemExportSpecStreams;
+           ++i) {
+        if (description.vertex_memexport_stream_format_specs[i]) {
+          ++stream_specs_provided;
+        }
+      }
+      bool per_stream_exact = sites_known && specialization_used &&
+                              per_stream_sites && stream_specs_provided;
+      // The mode of the generic export points (all the export points if none
+      // are per-stream, or the fallback of the per-stream ones for the streams
+      // without a constant provided).
+      const char* generic_mode;
+      bool format_mask_used = false;
+      if (sites_known && !specialization_used) {
+        generic_mode = "dynamic";
+      } else if (spec & SpirvShaderTranslator::kMemExportFormatSpecExact) {
+        generic_mode = "exact";
+      } else if (description.vertex_memexport_format_mask_spec) {
+        generic_mode = "format-mask";
+        format_mask_used =
+            !sites_known || generic_sites ||
+            stream_specs_provided <
+                std::min(stream_constant_count,
+                         SpirvShaderTranslator::kMaxMemExportSpecStreams);
+      } else {
+        generic_mode = "dynamic";
+      }
+      if (per_stream_exact) {
+        memexport_pipelines_spec_per_stream_.fetch_add(
+            1, std::memory_order_relaxed);
+      }
+      if (format_mask_used) {
+        memexport_pipelines_spec_format_mask_.fetch_add(
+            1, std::memory_order_relaxed);
+      }
+      if (cvars::halo_android_diagnostics) {
+        std::string stream_specs_string;
+        for (uint32_t i = 0;
+             i < std::min(stream_constant_count,
+                          SpirvShaderTranslator::kMaxMemExportSpecStreams);
+             ++i) {
+          if (i) {
+            stream_specs_string += ' ';
+          }
+          stream_specs_string += fmt::format(
+              "{:08X}",
+              uint32_t(description.vertex_memexport_stream_format_specs[i]));
+        }
+        XELOGI(
+            "HaloReach memexport pipeline VS {:016X}: mode {}{} (export sites: "
+            "{} per-stream, {} generic{}), spec {:08X} ({}), format mask "
+            "{:08X}, flags {:08X}, {} stream constants, per-stream formats "
+            "[{}] ({} provided), rasterizer_discard {}, geometry_shader {}; "
+            "totals: per_stream {}, format_mask {}, exact {}, no_subdword {}, "
+            "dynamic {}, rasterizer_discard {}",
+            memexport_shader.ucode_data_hash(),
+            per_stream_exact ? "per-stream-exact+" : "", generic_mode,
+            per_stream_sites, generic_sites,
+            sites_known ? "" : ", shader info not available", spec, spec_mode,
+            uint32_t(description.vertex_memexport_format_mask_spec),
+            uint32_t(description.vertex_memexport_flags_spec),
+            stream_constant_count, stream_specs_string, stream_specs_provided,
+            uint32_t(description.rasterizer_discard),
+            uint32_t(description.geometry_shader),
+            memexport_pipelines_spec_per_stream_.load(
+                std::memory_order_relaxed),
+            memexport_pipelines_spec_format_mask_.load(
+                std::memory_order_relaxed),
+            memexport_pipelines_spec_exact_.load(std::memory_order_relaxed),
+            memexport_pipelines_spec_no_subdword_.load(
+                std::memory_order_relaxed),
+            memexport_pipelines_spec_dynamic_.load(std::memory_order_relaxed),
+            memexport_pipelines_rasterizer_discard_.load(
+                std::memory_order_relaxed));
+      }
+    }
   }
   if (result != VK_SUCCESS) {
     if (creation_arguments.pixel_shader) {
@@ -4130,6 +4783,18 @@ void VulkanPipelineCache::InitializeShaderStorage(
 
       // Queue for creation.
       if (!creation_threads_.empty()) {
+#if XE_PLATFORM_ANDROID
+        if (!blocking && cvars::async_shader_compilation &&
+            cvars::vulkan_defer_pipeline_warmup) {
+          // The storage loader runs on the command processor. Waiting for
+          // queue space here used to block the very first frame on nearly
+          // every pipeline ever seen in the game. Make entries discoverable
+          // immediately, then feed speculative compiles between submissions.
+          storage_warmup_.push_back(pipeline_description);
+          ++pipelines_created;
+          continue;
+        }
+#endif
         // Calculate priority based on whether shader writes to visible RTs.
         uint8_t priority = 0;
         if (pixel_shader) {
@@ -4182,6 +4847,13 @@ void VulkanPipelineCache::InitializeShaderStorage(
       ++pipelines_created;
     }
 
+#if XE_PLATFORM_ANDROID
+    if (!storage_warmup_.empty()) {
+      XELOGI("Vulkan deferred storage warmup: {} pipelines",
+             storage_warmup_.size());
+      ProcessStoredPipelineWarmup();
+    }
+#endif
     if (!creation_threads_.empty()) {
       if (blocking) {
         // Blocking mode: wait for all pipelines to be created.
@@ -4201,7 +4873,9 @@ void VulkanPipelineCache::InitializeShaderStorage(
           xe::threading::Wait(creation_completion_event_.get(), false);
         }
       } else {
-        // Non-blocking mode: store callback for later invocation.
+        // This signals storage initialization and its initial worker batch.
+        // Later speculative warmup happens during normal submissions and may
+        // never finish if the title doesn't render, so don't gate the UI on it.
         std::lock_guard<std::mutex> lock(creation_request_lock_);
         if (creation_queue_.empty() && creation_threads_busy_ == 0) {
           // No work pending - callback will be invoked at end of function.
@@ -4212,7 +4886,7 @@ void VulkanPipelineCache::InitializeShaderStorage(
       }
     }
 
-    XELOGI("Pipeline cache: {} created, {} already exist, {} total in {} ms",
+    XELOGI("Pipeline cache: {} prepared, {} already exist, {} total in {} ms",
            pipelines_created, pipelines_already_exist,
            pipeline_stored_descriptions.size(),
            (xe::Clock::QueryHostTickCount() - pipeline_creation_start) * 1000 /
@@ -4240,6 +4914,9 @@ void VulkanPipelineCache::InitializeShaderStorage(
 }
 
 void VulkanPipelineCache::ShutdownShaderStorage() {
+#if XE_PLATFORM_ANDROID
+  storage_warmup_.clear();
+#endif
   // Save VkPipelineCache to disk before shutting down storage.
   JoinVkPipelineCacheSaveThread();
   SaveVkPipelineCache();

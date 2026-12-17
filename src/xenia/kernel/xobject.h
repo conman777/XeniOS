@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <string>
 
@@ -211,7 +212,8 @@ class XObject {
   static X_STATUS SignalAndWait(XObject* signal_object, XObject* wait_object,
                                 uint32_t wait_reason, uint32_t processor_mode,
                                 uint32_t alertable, uint64_t* opt_timeout);
-  static X_STATUS WaitMultiple(uint32_t count, XObject** objects,
+  static X_STATUS WaitMultiple(uint32_t count,
+                               const object_ref<XObject>* objects,
                                uint32_t wait_type, uint32_t wait_reason,
                                uint32_t processor_mode, uint32_t alertable,
                                uint64_t* opt_timeout);
@@ -248,7 +250,9 @@ class XObject {
     header->wait_list.blink_ptr = handle;
   }
 
+  static std::chrono::microseconds TimeoutDuration(int64_t timeout_ticks);
   static uint32_t TimeoutTicksToMs(int64_t timeout_ticks);
+  static std::chrono::milliseconds WaitTimeout(const uint64_t* timeout);
 
   KernelState* kernel_state_;
 

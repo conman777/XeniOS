@@ -126,6 +126,13 @@ class GraphicsSystem {
     scaled_aspect_y_ = y;
   };
 
+  // Decoupled guest-frame observer bridge so GPU backends can drive input
+  // timedemos without linking xenia-hid.
+  static void SetGuestFrameObserver(void (*on_frame)(),
+                                    int64_t (*get_replay_frame)());
+  static void NotifyGuestFramePresented();
+  static int64_t GetActiveReplayFrame();
+
  protected:
   GraphicsSystem();
 

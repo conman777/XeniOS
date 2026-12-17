@@ -734,21 +734,10 @@ void A64Backend::SetGuestRoundingMode(void* ctx, unsigned int mode) {
   uint32_t control = mode & 7;
 
 #if XE_ARCH_ARM64
-  // Map PPC rounding+non-IEEE to ARM FPCR bits (same mapping as in sequences).
-  static const uint8_t fpcr_table[] = {
-      0b0'00,  // nearest
-      0b0'11,  // toward zero
-      0b0'01,  // toward +infinity
-      0b0'10,  // toward -infinity
-      0b1'00,  // FZ + nearest
-      0b1'11,  // FZ + toward zero
-      0b1'01,  // FZ + toward +infinity
-      0b1'10,  // FZ + toward -infinity
-  };
   uint64_t fpcr;
   asm volatile("mrs %0, fpcr" : "=r"(fpcr));
-  fpcr &= ~(uint64_t(0x7) << 23);
-  fpcr |= (uint64_t(fpcr_table[control]) << 23);
+  fpcr &= ~(uint64_t(0x7) << kFpcrRoundingShift);
+  fpcr |= uint64_t(kPpcToFpcr[control]) << kFpcrRoundingShift;
   asm volatile("msr fpcr, %0" ::"r"(fpcr));
 #endif
 

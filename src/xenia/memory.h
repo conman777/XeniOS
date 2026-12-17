@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -225,6 +226,15 @@ class BaseHeap {
                   uint32_t heap_base, uint32_t heap_size, uint32_t page_size,
                   uint32_t host_address_offset = 0);
 
+  // Host protection is shared if a single host page holds several guest
+  // pages. The caller owns the page table lock or has paused the guest.
+  bool SetHostAccess(uint32_t first, uint32_t count, memory::PageAccess access,
+                     bool commit = false);
+  virtual memory::PageAccess RestrictSharedPageAccess(
+      uint32_t system_page, memory::PageAccess access) const {
+    return access;
+  }
+
   Memory* memory_;
   uint8_t* membase_;
   HeapType heap_type_;
@@ -287,6 +297,8 @@ class PhysicalHeap : public BaseHeap {
   void EnableAccessCallbacks(uint32_t physical_address, uint32_t length,
                              bool enable_invalidation_notifications,
                              bool enable_data_providers);
+  // Disarms all invalidation / data-provider watches and restores host access.
+  void ClearAccessCallbacks();
   // Makes the pages inaccessible until their deferred data is provided.
   void ArmDataProvider(uint32_t physical_address, uint32_t length);
   template <bool enable_invalidation_notifications>
@@ -319,6 +331,10 @@ class PhysicalHeap : public BaseHeap {
   }
 
  protected:
+  memory::PageAccess SystemPageAccess(uint32_t system_page) const;
+  memory::PageAccess RestrictSharedPageAccess(
+      uint32_t system_page, memory::PageAccess access) const override;
+
   VirtualHeap* parent_heap_;
 
   uint32_t system_page_size_;
@@ -519,7 +535,10 @@ class Memory {
   // the pages, instead of eagerly. For large GPU results the CPU rarely reads,
   // such as resolve readback. Overlapping older deferred bytes are replaced.
   void DeferPhysicalMemoryWrite(uint32_t physical_address, uint32_t length,
-                                const void* src);
+                                const void* src, uint64_t tag = 0);
+  // Returns true (and clears the flag) if a guest access fault provided any
+  // deferred bytes registered with tag since the last check.
+  bool ConsumeDeferredPhysicalWriteAccessed(uint64_t tag);
   // Copies deferred bytes overlapping the range into guest memory now (the
   // pages stay protected until the next access, which then finds nothing).
   void FlushDeferredPhysicalMemoryWrites(uint32_t physical_address = 0,
@@ -611,6 +630,9 @@ class Memory {
 #endif
   int MapViews(uint8_t* mapping_base);
   void UnmapViews();
+  bool RestorePhysicalAliasHeaps();
+  bool AdoptRestoredPhysicalRegion(PhysicalHeap* target_heap,
+                                   uint32_t physical_address);
 
   static uint32_t HostToGuestVirtualThunk(const void* context,
                                           const void* host_address);
@@ -668,9 +690,13 @@ class Memory {
   struct DeferredPhysicalWrite {
     uint32_t length;
     const uint8_t* src;
+    uint64_t tag = 0;
   };
   // Non-overlapping, keyed by the physical start address.
   std::map<uint32_t, DeferredPhysicalWrite> deferred_physical_writes_;
+  // Tags of deferred writes actually provided on a guest access fault
+  // (not via explicit FlushDeferredPhysicalMemoryWrites).
+  std::unordered_set<uint64_t> deferred_provided_tags_;
   // Physical ranges (start -> end) known to be armed in all views, so
   // repeated deferrals of the same resolve don't walk the pages under the
   // global lock. Cleared whenever a guest access disarms any page.
@@ -685,7 +711,8 @@ class Memory {
   // Removes deferred bytes overlapping [start, end), copying them to guest
   // memory if copy is true. Requires deferred_physical_writes_mutex_.
   void TakeDeferredPhysicalWritesLocked(uint32_t start, uint32_t end,
-                                        bool copy);
+                                        bool copy,
+                                        bool record_guest_access = false);
 };
 
 }  // namespace xe

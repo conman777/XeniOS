@@ -29,6 +29,7 @@
 #include "xenia/gpu/registers.h"
 #include "xenia/gpu/spirv_shader_translator.h"
 #include "xenia/gpu/vulkan/deferred_command_buffer.h"
+#include "xenia/gpu/vulkan/texture_descriptor_cache.h"
 #include "xenia/gpu/vulkan/vulkan_graphics_system.h"
 #include "xenia/gpu/vulkan/vulkan_pipeline_cache.h"
 #include "xenia/gpu/vulkan/vulkan_primitive_processor.h"
@@ -154,6 +155,22 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // references by raw handle - see VulkanPipelineCache::DrainCreationThreads.
   void DrainPipelineCreationThreads();
 
+  struct OdinSimLiveStats {
+    double live_swap_fps = 0.0;
+    double live_refresh_fps = 0.0;
+    double predicted_odin_gpu_ms = 0.0;
+    double predicted_odin_fps = 0.0;
+    double guest_passes = 0.0;
+    double transfer_passes = 0.0;
+    double guest_draws = 0.0;
+    double dispatches = 0.0;
+    double copies = 0.0;
+    uint64_t total_swaps = 0;
+    uint64_t total_refreshed = 0;
+    bool using_cat_physics = false;
+  };
+  static OdinSimLiveStats GetOdinSimLiveStats();
+
 #if XE_PLATFORM_ANDROID
   // Serializes vkCreateGraphicsPipelines against command-buffer recording and
   // vkQueueSubmit. t165: one worker still hung Adreno when creates overlapped
@@ -176,6 +193,10 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // (kill_pix_post_hi_z) must be dropped, not issued as ordinary draws - they
   // would write depth/color that the real GPU discards.
   bool SupportsGuestOcclusionQueries() const override;
+  // Whether a guest occlusion query (sample counting) is currently open, so
+  // draws must still rasterize even without pixel shader or depth / stencil
+  // output (for rasterizer discard of pure memexport draws).
+  bool IsOcclusionQueryActive() const { return active_occlusion_query_.valid; }
 
   ui::vulkan::VulkanDevice* GetVulkanDevice() const {
     return static_cast<const ui::vulkan::VulkanProvider*>(
@@ -210,6 +231,17 @@ class VulkanCommandProcessor final : public CommandProcessor {
 
   uint64_t GetCurrentFrame() const { return frame_current_; }
   uint64_t GetCompletedFrame() const { return frame_completed_; }
+  // Checks whether adaptive readback has marked (written_address,
+  // written_length) dormant (unaccessed by CPU for idle_threshold frames, with
+  // the deferred page-fault trap armed). Wakes it immediately if the CPU
+  // touched the range since the last resolve.
+  bool IsResolveReadbackDormant(uint32_t written_address,
+                                uint32_t written_length);
+  // Called after DirectResolve skips writing shared memory for a dormant
+  // readback key: refreshes eviction age, ensures the deferred trap remains
+  // armed, and accounts the skipped GPU copy.
+  void RecordDormantResolveReadbackSkipped(uint32_t written_address,
+                                           uint32_t written_length);
 
   // Submission must be open to insert barriers. If no pipeline stages access
   // the resource in a synchronization scope, the stage masks should be 0 (top /
@@ -249,6 +281,24 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // including adding pipeline barriers that are not a part of the render pass
   // scope. Submission must be open.
   void EndRenderPass();
+  bool CanClearDepthAttachmentInCurrentRenderPass(
+      VkImage depth_image, const VkRect2D& clear_rect) const {
+    if (!in_render_pass_ || current_render_pass_ == VK_NULL_HANDLE ||
+        !current_framebuffer_ || depth_image == VK_NULL_HANDLE ||
+        current_framebuffer_->depth_image != depth_image ||
+        !pending_barriers_.empty() ||
+        current_pending_barrier_.buffer_memory_barriers_offset !=
+            pending_barriers_buffer_memory_barriers_.size() ||
+        current_pending_barrier_.image_memory_barriers_offset !=
+            pending_barriers_image_memory_barriers_.size()) {
+      return false;
+    }
+    return clear_rect.offset.x >= 0 && clear_rect.offset.y >= 0 &&
+           uint64_t(clear_rect.offset.x) + clear_rect.extent.width <=
+               current_framebuffer_->host_extent.width &&
+           uint64_t(clear_rect.offset.y) + clear_rect.extent.height <=
+               current_framebuffer_->host_extent.height;
+  }
 
   VkDescriptorSetLayout GetSingleTransientDescriptorLayout(
       SingleTransientDescriptorLayout transient_descriptor_layout) const {
@@ -317,8 +367,10 @@ class VulkanCommandProcessor final : public CommandProcessor {
   XE_FORCEINLINE
   void WriteRegister(uint32_t index, uint32_t value) override;
   XE_FORCEINLINE
-  virtual void WriteRegistersFromMem(uint32_t start_index, uint32_t* base,
-                                     uint32_t num_registers) override;
+  void WriteRegistersFromMem(uint32_t start_index, uint32_t* base,
+                             uint32_t num_registers) override;
+  void WriteRegisterRangeFromRing(xe::RingBuffer* ring, uint32_t start_index,
+                                  uint32_t num_registers) override;
 
   void OnGammaRamp256EntryTableValueWritten() override;
   void OnGammaRampPWLValueWritten() override;
@@ -496,6 +548,10 @@ class VulkanCommandProcessor final : public CommandProcessor {
   VkBuffer RequestReadbackBuffer(uint32_t size);
 
   void ClearTransientDescriptorPools();
+  // vulkan_dynamic_constant_buffers: returns the cached (or a newly written)
+  // constants descriptor set for the VkBuffers currently in
+  // current_constant_buffer_infos_, or VK_NULL_HANDLE on allocation failure.
+  VkDescriptorSet GetConstantsDynamicDescriptorSet();
 
   void SplitPendingBarrier();
 
@@ -513,6 +569,11 @@ class VulkanCommandProcessor final : public CommandProcessor {
   void WriteGuestOcclusionResult(uint32_t sample_count_address,
                                  uint64_t samples);
 
+  // vulkan_coarse_shading: chooses and sets the fragment shading rate for
+  // the guest draw about to be issued.
+  void UpdateFragmentShadingRate(const Shader* vertex_shader,
+                                 const Shader* pixel_shader,
+                                 reg::RB_DEPTHCONTROL normalized_depth_control);
   void UpdateDynamicState(const draw_util::ViewportInfo& viewport_info,
                           bool primitive_polygonal,
                           reg::RB_DEPTHCONTROL normalized_depth_control,
@@ -525,7 +586,8 @@ class VulkanCommandProcessor final : public CommandProcessor {
       uint32_t used_texture_mask, reg::RB_DEPTHCONTROL normalized_depth_control,
       uint32_t normalized_color_mask);
   bool UpdateBindings(const VulkanShader* vertex_shader,
-                      const VulkanShader* pixel_shader);
+                      const VulkanShader* pixel_shader,
+                      bool is_compute = false);
   // Allocates a descriptor set and fills one or two VkWriteDescriptorSet
   // structure instances (for images and samplers).
   // The descriptor set layout must be the one for the given is_vertex,
@@ -557,7 +619,26 @@ class VulkanCommandProcessor final : public CommandProcessor {
 #if XE_PLATFORM_ANDROID
   std::mutex android_pipeline_create_mutex_;
   uint64_t android_pipeline_pressure_deadline_ms_ = 0;
+  uint64_t android_kgsl_last_check_millis_ = 0;
+  uint64_t android_memory_last_reclaim_millis_ = 0;
+  uint64_t android_kgsl_usage_ = 0;
+  bool android_last_reclaim_emergency_ = false;
+  uint32_t android_halo_experiment_poll_draws_ = 0;
+  // IssueDraw memory pressure polling. vmaGetHeapBudgets (which may call into
+  // the driver) and the host clock used to be queried on every draw; the
+  // allocator usage is now cached and refreshed every 500 ms, when the KGSL
+  // check runs, or when a reclaim may fire, and the clock is sampled every
+  // kAndroidDrawClockSampleInterval draws.
+  static constexpr uint32_t kAndroidDrawClockSampleInterval = 32;
+  VulkanTextureCache::AllocatorMemoryUsage android_texture_allocator_usage_;
+  uint64_t android_texture_allocator_usage_millis_ = 0;
+  bool android_texture_allocator_usage_valid_ = false;
+  uint64_t android_draw_clock_millis_ = 0;
+  uint32_t android_draw_clock_counter_ = 0;
+  uint64_t android_last_backlog_throttle_ms_ = 0;
 #endif
+  uint64_t android_last_verified_uploads_ = 0;
+  uint64_t android_last_verified_upload_bytes_ = 0;
 
   bool device_lost_ = false;
 
@@ -653,6 +734,54 @@ class VulkanCommandProcessor final : public CommandProcessor {
       constants_transient_descriptors_used_;
   std::vector<VkDescriptorSet> constants_transient_descriptors_free_;
 
+  // vulkan_dynamic_constant_buffers: the guest draw constants descriptor set
+  // uses VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC with fixed ranges. One set
+  // is cached per combination of uniform buffer pool page VkBuffers bound to
+  // the constant buffer slots, and the per-draw offsets are passed to
+  // vkCmdBindDescriptorSets, instead of allocating and writing a transient set
+  // with kConstantBufferCount descriptors for nearly every draw. Pool pages
+  // (and thus the VkBuffers) are only destroyed by
+  // uniform_buffer_pool_->ClearCache, which is always preceded by
+  // ClearTransientDescriptorPools that drops this cache. Fixed for the context
+  // lifetime because the descriptor type is baked into the pipeline layouts.
+  bool constants_dynamic_offsets_ = false;
+  // Lower bound of the size of every uniform buffer pool page VkBuffer.
+  size_t uniform_buffer_pool_page_size_min_ = 0;
+  // Fixed descriptor range of the float constant buffers in the dynamic mode -
+  // the largest possible float constant count (256 per stage).
+  static constexpr VkDeviceSize kConstantsDynamicFloatConstantsRange =
+      VkDeviceSize(sizeof(float) * 4 * 256);
+  struct ConstantsDynamicDescriptorSetKey {
+    VkBuffer buffers[SpirvShaderTranslator::kConstantBufferCount];
+    bool operator==(const ConstantsDynamicDescriptorSetKey& other_key) const {
+      for (uint32_t i = 0; i < SpirvShaderTranslator::kConstantBufferCount;
+           ++i) {
+        if (buffers[i] != other_key.buffers[i]) {
+          return false;
+        }
+      }
+      return true;
+    }
+    bool operator!=(const ConstantsDynamicDescriptorSetKey& other_key) const {
+      return !(*this == other_key);
+    }
+  };
+  struct ConstantsDynamicDescriptorSet {
+    VkDescriptorSet set;
+    uint64_t last_usage_frame;
+  };
+  // Above this many cached sets, sets not used since the last completed frame
+  // are moved to the free list for rewriting.
+  static constexpr size_t kConstantsDynamicDescriptorSetSoftLimit = 512;
+  static constexpr uint32_t kConstantsDynamicDescriptorPoolSetCount = 256;
+  std::unordered_map<ConstantsDynamicDescriptorSetKey,
+                     ConstantsDynamicDescriptorSet,
+                     xe::hash::XXHasher<ConstantsDynamicDescriptorSetKey>>
+      constants_dynamic_descriptor_sets_;
+  std::vector<VkDescriptorSet> constants_dynamic_descriptor_sets_free_;
+  std::unique_ptr<ui::vulkan::LinkedTypeDescriptorSetAllocator>
+      constants_dynamic_descriptor_allocator_;
+
   ui::vulkan::LinkedTypeDescriptorSetAllocator
       transient_descriptor_allocator_textures_;
   std::deque<UsedTextureTransientDescriptorSet>
@@ -661,6 +790,8 @@ class VulkanCommandProcessor final : public CommandProcessor {
                      std::vector<VkDescriptorSet>,
                      TextureDescriptorSetLayoutKey::Hasher>
       texture_transient_descriptor_sets_free_;
+  // One set cache each for vertex and pixel shader texture bindings.
+  TextureDescriptorCache texture_descriptor_cache_[2];
 
   std::unique_ptr<VulkanSharedMemory> shared_memory_;
 
@@ -838,6 +969,11 @@ class VulkanCommandProcessor final : public CommandProcessor {
   bool dynamic_stencil_write_mask_back_update_needed_;
   bool dynamic_stencil_reference_front_update_needed_;
   bool dynamic_stencil_reference_back_update_needed_;
+  // vulkan_coarse_shading: fragment size last set in the command buffer
+  // (width and height, 1, 2 or 4 each), valid unless the update is needed.
+  uint32_t dynamic_fragment_shading_rate_ = 1;
+  uint32_t dynamic_fragment_shading_rate_height_ = 1;
+  bool dynamic_fragment_shading_rate_update_needed_ = true;
 
   // Currently used samplers.
   std::vector<std::pair<VulkanTextureCache::SamplerParameters, VkSampler>>
@@ -860,10 +996,12 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // TODO(Triang3l): Change to a deferred compilation handle.
   VkPipeline current_guest_graphics_pipeline_;
   VkPipeline current_external_graphics_pipeline_;
+  VkPipeline current_guest_compute_pipeline_ = VK_NULL_HANDLE;
   VkPipeline current_external_compute_pipeline_;
 
-  // Pipeline layout of the current guest graphics pipeline.
+  // Pipeline layout of the current guest graphics / compute pipeline.
   const PipelineLayout* current_guest_graphics_pipeline_layout_;
+  const PipelineLayout* current_guest_compute_pipeline_layout_ = nullptr;
   VkDescriptorBufferInfo current_constant_buffer_infos_
       [SpirvShaderTranslator::kConstantBufferCount];
   // Whether up-to-date data has been written to constant (uniform) buffers, and
@@ -882,6 +1020,7 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // non-existent descriptor set layouts may also be set, but need to be ignored
   // when they start to matter.
   uint32_t current_graphics_descriptor_sets_bound_up_to_date_;
+  uint32_t current_compute_descriptor_sets_bound_up_to_date_ = 0;
   static_assert(
       SpirvShaderTranslator::kDescriptorSetCount <=
           sizeof(current_graphics_descriptor_set_values_up_to_date_) * CHAR_BIT,
@@ -894,18 +1033,6 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // Float constant usage masks of the last draw call.
   uint64_t current_float_constant_map_vertex_[4];
   uint64_t current_float_constant_map_pixel_[4];
-
-  // Vertex buffer residency caching - avoids redundant RequestRange calls.
-  // Bit is set when the vertex buffer at that index has been validated and
-  // is resident in shared memory with the current address/size.
-  uint64_t vertex_buffers_in_sync_[2] =
-      {};  // 96 bits for 96 vertex fetch constants
-  // Cached address and size for each vertex fetch constant to detect changes.
-  struct VertexBufferState {
-    uint32_t address = 0;
-    uint32_t size = 0;
-  };
-  std::array<VertexBufferState, 96> vertex_buffer_states_ = {};
 
   // System shader constants.
   SpirvShaderTranslator::SystemConstants system_constants_;
@@ -924,6 +1051,11 @@ class VulkanCommandProcessor final : public CommandProcessor {
     void* mapped_data[2] = {nullptr, nullptr};  // Persistent mappings
     uint32_t current_index = 0;
     uint64_t last_used_frame = 0;
+    // Adaptive GPU->staging readback skipping for deferred large resolves that
+    // the guest CPU never touches.
+    uint32_t unused_deferred_resolves = 0;
+    uint32_t dormant_read_index = 0;
+    bool gpu_copy_dormant = false;
     // Used only by memexport readback. A mapped buffer is CPU-readable only
     // after the submission containing its GPU copy has completed.
     uint64_t memexport_submissions[2] = {0, 0};

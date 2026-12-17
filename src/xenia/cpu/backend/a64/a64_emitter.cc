@@ -350,6 +350,7 @@ bool A64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
   [[maybe_unused]] int block_count = 0;
   while (block) {
     save_state_poll_emitted_for_block_ = false;
+    vmx_fpcr_reuse_end_ = 0;
 
     // Mark block labels.
     auto label = block->label_head;
@@ -416,6 +417,27 @@ bool A64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
   return true;
 }
 
+void A64Emitter::BeginVmxFpcr() {
+  if (vmx_fpcr_reuse_end_ && vmx_fpcr_reuse_end_ == assembly_buffer.size()) {
+    // The previous VMX op still has the scalar FPCR in X13. Replace its
+    // restore with NOP to keep source offsets and label positions intact.
+    assembly_buffer[vmx_fpcr_restore_index_] = 0xD503201F;
+    vmx_fpcr_reuse_end_ = 0;
+    return;
+  }
+  // VMX always uses round-to-nearest and flush-to-zero.
+  MRS(X13, oaknut::SystemReg::FPCR);
+  AND(X14, X13, ~(uint64_t(3) << kFpcrRoundingShift));
+  ORR(X14, X14, uint64_t(1) << 24);
+  MSR(oaknut::SystemReg::FPCR, X14);
+}
+
+void A64Emitter::EndVmxFpcr() {
+  vmx_fpcr_restore_index_ = assembly_buffer.size();
+  MSR(oaknut::SystemReg::FPCR, X13);
+  vmx_fpcr_reuse_end_ = assembly_buffer.size();
+}
+
 void A64Emitter::MarkSourceOffset(const Instr* i) {
   auto entry = source_map_arena_.Alloc<SourceMapEntry>();
   entry->guest_address = static_cast<uint32_t>(i->src1.offset);
@@ -424,6 +446,13 @@ void A64Emitter::MarkSourceOffset(const Instr* i) {
 
   MOV(W0, entry->guest_address);
   STR(W0, GetContextReg(), offsetof(ppc::PPCContext, last_guest_pc));
+
+  // The two PC bookkeeping operations use W0 only. Any other instructions
+  // (including the first source offset's safe-point poll) prevent reuse.
+  if (save_state_poll_emitted_for_block_ &&
+      vmx_fpcr_reuse_end_ * sizeof(uint32_t) == entry->code_offset) {
+    vmx_fpcr_reuse_end_ = assembly_buffer.size();
+  }
 
   if (!save_state_poll_emitted_for_block_) {
     EmitSaveStateSafePointPoll();
@@ -525,7 +554,8 @@ uint64_t TrapLogRegs(void* raw_context, uint64_t address) {
       static_cast<uint32_t>(guest_context->cr()),
       static_cast<uint32_t>((uint32_t(guest_context->xer_so & 1) << 31) |
                             (uint32_t(guest_context->xer_ov & 1) << 30) |
-                            (uint32_t(guest_context->xer_ca & 1) << 29)));
+                            (uint32_t(guest_context->xer_ca & 1) << 29) |
+                            uint32_t(guest_context->xer_bc & 127)));
   if (thread_state) {
     auto memory = thread_state->memory();
     if (memory) {
@@ -1128,7 +1158,24 @@ uint64_t ResolveFunction(void* raw_context, uint64_t target_address) {
     return 0;
   }
 
-  return reinterpret_cast<uint64_t>(a64_fn->machine_code());
+  const uint64_t host_address =
+      reinterpret_cast<uint64_t>(a64_fn->machine_code());
+  // Self-heal indirection slots for already-compiled functions (e.g. after
+  // UserModule::Restore calls CommitExecutableRange, wiping slots back to
+  // resolve_function_thunk_ while EntryTable still holds STATUS_READY entries).
+  if (guest_address == a64_fn->address()) {
+    auto* code_cache = static_cast<A64CodeCache*>(
+        thread_state->processor()->backend()->code_cache());
+    if (code_cache && code_cache->has_indirection_table()) {
+#if XE_A64_INDIRECTION_64BIT
+      code_cache->AddIndirection64(guest_address, host_address);
+#else
+      code_cache->AddIndirection(guest_address,
+                                 static_cast<uint32_t>(host_address));
+#endif
+    }
+  }
+  return host_address;
 }
 
 void A64Emitter::Call(const hir::Instr* instr, GuestFunction* function) {

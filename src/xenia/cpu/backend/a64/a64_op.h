@@ -24,6 +24,14 @@ using namespace xe::cpu::hir;
 using namespace oaknut;
 using namespace oaknut::util;
 
+// Keep X13 (the saved scalar FPCR) live throughout emit_op.
+template <typename Fn>
+void EmitWithVmxFpcr(A64Emitter& e, Fn&& emit_op) {
+  e.BeginVmxFpcr();
+  emit_op();
+  e.EndVmxFpcr();
+}
+
 // Selects the right byte/word/etc from a vector. We need to flip logical
 // indices (0,1,2,3,4,5,6,7,...) = (3,2,1,0,7,6,5,4,...)
 #define VEC128_B(n) ((n) ^ 0x3)

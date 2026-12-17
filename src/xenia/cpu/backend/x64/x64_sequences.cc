@@ -38,6 +38,7 @@
 #include "xenia/cpu/backend/x64/x64_stack_layout.h"
 #include "xenia/cpu/backend/x64/x64_util.h"
 #include "xenia/cpu/hir/hir_builder.h"
+#include "xenia/cpu/ppc/ppc_vmx_estimates.h"
 #include "xenia/cpu/processor.h"
 
 DEFINE_bool(use_fast_dot_product, false,
@@ -334,16 +335,20 @@ struct CONVERT_I32_F64
     : Sequence<CONVERT_I32_F64, I<OPCODE_CONVERT, I32Op, F64Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
     e.ChangeMxcsrMode(MXCSRMode::Fpu);
-    // Intel returns 0x80000000 if the double value does not fit within an int32
-    // PPC saturates the value instead.
-    // So, we can clamp the double value to (double)0x7FFFFFFF.
-    e.vminsd(e.xmm1, GetInputRegOrConstant(e, i.src1, e.xmm0),
-             e.GetXmmConstPtr(XMMIntMaxPD));
+    Xmm src = GetInputRegOrConstant(e, i.src1, e.xmm0);
     if (i.instr->flags == ROUND_TO_ZERO) {
-      e.vcvttsd2si(i.dest, e.xmm1);
+      e.vcvttsd2si(i.dest, src);
     } else {
-      e.vcvtsd2si(i.dest, e.xmm1);
+      e.vcvtsd2si(i.dest, src);
     }
+    // Clamping the input hides invalid and inexact conversion exceptions.
+    // x86 returns INT_MIN on overflow. Substitute INT_MAX for a positive
+    // source, leaving INT_MIN unchanged for all negative inputs.
+    e.movq(e.rax, src);
+    e.shr(e.rax, 63);
+    e.add(e.eax, INT32_MAX);
+    e.cmp(i.dest, INT32_MIN);
+    e.cmove(i.dest, e.eax);
   }
 };
 struct CONVERT_I64_F64
@@ -564,15 +569,36 @@ struct MAX_F64 : Sequence<MAX_F64, I<OPCODE_MAX, F64Op, F64Op, F64Op>> {
                                });
   }
 };
+template <typename T>
+void EmitVectorMinMax(X64Emitter& e, const T& i, bool minimum) {
+  e.ChangeMxcsrMode(MXCSRMode::Vmx);
+  Xmm a = GetInputRegOrConstant(e, i.src1, e.xmm0);
+  Xmm b = GetInputRegOrConstant(e, i.src2, e.xmm1);
+  // MINPS and MAXPS return the second operand on equality and unordered
+  // comparisons. Combine equal inputs so -0 wins for min and +0 for max.
+  Xmm equal = !i.src1.is_constant   ? e.xmm0
+              : !i.src2.is_constant ? e.xmm1
+                                    : i.dest.reg();
+  e.vcmpeqps(equal, a, b);
+  if (minimum) {
+    e.vminps(e.xmm2, a, b);
+    e.vorps(e.xmm3, a, b);
+  } else {
+    e.vmaxps(e.xmm2, a, b);
+    e.vandps(e.xmm3, a, b);
+  }
+  e.vblendvps(e.xmm2, e.xmm2, e.xmm3, equal);
+  // A NaN in the first operand takes priority, including its sign and
+  // payload. Adding -0 quiets signaling NaNs and flushes subnormal inputs
+  // in VMX mode without changing the sign of either zero.
+  e.vcmpunordps(e.xmm3, a, a);
+  e.vblendvps(e.xmm2, e.xmm2, a, e.xmm3);
+  e.vaddps(i.dest, e.xmm2, e.GetXmmConstPtr(XMMSignMaskPS));
+}
+
 struct MAX_V128 : Sequence<MAX_V128, I<OPCODE_MAX, V128Op, V128Op, V128Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
-    e.ChangeMxcsrMode(MXCSRMode::Vmx);
-    // if 0 and -0, return 0! opposite of minfp
-    auto src1 = GetInputRegOrConstant(e, i.src1, e.xmm0);
-    auto src2 = GetInputRegOrConstant(e, i.src2, e.xmm1);
-    e.vmaxps(e.xmm2, src1, src2);
-    e.vmaxps(e.xmm3, src2, src1);
-    e.vorps(i.dest, e.xmm2, e.xmm3);
+    EmitVectorMinMax(e, i, false);
   }
 };
 EMITTER_OPCODE_TABLE(OPCODE_MAX, MAX_F32, MAX_F64, MAX_V128);
@@ -626,12 +652,7 @@ struct MIN_F64 : Sequence<MIN_F64, I<OPCODE_MIN, F64Op, F64Op, F64Op>> {
 };
 struct MIN_V128 : Sequence<MIN_V128, I<OPCODE_MIN, V128Op, V128Op, V128Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
-    e.ChangeMxcsrMode(MXCSRMode::Vmx);
-    auto src1 = GetInputRegOrConstant(e, i.src1, e.xmm0);
-    auto src2 = GetInputRegOrConstant(e, i.src2, e.xmm1);
-    e.vminps(e.xmm2, src1, src2);
-    e.vminps(e.xmm3, src2, src1);
-    e.vorps(i.dest, e.xmm2, e.xmm3);
+    EmitVectorMinMax(e, i, true);
   }
 };
 EMITTER_OPCODE_TABLE(OPCODE_MIN, MIN_I8, MIN_I16, MIN_I32, MIN_I64, MIN_F32,
@@ -643,64 +664,55 @@ EMITTER_OPCODE_TABLE(OPCODE_MIN, MIN_I8, MIN_I16, MIN_I32, MIN_I64, MIN_F32,
 // dest = src1 ? src2 : src3
 // TODO(benvanik): match compare + select sequences, as often it's something
 //     like SELECT(VECTOR_COMPARE_SGE(a, b), a, b)
+template <typename I>
+static void EmitIntegerSelect(X64Emitter& e, const I& i) {
+  // CMOV has no 8-bit form. The low 8 or 16 bits are the HIR result
+  // for narrow types. Use separate scratch registers for two constants.
+  auto source = [&](const auto& op, Reg64 scratch) {
+    if constexpr (sizeof(op.constant()) == 8) {
+      if (!op.is_constant) return op.reg();
+      e.mov(scratch, op.constant());
+      return scratch;
+    } else {
+      if (!op.is_constant) return op.reg().cvt32();
+      e.mov(scratch.cvt32(), uint32_t(op.constant()));
+      return scratch.cvt32();
+    }
+  };
+  const auto yes = source(i.src2, e.rax);
+  const auto no = source(i.src3, e.rdx);
+  e.test(i.src1, i.src1);
+  if constexpr (sizeof(i.src2.constant()) == 8) {
+    e.cmovnz(i.dest, yes);
+    e.cmovz(i.dest, no);
+  } else {
+    e.cmovnz(i.dest.reg().cvt32(), yes);
+    e.cmovz(i.dest.reg().cvt32(), no);
+  }
+}
+
 struct SELECT_I8
     : Sequence<SELECT_I8, I<OPCODE_SELECT, I8Op, I8Op, I8Op, I8Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
-    Reg8 src2;
-    if (i.src2.is_constant) {
-      src2 = e.al;
-      e.mov(src2, i.src2.constant());
-    } else {
-      src2 = i.src2;
-    }
-    e.test(i.src1, i.src1);
-    e.cmovnz(i.dest.reg().cvt32(), src2.cvt32());
-    e.cmovz(i.dest.reg().cvt32(), i.src3.reg().cvt32());
+    EmitIntegerSelect(e, i);
   }
 };
 struct SELECT_I16
     : Sequence<SELECT_I16, I<OPCODE_SELECT, I16Op, I8Op, I16Op, I16Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
-    Reg16 src2;
-    if (i.src2.is_constant) {
-      src2 = e.ax;
-      e.mov(src2, i.src2.constant());
-    } else {
-      src2 = i.src2;
-    }
-    e.test(i.src1, i.src1);
-    e.cmovnz(i.dest.reg().cvt32(), src2.cvt32());
-    e.cmovz(i.dest.reg().cvt32(), i.src3.reg().cvt32());
+    EmitIntegerSelect(e, i);
   }
 };
 struct SELECT_I32
     : Sequence<SELECT_I32, I<OPCODE_SELECT, I32Op, I8Op, I32Op, I32Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
-    Reg32 src2;
-    if (i.src2.is_constant) {
-      src2 = e.eax;
-      e.mov(src2, i.src2.constant());
-    } else {
-      src2 = i.src2;
-    }
-    e.test(i.src1, i.src1);
-    e.cmovnz(i.dest, src2);
-    e.cmovz(i.dest, i.src3);
+    EmitIntegerSelect(e, i);
   }
 };
 struct SELECT_I64
     : Sequence<SELECT_I64, I<OPCODE_SELECT, I64Op, I8Op, I64Op, I64Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
-    Reg64 src2;
-    if (i.src2.is_constant) {
-      src2 = e.rax;
-      e.mov(src2, i.src2.constant());
-    } else {
-      src2 = i.src2;
-    }
-    e.test(i.src1, i.src1);
-    e.cmovnz(i.dest, src2);
-    e.cmovz(i.dest, i.src3);
+    EmitIntegerSelect(e, i);
   }
 };
 struct SELECT_F32
@@ -1334,13 +1346,33 @@ struct ADD_F32 : Sequence<ADD_F32, I<OPCODE_ADD, F32Op, F32Op, F32Op>> {
     e.vaddss(i.dest, src1, src2);
   }
 };
+// x86 generates a negative indefinite NaN for invalid arithmetic. PowerPC
+// uses a positive quiet NaN. Preserve a propagated NaN's sign and payload,
+// even when the destination reuses one of the input registers.
+inline void EmitScalarResult(X64Emitter& e, Xmm dest, Xmm a, Xmm b) {
+  Xbyak::Label& done = e.NewCachedLabel();
+  Xbyak::Label& nan =
+      e.AddToTail([a, b, &done](X64Emitter& e, Xbyak::Label& label) {
+        e.L(label);
+        e.vucomisd(a, b);
+        e.jp(done, X64Emitter::T_NEAR);
+        e.vandpd(e.xmm2, e.xmm2, e.GetXmmConstPtr(XMMAbsMaskPD));
+        e.jmp(done, X64Emitter::T_NEAR);
+      });
+  e.vucomisd(e.xmm2, e.xmm2);
+  e.jp(nan, X64Emitter::T_NEAR);
+  e.L(done);
+  e.vmovapd(dest, e.xmm2);
+}
+
 struct ADD_F64 : Sequence<ADD_F64, I<OPCODE_ADD, F64Op, F64Op, F64Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
     e.ChangeMxcsrMode(MXCSRMode::Fpu);
 
     Xmm src1 = GetInputRegOrConstant(e, i.src1, e.xmm0);
     Xmm src2 = GetInputRegOrConstant(e, i.src2, e.xmm1);
-    e.vaddsd(i.dest, src1, src2);
+    e.vaddsd(e.xmm2, src1, src2);
+    EmitScalarResult(e, i.dest.reg(), src1, src2);
   }
 };
 struct ADD_V128 : Sequence<ADD_V128, I<OPCODE_ADD, V128Op, V128Op, V128Op>> {
@@ -1462,7 +1494,8 @@ struct SUB_F64 : Sequence<SUB_F64, I<OPCODE_SUB, F64Op, F64Op, F64Op>> {
     e.ChangeMxcsrMode(MXCSRMode::Fpu);
     Xmm src1 = GetInputRegOrConstant(e, i.src1, e.xmm0);
     Xmm src2 = GetInputRegOrConstant(e, i.src2, e.xmm1);
-    e.vsubsd(i.dest, src1, src2);
+    e.vsubsd(e.xmm2, src1, src2);
+    EmitScalarResult(e, i.dest.reg(), src1, src2);
   }
 };
 struct SUB_V128 : Sequence<SUB_V128, I<OPCODE_SUB, V128Op, V128Op, V128Op>> {
@@ -1609,7 +1642,8 @@ struct MUL_F64 : Sequence<MUL_F64, I<OPCODE_MUL, F64Op, F64Op, F64Op>> {
 
     Xmm src1 = GetInputRegOrConstant(e, i.src1, e.xmm0);
     Xmm src2 = GetInputRegOrConstant(e, i.src2, e.xmm1);
-    e.vmulsd(i.dest, src1, src2);
+    e.vmulsd(e.xmm2, src1, src2);
+    EmitScalarResult(e, i.dest.reg(), src1, src2);
   }
 };
 struct MUL_V128 : Sequence<MUL_V128, I<OPCODE_MUL, V128Op, V128Op, V128Op>> {
@@ -1893,7 +1927,8 @@ struct DIV_F64 : Sequence<DIV_F64, I<OPCODE_DIV, F64Op, F64Op, F64Op>> {
 
     Xmm src1 = GetInputRegOrConstant(e, i.src1, e.xmm0);
     Xmm src2 = GetInputRegOrConstant(e, i.src2, e.xmm1);
-    e.vdivsd(i.dest, src1, src2);
+    e.vdivsd(e.xmm2, src1, src2);
+    EmitScalarResult(e, i.dest.reg(), src1, src2);
   }
 };
 struct DIV_V128 : Sequence<DIV_V128, I<OPCODE_DIV, V128Op, V128Op, V128Op>> {
@@ -1921,45 +1956,118 @@ struct MUL_ADD_F32
                        // float32 instructions
   }
 };
+// FMA3 and PowerPC differ in which NaN wins. Handle only the exceptional
+// result out of line. Source registers stay live until the result is copied
+// out of xmm3, even if the destination aliases one of the inputs.
+template <typename T>
+void EmitScalarFma(X64Emitter& e, const T& i, bool subtract) {
+  e.ChangeMxcsrMode(MXCSRMode::Fpu);
+  Xmm a = GetInputRegOrConstant(e, i.src1, e.xmm0);
+  Xmm c = GetInputRegOrConstant(e, i.src2, e.xmm1);
+  Xmm b = GetInputRegOrConstant(e, i.src3, e.xmm2);
+  if (e.IsFeatureEnabled(kX64EmitFMA)) {
+    e.vmovapd(e.xmm3, a);
+    if (subtract) {
+      e.vfmsub213sd(e.xmm3, c, b);
+    } else {
+      e.vfmadd213sd(e.xmm3, c, b);
+    }
+  } else {
+    e.vmulsd(e.xmm3, a, c);
+    if (subtract) {
+      e.vsubsd(e.xmm3, e.xmm3, b);
+    } else {
+      e.vaddsd(e.xmm3, e.xmm3, b);
+    }
+  }
+
+  Xbyak::Label& done = e.NewCachedLabel();
+  Xbyak::Label& nan =
+      e.AddToTail([a, b, c, &done](X64Emitter& e, Xbyak::Label& label) {
+        e.L(label);
+        e.mov(e.rax, 0x7FF8000000000000ull);
+        for (auto src : {c, b, a}) {
+          Xbyak::Label next;
+          e.vucomisd(src, src);
+          e.jnp(next);
+          e.vmovq(e.rax, src);
+          e.L(next);
+        }
+        e.bts(e.rax, 51);
+        e.vmovq(e.xmm3, e.rax);
+        e.jmp(done, X64Emitter::T_NEAR);
+      });
+  e.vucomisd(e.xmm3, e.xmm3);
+  e.jp(nan, X64Emitter::T_NEAR);
+  if (i.instr->flags & ARITHMETIC_NEGATE_RESULT) {
+    e.vxorpd(e.xmm3, e.xmm3, e.GetXmmConstPtr(XMMSignMaskPD));
+  }
+  e.L(done);
+  e.vmovapd(i.dest, e.xmm3);
+}
+
+template <typename T>
+void EmitVectorFma(X64Emitter& e, const T& i, bool subtract) {
+  e.ChangeMxcsrMode(MXCSRMode::Vmx);
+  Xmm a = GetInputRegOrConstant(e, i.src1, e.xmm0);
+  Xmm c = GetInputRegOrConstant(e, i.src2, e.xmm1);
+  Xmm b = GetInputRegOrConstant(e, i.src3, e.xmm2);
+  if (e.IsFeatureEnabled(kX64EmitFMA)) {
+    e.vmovaps(e.xmm3, a);
+    if (subtract) {
+      e.vfmsub213ps(e.xmm3, c, b);
+    } else {
+      e.vfmadd213ps(e.xmm3, c, b);
+    }
+  } else {
+    e.vmulps(e.xmm3, a, c);
+    if (subtract) {
+      e.vsubps(e.xmm3, e.xmm3, b);
+    } else {
+      e.vaddps(e.xmm3, e.xmm3, b);
+    }
+  }
+  if (i.instr->flags & ARITHMETIC_NEGATE_RESULT) {
+    e.vxorps(e.xmm3, e.xmm3, e.GetXmmConstPtr(XMMSignMaskPS));
+  }
+
+  // An unused constant register is available unless all inputs are
+  // constants, in which case the destination cannot alias an input.
+  Xmm mask = !i.src1.is_constant   ? e.xmm0
+             : !i.src2.is_constant ? e.xmm1
+             : !i.src3.is_constant ? e.xmm2
+                                   : i.dest.reg();
+  Xbyak::Label& done = e.NewCachedLabel();
+  Xbyak::Label& nan =
+      e.AddToTail([a, b, c, mask, &done](X64Emitter& e, Xbyak::Label& label) {
+        e.L(label);
+        e.vblendvps(e.xmm3, e.xmm3, e.GetXmmConstPtr(XMMQNaN), mask);
+        for (auto src : {c, b, a}) {
+          e.vcmpunordps(mask, src, src);
+          e.vblendvps(e.xmm3, e.xmm3, src, mask);
+        }
+        // Quiet signaling NaNs without changing finite lanes or signed zeros.
+        e.vaddps(e.xmm3, e.xmm3, e.GetXmmConstPtr(XMMSignMaskPS));
+        e.jmp(done, X64Emitter::T_NEAR);
+      });
+  e.vcmpunordps(mask, e.xmm3, e.xmm3);
+  e.vtestps(mask, mask);
+  e.jnz(nan, X64Emitter::T_NEAR);
+  e.L(done);
+  e.vmovaps(i.dest, e.xmm3);
+}
+
 struct MUL_ADD_F64
     : Sequence<MUL_ADD_F64, I<OPCODE_MUL_ADD, F64Op, F64Op, F64Op, F64Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
-    e.ChangeMxcsrMode(MXCSRMode::Fpu);
-
-    Xmm src1 = GetInputRegOrConstant(e, i.src1, e.xmm0);
-    Xmm src2 = GetInputRegOrConstant(e, i.src2, e.xmm1);
-    Xmm src3 = GetInputRegOrConstant(e, i.src3, e.xmm2);
-    if (e.IsFeatureEnabled(kX64EmitFMA)) {
-      // todo: this is garbage
-      e.vmovapd(e.xmm3, src1);
-      e.vfmadd213sd(e.xmm3, src2, src3);
-      e.vmovapd(i.dest, e.xmm3);
-    } else {
-      // todo: might need to use x87 in this case...
-      e.vmulsd(e.xmm3, src1, src2);
-      e.vaddsd(i.dest, e.xmm3, src3);
-    }
+    EmitScalarFma(e, i, false);
   }
 };
 struct MUL_ADD_V128
     : Sequence<MUL_ADD_V128,
                I<OPCODE_MUL_ADD, V128Op, V128Op, V128Op, V128Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
-    e.ChangeMxcsrMode(MXCSRMode::Vmx);
-
-    Xmm src1 = GetInputRegOrConstant(e, i.src1, e.xmm0);
-    Xmm src2 = GetInputRegOrConstant(e, i.src2, e.xmm1);
-    Xmm src3 = GetInputRegOrConstant(e, i.src3, e.xmm2);
-    if (e.IsFeatureEnabled(kX64EmitFMA)) {
-      // todo: this is garbage
-      e.vmovaps(e.xmm3, src1);
-      e.vfmadd213ps(e.xmm3, src2, src3);
-      e.vmovaps(i.dest, e.xmm3);
-    } else {
-      // todo: might need to use x87 in this case...
-      e.vmulps(e.xmm3, src1, src2);
-      e.vaddps(i.dest, e.xmm3, src3);
-    }
+    EmitVectorFma(e, i, false);
   }
 };
 EMITTER_OPCODE_TABLE(OPCODE_MUL_ADD, MUL_ADD_F32, MUL_ADD_F64, MUL_ADD_V128);
@@ -1980,42 +2088,14 @@ EMITTER_OPCODE_TABLE(OPCODE_MUL_ADD, MUL_ADD_F32, MUL_ADD_F64, MUL_ADD_V128);
 struct MUL_SUB_F64
     : Sequence<MUL_SUB_F64, I<OPCODE_MUL_SUB, F64Op, F64Op, F64Op, F64Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
-    e.ChangeMxcsrMode(MXCSRMode::Fpu);
-
-    Xmm src1 = GetInputRegOrConstant(e, i.src1, e.xmm0);
-    Xmm src2 = GetInputRegOrConstant(e, i.src2, e.xmm1);
-    Xmm src3 = GetInputRegOrConstant(e, i.src3, e.xmm2);
-    if (e.IsFeatureEnabled(kX64EmitFMA)) {
-      // todo: this is garbage
-      e.vmovapd(e.xmm3, src1);
-      e.vfmsub213sd(e.xmm3, src2, src3);
-      e.vmovapd(i.dest, e.xmm3);
-    } else {
-      // todo: might need to use x87 in this case...
-      e.vmulsd(e.xmm3, src1, src2);
-      e.vsubsd(i.dest, e.xmm3, src3);
-    }
+    EmitScalarFma(e, i, true);
   }
 };
 struct MUL_SUB_V128
     : Sequence<MUL_SUB_V128,
                I<OPCODE_MUL_SUB, V128Op, V128Op, V128Op, V128Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
-    e.ChangeMxcsrMode(MXCSRMode::Vmx);
-
-    Xmm src1 = GetInputRegOrConstant(e, i.src1, e.xmm0);
-    Xmm src2 = GetInputRegOrConstant(e, i.src2, e.xmm1);
-    Xmm src3 = GetInputRegOrConstant(e, i.src3, e.xmm2);
-    if (e.IsFeatureEnabled(kX64EmitFMA)) {
-      // todo: this is garbage
-      e.vmovaps(e.xmm3, src1);
-      e.vfmsub213ps(e.xmm3, src2, src3);
-      e.vmovaps(i.dest, e.xmm3);
-    } else {
-      // todo: might need to use x87 in this case...
-      e.vmulps(e.xmm3, src1, src2);
-      e.vsubps(i.dest, e.xmm3, src3);
-    }
+    EmitVectorFma(e, i, true);
   }
 };
 EMITTER_OPCODE_TABLE(OPCODE_MUL_SUB, MUL_SUB_F64, MUL_SUB_V128);
@@ -2107,7 +2187,9 @@ struct SQRT_F32 : Sequence<SQRT_F32, I<OPCODE_SQRT, F32Op, F32Op>> {
 struct SQRT_F64 : Sequence<SQRT_F64, I<OPCODE_SQRT, F64Op, F64Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
     e.ChangeMxcsrMode(MXCSRMode::Fpu);
-    e.vsqrtsd(i.dest, GetInputRegOrConstant(e, i.src1, e.xmm0));
+    Xmm src = GetInputRegOrConstant(e, i.src1, e.xmm0);
+    e.vsqrtsd(e.xmm2, src);
+    EmitScalarResult(e, i.dest.reg(), src, src);
   }
 };
 struct SQRT_V128 : Sequence<SQRT_V128, I<OPCODE_SQRT, V128Op, V128Op>> {
@@ -2225,7 +2307,7 @@ struct POW2_V128 : Sequence<POW2_V128, I<OPCODE_POW2, V128Op, V128Op>> {
     alignas(16) float values[4];
     _mm_store_ps(values, src);
     for (size_t i = 0; i < 4; ++i) {
-      values[i] = std::exp2(values[i]);
+      values[i] = ppc::VmxExp2(values[i]);
     }
     return _mm_load_ps(values);
   }
@@ -2267,7 +2349,7 @@ struct LOG2_V128 : Sequence<LOG2_V128, I<OPCODE_LOG2, V128Op, V128Op>> {
     alignas(16) float values[4];
     _mm_store_ps(values, src);
     for (size_t i = 0; i < 4; ++i) {
-      values[i] = std::log2(values[i]);
+      values[i] = ppc::VmxLog2(values[i]);
     }
     return _mm_load_ps(values);
   }
@@ -3291,6 +3373,32 @@ struct SET_ROUNDING_MODE_I32
 };
 EMITTER_OPCODE_TABLE(OPCODE_SET_ROUNDING_MODE, SET_ROUNDING_MODE_I32);
 
+struct CLEAR_FP_EXCEPTIONS
+    : Sequence<CLEAR_FP_EXCEPTIONS, I<OPCODE_CLEAR_FP_EXCEPTIONS, VoidOp>> {
+  static void Emit(X64Emitter& e, const EmitArgType&) {
+    // The cached scalar control word has no pending exceptions.
+    e.LoadFpuMxcsrDirect();
+    e.ChangeMxcsrMode(MXCSRMode::Fpu, true);
+  }
+};
+EMITTER_OPCODE_TABLE(OPCODE_CLEAR_FP_EXCEPTIONS, CLEAR_FP_EXCEPTIONS);
+
+struct GET_FP_EXCEPTIONS
+    : Sequence<GET_FP_EXCEPTIONS, I<OPCODE_GET_FP_EXCEPTIONS, I32Op, F64Op>> {
+  static void Emit(X64Emitter& e, const EmitArgType& i) {
+    auto storage = e.dword[e.rsp + StackLayout::GUEST_SCRATCH];
+    e.vstmxcsr(storage);
+    e.mov(e.eax, storage);
+    // Drop the denormal operand flag between invalid and divide by zero.
+    e.mov(i.dest, e.eax);
+    e.and_(e.eax, 1);
+    e.shr(i.dest, 1);
+    e.and_(i.dest, 0x1E);
+    e.or_(i.dest, e.eax);
+  }
+};
+EMITTER_OPCODE_TABLE(OPCODE_GET_FP_EXCEPTIONS, GET_FP_EXCEPTIONS);
+
 static void MaybeYieldForwarder(void* ctx) { xe::threading::MaybeYield(); }
 // ============================================================================
 // OPCODE_DELAY_EXECUTION
@@ -3300,6 +3408,11 @@ struct DELAY_EXECUTION
   static void Emit(X64Emitter& e, const EmitArgType& i) {
     // todo: what if they dont have smt?
     if (cvars::delay_via_maybeyield) {
+#if XE_PLATFORM_ANDROID
+      if (i.instr->FollowsDelayExecution()) {
+        return;
+      }
+#endif
       e.CallNativeSafe((void*)MaybeYieldForwarder);
     } else {
       e.pause();

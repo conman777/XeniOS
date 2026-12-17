@@ -13,20 +13,26 @@
 
 #if XE_PLATFORM_ANDROID
 #include "xenia/gpu/vulkan/android_halo_experiment.h"
+#include "xenia/gpu/vulkan/android_memory_pressure.h"
 #endif
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
+#include <vector>
 
 #if XE_PLATFORM_ANDROID
 #include <unistd.h>
@@ -47,6 +53,7 @@
 #include "xenia/gpu/registers.h"
 #include "xenia/gpu/shader.h"
 #include "xenia/gpu/spirv_shader_translator.h"
+#include "xenia/gpu/vulkan/float_constants.h"
 #include "xenia/gpu/vulkan/vulkan_pipeline_cache.h"
 #include "xenia/gpu/vulkan/vulkan_render_target_cache.h"
 #include "xenia/gpu/vulkan/vulkan_shader.h"
@@ -65,8 +72,24 @@ DECLARE_uint32(halo_android_gpu_summary_ms);
 DECLARE_bool(occlusion_query_enable);
 DECLARE_bool(readback_memexport_fast);
 DECLARE_bool(submit_on_primary_buffer_end);
+DECLARE_bool(vulkan_gpu_timing);
+DECLARE_int32(vulkan_coarse_shading);
+DECLARE_int32(vulkan_debug_force_load_dont_care);
+DECLARE_uint32(vulkan_debug_framebuffer_max_height);
+DECLARE_bool(vulkan_render_pass_load_elision);
+DECLARE_bool(vulkan_transfer_skip_overwritten_by_clear_draw);
+DECLARE_bool(vulkan_transfer_skip_overwritten_depth_clear_color_src);
+DECLARE_bool(vulkan_clear_draw_load_elision);
+DECLARE_bool(vulkan_fast_clear_msaa_depth_alias);
 DECLARE_uint32(vulkan_memory_limit_mb);
 DECLARE_uint32(vulkan_texture_memory_limit_mb);
+DECLARE_uint32(vulkan_memexport_compute_group_size);
+
+DEFINE_bool(
+    vulkan_memexport_compute, false,
+    "Dispatch pure rasterizer-discard memory export vertex shaders via Vulkan "
+    "compute (vkCmdDispatch) instead of a 1x1 graphics render pass.",
+    "Vulkan");
 
 DEFINE_bool(
     vulkan_dynamic_rendering, true,
@@ -113,12 +136,32 @@ DEFINE_bool(readback_resolve_deferred, true,
             "the guest first accesses those pages (via page protection), "
             "instead of every resolve.",
             "GPU");
-DEFINE_uint32(readback_resolve_defer_min_kb, 256,
-            "With readback_resolve_deferred, only defer resolves larger than "
-            "this (KB); smaller ones (such as exposure luminance, which is "
-            "consumed through a path not covered by page protection) are copied "
-            "eagerly.",
+#if XE_PLATFORM_ANDROID
+#define XE_READBACK_RESOLVE_DEFER_MIN_KB_DEFAULT 16
+#else
+#define XE_READBACK_RESOLVE_DEFER_MIN_KB_DEFAULT 256
+#endif
+DEFINE_uint32(readback_resolve_defer_min_kb,
+              XE_READBACK_RESOLVE_DEFER_MIN_KB_DEFAULT,
+              "With readback_resolve_deferred, only defer resolves larger than "
+              "this (KB); smaller ones (such as tiny exposure luminance "
+              "resolves) are copied eagerly. Defaults to 16 KB on Android so "
+              "medium GPU-only resolves can enter adaptive dormant skipping "
+              "under readback_resolve_max_kb.",
+              "GPU");
+#undef XE_READBACK_RESOLVE_DEFER_MIN_KB_DEFAULT
+DEFINE_bool(readback_resolve_adaptive_gpu_copy, true,
+            "With readback_resolve_deferred in fast/some mode, skip the "
+            "GPU->staging copy and transfer barrier for large resolves that "
+            "the guest CPU has not accessed for "
+            "readback_resolve_adaptive_idle_frames consecutive resolves. "
+            "Page-fault traps remain armed so any later CPU access wakes "
+            "readback back up automatically.",
             "GPU");
+DEFINE_uint32(readback_resolve_adaptive_idle_frames, 4,
+              "Consecutive unaccessed deferred resolves before skipping "
+              "GPU->staging readback copies for that resolve key.",
+              "GPU");
 DEFINE_uint32(readback_resolve_max_kb, 0,
             "Only copy resolves up to this size (KB) back to guest memory for "
             "the CPU (0 = all). Games read back small results such as exposure "
@@ -128,6 +171,12 @@ DEFINE_bool(vulkan_debug_tiny_scissor, false,
             "Diagnostic: clamp guest draw scissors to 1x1 pixel to measure "
             "vertex cost without rasterization.",
             "Vulkan");
+DEFINE_double(vulkan_debug_scissor_fraction, 1.0,
+              "Diagnostic: keep only the top-left fraction (per axis) of each "
+              "guest draw's scissor/viewport area to estimate sub-native fill "
+              "savings. 1.0 = off. Transfers, clears and resolves are "
+              "unaffected.",
+              "Vulkan");
 DEFINE_bool(vulkan_log_render_pass_breaks, false,
             "Diagnostic: record the call stack of every render pass end and "
             "log the most frequent ones (module offsets) with each summary.",
@@ -139,11 +188,406 @@ DEFINE_bool(vulkan_debug_sync_after_request_textures, false,
 DEFINE_bool(vulkan_debug_reupload_constants, false,
             "Diagnostic: rewrite every constant buffer for every draw.",
             "GPU");
+#if XE_PLATFORM_ANDROID
+#define XE_GPU_VULKAN_REUSE_TEXTURE_DESCRIPTOR_SETS_DEFAULT true
+#else
+#define XE_GPU_VULKAN_REUSE_TEXTURE_DESCRIPTOR_SETS_DEFAULT false
+#endif
+DEFINE_bool(vulkan_reuse_texture_descriptor_sets,
+            XE_GPU_VULKAN_REUSE_TEXTURE_DESCRIPTOR_SETS_DEFAULT,
+            "Reuse matching texture descriptor sets within a submission and "
+            "frame. Enabled by default on Android.",
+            "GPU");
+#undef XE_GPU_VULKAN_REUSE_TEXTURE_DESCRIPTOR_SETS_DEFAULT
+#if XE_PLATFORM_ANDROID
+#define XE_GPU_VULKAN_DYNAMIC_CONSTANT_BUFFERS_DEFAULT true
+#else
+#define XE_GPU_VULKAN_DYNAMIC_CONSTANT_BUFFERS_DEFAULT false
+#endif
+DEFINE_bool(vulkan_dynamic_constant_buffers,
+            XE_GPU_VULKAN_DYNAMIC_CONSTANT_BUFFERS_DEFAULT,
+            "Bind the guest draw constant buffers as dynamic uniform buffers, "
+            "caching one descriptor set per combination of upload buffer "
+            "pages and passing the per-draw offsets when binding, instead of "
+            "allocating and writing a new descriptor set for almost every "
+            "draw. Enabled by default on Android. Read at startup; changing "
+            "it changes the pipeline layouts, so all pipelines are recreated.",
+            "GPU");
+#undef XE_GPU_VULKAN_DYNAMIC_CONSTANT_BUFFERS_DEFAULT
 DEFINE_bool(vulkan_debug_clear_textures_after_resolve, false,
             "Diagnostic: after every resolve, wait for the GPU and clear the "
             "whole texture cache (rules out stale textures over resolved "
             "memory). Very slow.",
             "GPU");
+#if XE_PLATFORM_ANDROID
+#define XE_GPU_VULKAN_MEMEXPORT_SKIP_POINT_EXPANSION_DEFAULT true
+#else
+#define XE_GPU_VULKAN_MEMEXPORT_SKIP_POINT_EXPANSION_DEFAULT false
+#endif
+DEFINE_bool(
+    vulkan_memexport_skip_point_expansion,
+    XE_GPU_VULKAN_MEMEXPORT_SKIP_POINT_EXPANSION_DEFAULT,
+    "For pure rasterizer-discard auto-indexed kPointList memory export draws, "
+    "skip kPointListAsTriangleStrip 4x vertex expansion and execute unexpanded "
+    "VK_PRIMITIVE_TOPOLOGY_POINT_LIST directly in the graphics 1x1 pass. "
+    "Enabled by default on Android.",
+    "Vulkan");
+#undef XE_GPU_VULKAN_MEMEXPORT_SKIP_POINT_EXPANSION_DEFAULT
+DEFINE_bool(
+    odin_sim_pacing, false,
+    "Pace host swaps in real time to the calibrated AYN Odin2 Portal "
+    "(Adreno 740 @ 680 MHz) frame time predicted from per-frame GPU pass, "
+    "draw, transfer, dispatch, copy, and hoisted-upload work.",
+    "GPU");
+DEFINE_double(
+    odin_sim_clock_mhz, 680.0,
+    "Target Odin2 Portal Adreno 740 GPU clock in MHz used by "
+    "odin_sim_pacing (default 680 MHz peak sustained).",
+    "GPU");
+DEFINE_string(
+    frame_telemetry_path, "",
+    "Optional CSV path to write per-swap smoothness, frame-pacing jitter, "
+    "GPU workload, coarse shading, pipeline completeness, and Odin2 "
+    "predicted frame time telemetry.",
+    "GPU");
+
+namespace {
+std::mutex g_odin_sim_stats_mutex;
+xe::gpu::vulkan::VulkanCommandProcessor::OdinSimLiveStats g_odin_sim_stats;
+
+double ComputeOdinPredictedGpuMs(double guest_passes, double guest_draws,
+                                 double transfer_passes, double other_passes,
+                                 double dispatches, double copies,
+                                 double hoisted_uploads, double render_passes,
+                                 double total_draws, bool has_cat_timing,
+                                 double clock_mhz) {
+  double ms_at_680 = 0.0;
+  if (has_cat_timing) {
+    // Calibrated cat_physics weights matching tools/android/odin_perf_model.py.
+    ms_at_680 = guest_passes * 0.0766 + guest_draws * 0.00828 +
+                transfer_passes * 0.1102 + other_passes * 0.0409 +
+                dispatches * 0.0459 + copies * 0.0241 +
+                hoisted_uploads * 0.0058;
+  } else {
+    // Fallback gpuwork_fallback weights when vulkan_gpu_timing is off.
+    ms_at_680 = render_passes * 0.05805 + total_draws * 0.00954 +
+                dispatches * 0.0459 + copies * 0.0241 +
+                hoisted_uploads * 0.0058;
+  }
+  double clamped_mhz = clock_mhz > 100.0 ? clock_mhz : 680.0;
+  return ms_at_680 * (680.0 / clamped_mhz);
+}
+
+void UpdateOdinSimLiveStatsAndPacing(bool guest_output_refreshed) {
+  static uint64_t sim_swap_total = 0;
+  static uint64_t sim_refreshed_total = 0;
+  static xe::gpu::vulkan::DeferredCommandBuffer::WorkStats pace_last_work;
+  static xe::gpu::vulkan::DeferredCommandBuffer::CategoryTiming pace_last_cat
+      [size_t(xe::gpu::vulkan::DeferredCommandBuffer::TimedPassCategory::kCount)];
+  static uint64_t pace_pending_swaps = 0;
+  static bool pace_initialized = false;
+  static double pace_ewma_ms = 0.0;
+  static double pace_ewma_fps = 0.0;
+  static double last_gp = 0.0;
+  static double last_tp = 0.0;
+  static double last_gdraws = 0.0;
+  static double last_disp = 0.0;
+  static double last_copy = 0.0;
+  static bool last_has_cat = false;
+  static std::chrono::steady_clock::time_point pace_last_swap_tp;
+  static bool pace_has_prev_tp = false;
+
+  ++sim_swap_total;
+  if (guest_output_refreshed) {
+    ++sim_refreshed_total;
+  }
+
+  using DCB = xe::gpu::vulkan::DeferredCommandBuffer;
+  const DCB::WorkStats& work_now = DCB::work_stats();
+  const DCB::CategoryTiming* cat_now = DCB::category_timing();
+  constexpr size_t kCatCount = size_t(DCB::TimedPassCategory::kCount);
+
+  if (!pace_initialized) {
+    pace_last_work = work_now;
+    std::copy(cat_now, cat_now + kCatCount, pace_last_cat);
+    pace_last_swap_tp = std::chrono::steady_clock::now();
+    pace_has_prev_tp = true;
+    pace_initialized = true;
+    return;
+  }
+
+  ++pace_pending_swaps;
+  const auto& g_now = cat_now[size_t(DCB::TimedPassCategory::kGuest)];
+  const auto& g_prev = pace_last_cat[size_t(DCB::TimedPassCategory::kGuest)];
+  const auto& t_now = cat_now[size_t(DCB::TimedPassCategory::kTransfer)];
+  const auto& t_prev = pace_last_cat[size_t(DCB::TimedPassCategory::kTransfer)];
+  const auto& o_now = cat_now[size_t(DCB::TimedPassCategory::kOther)];
+  const auto& o_prev = pace_last_cat[size_t(DCB::TimedPassCategory::kOther)];
+
+  double d_gp_raw = double(g_now.passes - g_prev.passes);
+  double d_tp_raw = double(t_now.passes - t_prev.passes);
+  double d_op_raw = double(o_now.passes - o_prev.passes);
+  bool has_cat = (d_gp_raw + d_tp_raw + d_op_raw) > 0.0;
+
+  if (has_cat || pace_pending_swaps >= 4) {
+    double inv_n = 1.0 / double(pace_pending_swaps);
+    double d_rp = double(work_now.render_passes - pace_last_work.render_passes) * inv_n;
+    double d_draws = double(work_now.draws - pace_last_work.draws) * inv_n;
+    double d_disp = double(work_now.dispatches - pace_last_work.dispatches) * inv_n;
+    double d_copy = double(work_now.copies - pace_last_work.copies) * inv_n;
+    double d_hoist =
+        double(work_now.hoisted_uploads - pace_last_work.hoisted_uploads) * inv_n;
+    double d_gp = d_gp_raw * inv_n;
+    double d_tp = d_tp_raw * inv_n;
+    double d_op = d_op_raw * inv_n;
+    double d_tdraws = double(t_now.transfer_draws - t_prev.transfer_draws) * inv_n;
+    double d_gdraws = std::max(0.0, d_draws - d_tdraws);
+
+    double frame_pred_ms = ComputeOdinPredictedGpuMs(
+        d_gp, d_gdraws, d_tp, d_op, d_disp, d_copy, d_hoist, d_rp, d_draws,
+        has_cat, cvars::odin_sim_clock_mhz);
+    if (frame_pred_ms > 0.1) {
+      pace_ewma_ms = pace_ewma_ms > 0.0
+                         ? (pace_ewma_ms * 0.85 + frame_pred_ms * 0.15)
+                         : frame_pred_ms;
+    }
+    last_gp = d_gp;
+    last_tp = d_tp;
+    last_gdraws = has_cat ? d_gdraws : d_draws;
+    last_disp = d_disp;
+    last_copy = d_copy;
+    last_has_cat = has_cat;
+    pace_last_work = work_now;
+    std::copy(cat_now, cat_now + kCatCount, pace_last_cat);
+    pace_pending_swaps = 0;
+  }
+
+  auto now_tp = std::chrono::steady_clock::now();
+  if (cvars::odin_sim_pacing && pace_has_prev_tp && pace_ewma_ms > 1.0) {
+    auto target_tp =
+        pace_last_swap_tp +
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double, std::milli>(pace_ewma_ms));
+    if (target_tp > now_tp) {
+      auto coarse_until = target_tp - std::chrono::milliseconds(2);
+      if (coarse_until > now_tp) {
+        std::this_thread::sleep_until(coarse_until);
+      }
+      while (std::chrono::steady_clock::now() < target_tp) {
+        std::this_thread::yield();
+      }
+      now_tp = std::chrono::steady_clock::now();
+    }
+  }
+  if (pace_has_prev_tp) {
+    double swap_dt_ms =
+        std::chrono::duration<double, std::milli>(now_tp - pace_last_swap_tp)
+            .count();
+    if (swap_dt_ms > 0.5 && swap_dt_ms < 2000.0) {
+      double inst_fps = 1000.0 / swap_dt_ms;
+      pace_ewma_fps = pace_ewma_fps > 0.0
+                          ? (pace_ewma_fps * 0.85 + inst_fps * 0.15)
+                          : inst_fps;
+    }
+  }
+  pace_last_swap_tp = now_tp;
+  pace_has_prev_tp = true;
+  {
+    std::lock_guard<std::mutex> lock(g_odin_sim_stats_mutex);
+    g_odin_sim_stats.live_swap_fps = pace_ewma_fps;
+    g_odin_sim_stats.live_refresh_fps = pace_ewma_fps;
+    g_odin_sim_stats.predicted_odin_gpu_ms = pace_ewma_ms;
+    g_odin_sim_stats.predicted_odin_fps =
+        pace_ewma_ms > 0.1 ? std::min(30.0, 1000.0 / pace_ewma_ms) : 0.0;
+    g_odin_sim_stats.guest_passes = last_gp;
+    g_odin_sim_stats.transfer_passes = last_tp;
+    g_odin_sim_stats.guest_draws = last_gdraws;
+    g_odin_sim_stats.dispatches = last_disp;
+    g_odin_sim_stats.copies = last_copy;
+    g_odin_sim_stats.total_swaps = sim_swap_total;
+    g_odin_sim_stats.total_refreshed = sim_refreshed_total;
+    g_odin_sim_stats.using_cat_physics = last_has_cat;
+  }
+}
+
+struct FrameTelemetryState {
+  std::mutex mutex;
+  std::ofstream file;
+  std::string opened_path;
+  bool header_written = false;
+  bool prev_initialized = false;
+  uint64_t swap_idx = 0;
+  uint64_t prev_swap_us = 0;
+  double prev_frametime_ms = 0.0;
+  uint32_t cached_gpu_mhz = 0;
+  xe::gpu::vulkan::DeferredCommandBuffer::WorkStats prev_work{};
+  xe::gpu::vulkan::DeferredCommandBuffer::CategoryTiming prev_cat
+      [size_t(xe::gpu::vulkan::DeferredCommandBuffer::TimedPassCategory::kCount)];
+};
+
+FrameTelemetryState& GetFrameTelemetryState() {
+  static FrameTelemetryState state;
+  return state;
+}
+
+void CloseFrameTelemetryWriter() {
+  auto& st = GetFrameTelemetryState();
+  std::lock_guard<std::mutex> lock(st.mutex);
+  if (st.file.is_open()) {
+    st.file.flush();
+    st.file.close();
+  }
+  st.opened_path.clear();
+  st.header_written = false;
+}
+
+void RecordPerSwapFrameTelemetry(
+    uint64_t now_us, uint64_t uptime_ms, double swap_cpu_ms,
+    bool guest_output_refreshed, int64_t replay_frame,
+    uint32_t null_pipelines, uint32_t compiling_pipelines, uint64_t kgsl_mb,
+    uint32_t gpu_mhz, double odin_ewma_ms) {
+  const std::string& path_str = cvars::frame_telemetry_path;
+  if (path_str.empty()) {
+    return;
+  }
+  auto& st = GetFrameTelemetryState();
+  std::lock_guard<std::mutex> lock(st.mutex);
+  if (!st.file.is_open() || st.opened_path != path_str) {
+    if (st.file.is_open()) {
+      st.file.flush();
+      st.file.close();
+    }
+    std::filesystem::path out_path = xe::to_path(path_str);
+    std::error_code ec;
+    if (out_path.has_parent_path()) {
+      std::filesystem::create_directories(out_path.parent_path(), ec);
+    }
+    st.file.open(out_path, std::ios::out | std::ios::trunc);
+    if (!st.file.is_open()) {
+      XELOGW("FrameTelemetry: Failed to open '{}'", path_str);
+      return;
+    }
+    st.opened_path = path_str;
+    st.file << "swap_idx,replay_frame,uptime_ms,frametime_ms,jitter_ms,"
+               "swap_cpu_ms,refreshed,render_passes,draws,coarse_draws,"
+               "coarse_eligible,dispatches,copies,memexport_draws,"
+               "uploaded_kib,readback_waits,null_pipelines,"
+               "compiling_pipelines,kgsl_mb,gpu_mhz,odin_pred_ms,"
+               "odin_ewma_ms\n";
+    st.header_written = true;
+    st.prev_initialized = false;
+    st.swap_idx = 0;
+    st.prev_swap_us = 0;
+    st.prev_frametime_ms = 0.0;
+    XELOGI("FrameTelemetry: Writing per-swap CSV to '{}'", path_str);
+  }
+
+  using DCB = xe::gpu::vulkan::DeferredCommandBuffer;
+  const DCB::WorkStats& work_now = DCB::work_stats();
+  const DCB::CategoryTiming* cat_now = DCB::category_timing();
+  constexpr size_t kCatCount = size_t(DCB::TimedPassCategory::kCount);
+
+  ++st.swap_idx;
+  double frametime_ms = 0.0;
+  double jitter_ms = 0.0;
+  if (st.prev_swap_us && now_us > st.prev_swap_us) {
+    frametime_ms = double(now_us - st.prev_swap_us) / 1000.0;
+    if (st.prev_frametime_ms > 0.0) {
+      jitter_ms = std::fabs(frametime_ms - st.prev_frametime_ms);
+    }
+    st.prev_frametime_ms = frametime_ms;
+  }
+  st.prev_swap_us = now_us;
+
+  uint64_t d_rp = 0, d_draws = 0, d_coarse = 0, d_coarse_elig = 0;
+  uint64_t d_disp = 0, d_copies = 0, d_memexp = 0, d_upload_bytes = 0;
+  uint64_t d_rb_waits = 0, d_hoist = 0;
+  double odin_pred_ms = 0.0;
+  if (st.prev_initialized) {
+    d_rp = work_now.render_passes - st.prev_work.render_passes;
+    d_draws = work_now.draws - st.prev_work.draws;
+    d_coarse = work_now.coarse_draws - st.prev_work.coarse_draws;
+    d_coarse_elig =
+        work_now.coarse_eligible_draws - st.prev_work.coarse_eligible_draws;
+    d_disp = work_now.dispatches - st.prev_work.dispatches;
+    d_copies = work_now.copies - st.prev_work.copies;
+    d_memexp = work_now.memexport_draws - st.prev_work.memexport_draws;
+    d_upload_bytes = work_now.upload_bytes - st.prev_work.upload_bytes;
+    d_rb_waits = work_now.readback_waits - st.prev_work.readback_waits;
+    d_hoist = work_now.hoisted_uploads - st.prev_work.hoisted_uploads;
+
+    const auto& g_now = cat_now[size_t(DCB::TimedPassCategory::kGuest)];
+    const auto& g_prev = st.prev_cat[size_t(DCB::TimedPassCategory::kGuest)];
+    const auto& t_now = cat_now[size_t(DCB::TimedPassCategory::kTransfer)];
+    const auto& t_prev = st.prev_cat[size_t(DCB::TimedPassCategory::kTransfer)];
+    const auto& o_now = cat_now[size_t(DCB::TimedPassCategory::kOther)];
+    const auto& o_prev = st.prev_cat[size_t(DCB::TimedPassCategory::kOther)];
+    double d_gp = double(g_now.passes - g_prev.passes);
+    double d_tp = double(t_now.passes - t_prev.passes);
+    double d_op = double(o_now.passes - o_prev.passes);
+    bool has_cat = (d_gp + d_tp + d_op) > 0.0;
+    double d_tdraws = double(t_now.transfer_draws - t_prev.transfer_draws);
+    double d_gdraws = std::max(0.0, double(d_draws) - d_tdraws);
+    odin_pred_ms = ComputeOdinPredictedGpuMs(
+        d_gp, d_gdraws, d_tp, d_op, double(d_disp), double(d_copies),
+        double(d_hoist), double(d_rp), double(d_draws), has_cat,
+        cvars::odin_sim_clock_mhz);
+  }
+  st.prev_work = work_now;
+  std::copy(cat_now, cat_now + kCatCount, st.prev_cat);
+  st.prev_initialized = true;
+
+  char line[512];
+  int n = std::snprintf(
+      line, sizeof(line),
+      "%llu,%lld,%llu,%.3f,%.3f,%.3f,%u,%llu,%llu,%llu,%llu,%llu,%llu,%llu,"
+      "%.1f,%llu,%u,%u,%llu,%u,%.3f,%.3f\n",
+      static_cast<unsigned long long>(st.swap_idx),
+      static_cast<long long>(replay_frame),
+      static_cast<unsigned long long>(uptime_ms), frametime_ms, jitter_ms,
+      swap_cpu_ms, guest_output_refreshed ? 1u : 0u,
+      static_cast<unsigned long long>(d_rp),
+      static_cast<unsigned long long>(d_draws),
+      static_cast<unsigned long long>(d_coarse),
+      static_cast<unsigned long long>(d_coarse_elig),
+      static_cast<unsigned long long>(d_disp),
+      static_cast<unsigned long long>(d_copies),
+      static_cast<unsigned long long>(d_memexp),
+      double(d_upload_bytes) / 1024.0,
+      static_cast<unsigned long long>(d_rb_waits), null_pipelines,
+      compiling_pipelines, static_cast<unsigned long long>(kgsl_mb), gpu_mhz,
+      odin_pred_ms, odin_ewma_ms);
+  if (n > 0) {
+    st.file.write(line, std::min<size_t>(size_t(n), sizeof(line) - 1));
+    if ((st.swap_idx % 30) == 0) {
+      st.file.flush();
+    }
+  }
+}
+
+double PercentileSorted(const std::vector<double>& sorted, double pct) {
+  if (sorted.empty()) {
+    return 0.0;
+  }
+  double idx = (pct / 100.0) * double(sorted.size() - 1);
+  size_t lo = size_t(std::floor(idx));
+  size_t hi = std::min(sorted.size() - 1, lo + 1);
+  double frac = idx - double(lo);
+  return sorted[lo] * (1.0 - frac) + sorted[hi] * frac;
+}
+}  // namespace
+
+namespace xe {
+namespace gpu {
+namespace vulkan {
+VulkanCommandProcessor::OdinSimLiveStats
+VulkanCommandProcessor::GetOdinSimLiveStats() {
+  std::lock_guard<std::mutex> lock(g_odin_sim_stats_mutex);
+  return g_odin_sim_stats;
+}
+}  // namespace vulkan
+}  // namespace gpu
+}  // namespace xe
 
 #if XE_PLATFORM_ANDROID
 #include <jni.h>
@@ -154,6 +598,8 @@ Java_jp_xenios_emulator_EmulatorActivity_getGuestFrameCountNative(JNIEnv*,
                                                                   jobject) {
   return jlong(g_android_guest_frame_count.load(std::memory_order_relaxed));
 }
+#else
+static std::atomic<uint64_t> g_android_guest_frame_count{0};
 #endif  // XE_PLATFORM_ANDROID
 
 #if XE_PLATFORM_ANDROID
@@ -223,6 +669,84 @@ namespace xe {
 namespace gpu {
 namespace vulkan {
 
+namespace {
+
+// vulkan_transfer_skip_overwritten_by_clear_draw: whether the state of the
+// draw is that of a clear writing every sample of both depth and stencil it
+// covers regardless of their previous values, with one rectangle. Whether the
+// rectangle actually covers anything is checked later, when the draw is about
+// to be recorded.
+VulkanRenderTargetCache::DepthOverwriteState GetClearDrawDepthOverwriteState(
+    const RegisterFile& regs, bool is_rasterization_done,
+    bool pixel_shader_used, bool memexport_used,
+    reg::RB_DEPTHCONTROL normalized_depth_control,
+    uint32_t normalized_color_mask, bool host_state_supported) {
+  using State = VulkanRenderTargetCache::DepthOverwriteState;
+  if (!cvars::vulkan_transfer_skip_overwritten_by_clear_draw &&
+      !(cvars::vulkan_clear_draw_load_elision &&
+        cvars::vulkan_render_pass_load_elision)) {
+    return State::kNotEvaluated;
+  }
+  const xenos::EdramMode edram_mode =
+      regs.Get<reg::RB_MODECONTROL>().edram_mode;
+  if (!is_rasterization_done || normalized_color_mask ||
+      (edram_mode != xenos::EdramMode::kColorDepth &&
+       edram_mode != xenos::EdramMode::kDepthOnly)) {
+    return State::kRejectColorOrPixelShader;
+  }
+  // No pixel shader means no discarding (kill, alpha test, alpha to coverage)
+  // and no depth output - see draw_util::IsPixelShaderNeededWithRasterization.
+  if (pixel_shader_used || memexport_used) {
+    return State::kRejectPixelShaderNeeded;
+  }
+  // Rectangle lists are not polygonal - not culled, and always filled.
+  auto vgt_draw_initiator = regs.Get<reg::VGT_DRAW_INITIATOR>();
+  if (vgt_draw_initiator.prim_type != xenos::PrimitiveType::kRectangleList ||
+      vgt_draw_initiator.num_indices != 3) {
+    return State::kRejectPrimitive;
+  }
+  if (!normalized_depth_control.z_enable ||
+      !normalized_depth_control.z_write_enable ||
+      normalized_depth_control.zfunc != xenos::CompareFunction::kAlways) {
+    return State::kRejectDepthNotOverwritten;
+  }
+  // With the depth test always passing, the stencil test always passing means
+  // the depth pass operation is always performed - it must not depend on the
+  // previous value, and must write all the bits.
+  auto is_stencil_overwritten = [](xenos::CompareFunction function,
+                                   xenos::StencilOp depth_pass_op,
+                                   uint32_t write_mask) -> bool {
+    return function == xenos::CompareFunction::kAlways &&
+           (depth_pass_op == xenos::StencilOp::kReplace ||
+            depth_pass_op == xenos::StencilOp::kZero) &&
+           write_mask == 0xFF;
+  };
+  if (!normalized_depth_control.stencil_enable ||
+      !is_stencil_overwritten(
+          normalized_depth_control.stencilfunc,
+          normalized_depth_control.stencilzpass,
+          regs.Get<reg::RB_STENCILREFMASK>().stencilwritemask) ||
+      (normalized_depth_control.backface_enable &&
+       !is_stencil_overwritten(
+           normalized_depth_control.stencilfunc_bf,
+           normalized_depth_control.stencilzpass_bf,
+           regs.Get<reg::RB_STENCILREFMASK>(XE_GPU_REG_RB_STENCILREFMASK_BF)
+               .stencilwritemask))) {
+    if (cvars::vulkan_transfer_skip_overwritten_by_clear_draw &&
+        cvars::vulkan_transfer_skip_overwritten_depth_clear_color_src &&
+        !normalized_depth_control.stencil_enable && host_state_supported) {
+      return State::kCandidateDepthOnly;
+    }
+    return State::kRejectStencilNotOverwritten;
+  }
+  if (!host_state_supported) {
+    return State::kRejectHostState;
+  }
+  return State::kCandidate;
+}
+
+}  // namespace
+
 #if XE_PLATFORM_ANDROID
 namespace {
 
@@ -271,6 +795,15 @@ uint64_t ReadAndroidKgslProcessMemoryUsage() {
 uint64_t ReadAndroidGpuMemoryUsageWithFallback(uint64_t vulkan_heap_bytes) {
   const uint64_t kgsl_bytes = ReadAndroidKgslProcessMemoryUsage();
   return kgsl_bytes ? kgsl_bytes : vulkan_heap_bytes;
+}
+
+uint32_t ReadAndroidKgslGpuClockMhz() {
+  std::ifstream clk_file("/sys/class/kgsl/kgsl-3d0/gpuclk");
+  uint64_t hz = 0;
+  if (clk_file >> hz && hz > 0) {
+    return static_cast<uint32_t>(hz / 1000000);
+  }
+  return 0;
 }
 
 struct AndroidRawImageStats {
@@ -846,6 +1379,12 @@ bool VulkanCommandProcessor::RestoreSaveStateEdramSnapshot(
   dfn.vkUnmapMemory(device, upload_memory);
 
   render_target_cache_->ClearCache("save-state restore");
+  // Save states replace the register file without WriteRegister callbacks.
+  // A game may subsequently write the same values as the restored snapshot.
+  current_constant_buffers_up_to_date_ = 0;
+  if (texture_cache_) {
+    texture_cache_->TextureFetchConstantsWritten(0, 31);
+  }
   if (!BeginSubmission(true)) {
     dfn.vkDestroyBuffer(device, upload_buffer, nullptr);
     dfn.vkFreeMemory(device, upload_memory, nullptr);
@@ -1117,7 +1656,8 @@ bool VulkanCommandProcessor::SetupContext() {
         VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT;
     guest_shader_vertex_stages_ |= VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
   }
-  if (!device_properties.vertexPipelineStoresAndAtomics) {
+  if (!device_properties.vertexPipelineStoresAndAtomics ||
+      cvars::vulkan_memexport_compute) {
     // For memory export from vertex shaders converted to compute shaders.
     guest_shader_pipeline_stages_ |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     guest_shader_vertex_stages_ |= VK_SHADER_STAGE_COMPUTE_BIT;
@@ -1125,11 +1665,44 @@ bool VulkanCommandProcessor::SetupContext() {
 
   // 16384 is bigger than any single uniform buffer that Xenia needs, but is the
   // minimum maxUniformBufferRange, thus the safe minimum amount.
-  uniform_buffer_pool_ = std::make_unique<ui::vulkan::VulkanUploadBufferPool>(
-      vulkan_device, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+  // The page size passed here is a lower bound of every page VkBuffer size
+  // (the pool may only round it up or grow it into the allocation padding).
+  uniform_buffer_pool_page_size_min_ =
       xe::align(std::max(ui::GraphicsUploadBufferPool::kDefaultPageSize,
                          size_t(16384)),
-                size_t(device_properties.minUniformBufferOffsetAlignment)));
+                size_t(device_properties.minUniformBufferOffsetAlignment));
+  uniform_buffer_pool_ = std::make_unique<ui::vulkan::VulkanUploadBufferPool>(
+      vulkan_device, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+      uniform_buffer_pool_page_size_min_);
+  constants_dynamic_offsets_ =
+      cvars::vulkan_dynamic_constant_buffers &&
+      device_properties.maxDescriptorSetUniformBuffersDynamic >=
+          SpirvShaderTranslator::kConstantBufferCount &&
+      uniform_buffer_pool_page_size_min_ >=
+          size_t(kConstantsDynamicFloatConstantsRange);
+  if (cvars::vulkan_dynamic_constant_buffers && !constants_dynamic_offsets_) {
+    XELOGW(
+        "Vulkan: dynamic constant buffers unsupported "
+        "(maxDescriptorSetUniformBuffersDynamic {}), using regular uniform "
+        "buffer descriptors",
+        device_properties.maxDescriptorSetUniformBuffersDynamic);
+  }
+  constants_dynamic_descriptor_sets_.clear();
+  constants_dynamic_descriptor_sets_free_.clear();
+  constants_dynamic_descriptor_allocator_.reset();
+  if (constants_dynamic_offsets_) {
+    VkDescriptorPoolSize constants_dynamic_descriptor_pool_size;
+    constants_dynamic_descriptor_pool_size.type =
+        VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+    constants_dynamic_descriptor_pool_size.descriptorCount =
+        SpirvShaderTranslator::kConstantBufferCount *
+        kConstantsDynamicDescriptorPoolSetCount;
+    constants_dynamic_descriptor_allocator_ =
+        std::make_unique<ui::vulkan::LinkedTypeDescriptorSetAllocator>(
+            vulkan_device, &constants_dynamic_descriptor_pool_size, 1,
+            kConstantsDynamicDescriptorPoolSetCount);
+    XELOGI("Vulkan: using dynamic uniform buffers for guest draw constants");
+  }
 
   // Descriptor set layouts that don't depend on the setup of other subsystems.
   VkShaderStageFlags guest_shader_stages =
@@ -1155,7 +1728,9 @@ bool VulkanCommandProcessor::SetupContext() {
     VkDescriptorSetLayoutBinding& constants_binding =
         descriptor_set_layout_bindings_constants[i];
     constants_binding.binding = i;
-    constants_binding.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    constants_binding.descriptorType =
+        constants_dynamic_offsets_ ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+                                   : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
     constants_binding.descriptorCount = 1;
     constants_binding.pImmutableSamplers = nullptr;
   }
@@ -2199,6 +2774,7 @@ bool VulkanCommandProcessor::SetupContext() {
 }
 
 void VulkanCommandProcessor::ShutdownContext() {
+  CloseFrameTelemetryWriter();
   AwaitAllQueueOperationsCompletion();
 
   ShutdownOcclusionQueryResources();
@@ -2343,6 +2919,7 @@ void VulkanCommandProcessor::ShutdownContext() {
   shared_memory_.reset();
 
   ClearTransientDescriptorPools();
+  constants_dynamic_descriptor_allocator_.reset();
 
   for (const auto& pipeline_layout_pair : pipeline_layouts_) {
     dfn.vkDestroyPipelineLayout(
@@ -2435,6 +3012,16 @@ void VulkanCommandProcessor::ShutdownContext() {
 }
 
 void VulkanCommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
+  // Only shader constants are plain data. Replaying an identical scratch,
+  // coherency or gamma write must still run the base class's side effects.
+  // Compare raw bits so signed zero and distinct NaN payloads are preserved.
+  if (((index >= XE_GPU_REG_SHADER_CONSTANT_000_X &&
+        index <= XE_GPU_REG_SHADER_CONSTANT_FETCH_31_5) ||
+       (index >= XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031 &&
+        index <= XE_GPU_REG_SHADER_CONSTANT_LOOP_31)) &&
+      register_file_->values[index] == value) {
+    return;
+  }
   CommandProcessor::WriteRegister(index, value);
 
   if (index >= XE_GPU_REG_SHADER_CONSTANT_000_X &&
@@ -2469,23 +3056,90 @@ void VulkanCommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
       texture_cache_->TextureFetchConstantWritten(
           (index - XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0) / 6);
     }
-    // Invalidate vertex buffer cache for this fetch constant.
-    // Each vertex fetch constant is 2 DWORDs.
-    uint32_t vfetch_index = (index - XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0) / 2;
-    if (vfetch_index < 96) {
-      vertex_buffers_in_sync_[vfetch_index >> 6] &=
-          ~(uint64_t(1) << (vfetch_index & 63));
-    }
   }
 }
+
+// PM4 constant packets normally contain whole float4s or six-word fetch
+// constants. Compare all the raw words of one slot before invalidating it.
+template <size_t N>
+static bool WriteConstantSlot(uint32_t* dest, const uint32_t* source) {
+  uint32_t words[N];
+  for (size_t i = 0; i < N; ++i) {
+    words[i] = xe::load_and_swap<uint32_t>(source + i);
+  }
+  if (std::memcmp(dest, words, sizeof(words)) == 0) {
+    return false;
+  }
+  std::memcpy(dest, words, sizeof(words));
+  return true;
+}
+
 void VulkanCommandProcessor::WriteRegistersFromMem(uint32_t start_index,
                                                    uint32_t* base,
                                                    uint32_t num_registers) {
+  const uint32_t first_float = start_index - XE_GPU_REG_SHADER_CONSTANT_000_X;
+  if (first_float < 512 * 4 && num_registers <= 512 * 4 - first_float &&
+      !((first_float | num_registers) & 3)) {
+    uint32_t* dest = register_file_->values + start_index;
+    for (uint32_t i = 0; i < num_registers; i += 4) {
+      if (!WriteConstantSlot<4>(dest + i, base + i) || !frame_open_) {
+        continue;
+      }
+      const uint32_t slot = (first_float + i) >> 2;
+      const bool pixel = slot >= 256;
+      const auto* map = pixel ? current_float_constant_map_pixel_
+                              : current_float_constant_map_vertex_;
+      if (map[(slot & 255) >> 6] & (UINT64_C(1) << (slot & 63))) {
+        const uint32_t buffer =
+            pixel ? SpirvShaderTranslator::kConstantBufferFloatPixel
+                  : SpirvShaderTranslator::kConstantBufferFloatVertex;
+        current_constant_buffers_up_to_date_ &= ~(UINT32_C(1) << buffer);
+      }
+    }
+    return;
+  }
+  const uint32_t first_fetch =
+      start_index - XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0;
+  if (first_fetch < 32 * 6 && num_registers <= 32 * 6 - first_fetch &&
+      !(first_fetch % 6) && !(num_registers % 6)) {
+    uint32_t* dest = register_file_->values + start_index;
+    for (uint32_t i = 0; i < num_registers; i += 6) {
+      if (WriteConstantSlot<6>(dest + i, base + i)) {
+        current_constant_buffers_up_to_date_ &=
+            ~(UINT32_C(1) << SpirvShaderTranslator::kConstantBufferFetch);
+        if (texture_cache_) {
+          texture_cache_->TextureFetchConstantWritten((first_fetch + i) / 6);
+        }
+      }
+    }
+    return;
+  }
   for (uint32_t i = 0; i < num_registers; ++i) {
     uint32_t data = xe::load_and_swap<uint32_t>(base + i);
     VulkanCommandProcessor::WriteRegister(start_index + i, data);
   }
 }
+
+void VulkanCommandProcessor::WriteRegisterRangeFromRing(
+    xe::RingBuffer* ring, uint32_t start_index, uint32_t num_registers) {
+  // Keep wraparound, mixed ranges and registers with side effects on the
+  // scalar path, including their original per-word read pointer advances.
+  if (num_registers >= 4 && start_index >= XE_GPU_REG_SHADER_CONSTANT_000_X &&
+      start_index <= XE_GPU_REG_SHADER_CONSTANT_FETCH_31_5 &&
+      num_registers <=
+          XE_GPU_REG_SHADER_CONSTANT_FETCH_31_5 - start_index + 1 &&
+      num_registers <= (ring->capacity() - ring->read_offset()) / 4) {
+    WriteRegistersFromMem(start_index,
+                          reinterpret_cast<uint32_t*>(ring->read_ptr()),
+                          num_registers);
+    ring->AdvanceRead(num_registers * sizeof(uint32_t));
+    return;
+  }
+  for (uint32_t i = 0; i < num_registers; ++i) {
+    WriteRegister(start_index + i, ring->ReadAndSwap<uint32_t>());
+  }
+}
+
 void VulkanCommandProcessor::SparseBindBuffer(
     VkBuffer buffer, uint32_t bind_count, const VkSparseMemoryBind* binds,
     VkPipelineStageFlags wait_stage_mask) {
@@ -2514,13 +3168,10 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
                                        uint32_t frontbuffer_width,
                                        uint32_t frontbuffer_height) {
   SCOPE_profile_cpu_f("gpu");
-
-  // Reset vertex buffer cache at frame boundaries to pick up any memory
-  // changes. This still provides significant savings by avoiding redundant
-  // RequestRange calls within the same frame (potentially 100k+ calls reduced
-  // to a few hundred).
-  vertex_buffers_in_sync_[0] = 0;
-  vertex_buffers_in_sync_[1] = 0;
+  const uint64_t swap_entry_us = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
 
   ui::Presenter* presenter = graphics_system_->presenter();
   if (!presenter) {
@@ -2538,6 +3189,8 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
   xenos::TextureFormat frontbuffer_format;
   VkImageView swap_texture_view = VK_NULL_HANDLE;
 #if XE_PLATFORM_ANDROID
+  // Live experiment-file reload (rate-limited to 2 s inside Poll).
+  PollAndroidHaloExperiment();
   const AndroidHaloExperiment& android_halo_experiment =
       GetAndroidHaloExperiment();
   if (!android_halo_experiment.present_cpu_swap_texture) {
@@ -3115,9 +3768,50 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
         return true;
       });
 
-#if XE_PLATFORM_ANDROID
   if (guest_output_refreshed) {
+    g_android_guest_frame_count.fetch_add(1, std::memory_order_relaxed);
+    GraphicsSystem::NotifyGuestFramePresented();
     pipeline_cache_->EndPostRestoreWarmup();
+  }
+  const uint64_t swap_after_present_us = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+  const double swap_cpu_ms =
+      swap_after_present_us > swap_entry_us
+          ? double(swap_after_present_us - swap_entry_us) / 1000.0
+          : 0.0;
+  if (cvars::halo_android_diagnostics || cvars::odin_sim_pacing) {
+    UpdateOdinSimLiveStatsAndPacing(guest_output_refreshed);
+  }
+  if (!cvars::frame_telemetry_path.empty()) {
+    const uint64_t telem_now_us = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    VulkanPipelineCache::CreationStats pstats;
+    if (pipeline_cache_) {
+      pstats = pipeline_cache_->GetCreationStats();
+    }
+#if XE_PLATFORM_ANDROID
+    const uint64_t telem_kgsl_mb = android_kgsl_usage_ >> 20;
+    static uint32_t telem_cached_mhz = 0;
+    static uint64_t telem_mhz_tick = 0;
+    if ((telem_mhz_tick++ % 10) == 0) {
+      telem_cached_mhz = ReadAndroidKgslGpuClockMhz();
+    }
+    const uint32_t telem_gpu_mhz = telem_cached_mhz;
+#else
+    const uint64_t telem_kgsl_mb = 0;
+    const uint32_t telem_gpu_mhz = 0;
+#endif
+    const auto live_stats = GetOdinSimLiveStats();
+    RecordPerSwapFrameTelemetry(
+        telem_now_us, xe::Clock::QueryHostUptimeMillis(), swap_cpu_ms,
+        guest_output_refreshed, GraphicsSystem::GetActiveReplayFrame(),
+        static_cast<uint32_t>(pstats.null_handles),
+        static_cast<uint32_t>(pstats.queued + pstats.busy), telem_kgsl_mb,
+        telem_gpu_mhz, live_stats.predicted_odin_gpu_ms);
   }
   if (cvars::halo_android_diagnostics) {
     static uint32_t android_swap_total = 0;
@@ -3125,14 +3819,43 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
     static uint32_t android_swap_last_total = 0;
     static uint32_t android_swap_last_refreshed = 0;
     static uint64_t android_swap_last_summary_ms = 0;
+    static uint64_t android_swap_prev_frame_us = 0;
+    static double android_swap_prev_frame_ms = 0.0;
+    static double android_swap_max_frame_ms = 0.0;
+    static std::vector<double> android_swap_frame_ms_window;
+    static std::vector<double> android_swap_jitter_ms_window;
+    static uint32_t android_swap_missing_pipe_frames = 0;
 
     ++android_swap_total;
-    g_android_guest_frame_count.fetch_add(1, std::memory_order_relaxed);
     if (guest_output_refreshed) {
       ++android_swap_refreshed_total;
     }
+    if (pipeline_cache_) {
+      const auto pcur = pipeline_cache_->GetCreationStats();
+      if (pcur.null_handles > 0 || pcur.queued > 0 || pcur.busy > 0) {
+        ++android_swap_missing_pipe_frames;
+      }
+    }
 
     uint64_t now_ms = xe::Clock::QueryHostUptimeMillis();
+    const uint64_t now_us = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    if (android_swap_prev_frame_us && now_us > android_swap_prev_frame_us) {
+      const double frame_ms =
+          double(now_us - android_swap_prev_frame_us) / 1000.0;
+      if (frame_ms > android_swap_max_frame_ms) {
+        android_swap_max_frame_ms = frame_ms;
+      }
+      android_swap_frame_ms_window.push_back(frame_ms);
+      if (android_swap_prev_frame_ms > 0.0) {
+        android_swap_jitter_ms_window.push_back(
+            std::fabs(frame_ms - android_swap_prev_frame_ms));
+      }
+      android_swap_prev_frame_ms = frame_ms;
+    }
+    android_swap_prev_frame_us = now_us;
     uint32_t summary_interval_ms = cvars::halo_android_gpu_summary_ms
                                        ? cvars::halo_android_gpu_summary_ms
                                        : 5000;
@@ -3140,6 +3863,10 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
       android_swap_last_summary_ms = now_ms;
       android_swap_last_total = android_swap_total;
       android_swap_last_refreshed = android_swap_refreshed_total;
+      android_swap_max_frame_ms = 0.0;
+      android_swap_frame_ms_window.clear();
+      android_swap_jitter_ms_window.clear();
+      android_swap_missing_pipe_frames = 0;
     } else if (now_ms - android_swap_last_summary_ms >= summary_interval_ms) {
       uint32_t delta_swaps = android_swap_total - android_swap_last_total;
       uint32_t delta_refreshed =
@@ -3150,19 +3877,79 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
       if (pipeline_cache_) {
         pipeline_stats = pipeline_cache_->GetCreationStats();
       }
+      const int64_t replay_frame = GraphicsSystem::GetActiveReplayFrame();
+      const double max_frame_ms = android_swap_max_frame_ms;
+      android_swap_max_frame_ms = 0.0;
+#if XE_PLATFORM_ANDROID
+      const uint64_t kgsl_mb = android_kgsl_usage_ >> 20;
+      const uint32_t gpu_mhz = ReadAndroidKgslGpuClockMhz();
+#else
+      const uint64_t kgsl_mb = 0;
+      const uint32_t gpu_mhz = 0;
+#endif
       XELOGI(
           "HaloReach SwapSummary dt_ms={} swaps={} (+{}) refreshed={} (+{}) "
-          "swap_fps={:.1f} refresh_fps={:.1f} frontbuffer={}x{} format={} "
+          "swap_fps={:.1f} refresh_fps={:.1f} max_frame_ms={:.1f} "
+          "replay_frame={} kgsl_mb={} gpu_mhz={} frontbuffer={}x{} format={} "
           "refreshed_last={} pipelines live={} placeholders={} null={} "
-          "queued={} busy={} deferred={}",
-          dt_ms, android_swap_total, delta_swaps,
-          android_swap_refreshed_total, delta_refreshed,
-          delta_swaps / dt_seconds, delta_refreshed / dt_seconds,
-          frontbuffer_width_scaled, frontbuffer_height_scaled,
+          "queued={} busy={} deferred={} warming={}",
+          dt_ms, android_swap_total, delta_swaps, android_swap_refreshed_total,
+          delta_refreshed, delta_swaps / dt_seconds,
+          delta_refreshed / dt_seconds, max_frame_ms, replay_frame, kgsl_mb,
+          gpu_mhz, frontbuffer_width_scaled, frontbuffer_height_scaled,
           uint32_t(frontbuffer_format), uint32_t(guest_output_refreshed),
           pipeline_stats.live, pipeline_stats.placeholders,
           pipeline_stats.null_handles, pipeline_stats.queued,
-          pipeline_stats.busy, pipeline_stats.deferred);
+          pipeline_stats.busy, pipeline_stats.deferred,
+          pipeline_stats.warmup_remaining);
+      {
+        static uint64_t last_fp_draws = 0;
+        static uint64_t last_fp_coarse = 0;
+        const DeferredCommandBuffer::WorkStats& fp_work =
+            DeferredCommandBuffer::work_stats();
+        const uint64_t fp_d_draws = fp_work.draws - last_fp_draws;
+        const uint64_t fp_d_coarse = fp_work.coarse_draws - last_fp_coarse;
+        last_fp_draws = fp_work.draws;
+        last_fp_coarse = fp_work.coarse_draws;
+        const double coarse_pct =
+            fp_d_draws ? (100.0 * double(fp_d_coarse) / double(fp_d_draws))
+                       : 0.0;
+        uint32_t smooth_cnt = 0, stut50 = 0, stut67 = 0, stut100 = 0;
+        for (double f : android_swap_frame_ms_window) {
+          if (f >= 28.3 && f <= 38.3) ++smooth_cnt;
+          if (f > 50.0) ++stut50;
+          if (f > 66.7) ++stut67;
+          if (f > 100.0) ++stut100;
+        }
+        std::sort(android_swap_frame_ms_window.begin(),
+                  android_swap_frame_ms_window.end());
+        std::sort(android_swap_jitter_ms_window.begin(),
+                  android_swap_jitter_ms_window.end());
+        const double p50 = PercentileSorted(android_swap_frame_ms_window, 50.0);
+        const double p95 = PercentileSorted(android_swap_frame_ms_window, 95.0);
+        const double p99 = PercentileSorted(android_swap_frame_ms_window, 99.0);
+        const double jp50 =
+            PercentileSorted(android_swap_jitter_ms_window, 50.0);
+        const double jp95 =
+            PercentileSorted(android_swap_jitter_ms_window, 95.0);
+        const double low1_fps = p99 > 0.1 ? (1000.0 / p99) : 0.0;
+        const double smooth_pct =
+            android_swap_frame_ms_window.empty()
+                ? 0.0
+                : (100.0 * double(smooth_cnt) /
+                   double(android_swap_frame_ms_window.size()));
+        XELOGI(
+            "HaloReach FramePacing n={} p50_ms={:.1f} p95_ms={:.1f} "
+            "p99_ms={:.1f} max_ms={:.1f} low1_fps={:.1f} jitter_p50={:.1f} "
+            "jitter_p95={:.1f} smooth_pct={:.1f} stut50={} stut67={} "
+            "stut100={} coarse_pct={:.1f} missing_pipe_frames={}",
+            android_swap_frame_ms_window.size(), p50, p95, p99, max_frame_ms,
+            low1_fps, jp50, jp95, smooth_pct, stut50, stut67, stut100,
+            coarse_pct, android_swap_missing_pipe_frames);
+        android_swap_frame_ms_window.clear();
+        android_swap_jitter_ms_window.clear();
+        android_swap_missing_pipe_frames = 0;
+      }
       {
         static DeferredCommandBuffer::WorkStats last_work;
         const DeferredCommandBuffer::WorkStats& work =
@@ -3194,7 +3981,14 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
             "draws={:.1f} dispatches={:.1f} barriers={:.1f} copies={:.1f} "
             "clears={:.1f} hoisted_uploads={:.1f} draw_use skip={:.1f} "
             "raw={:.1f} waw_or_war={:.1f} other={:.1f} readback "
-            "copies={:.1f} kb={:.0f} waits={:.2f}",
+            "copies={:.1f} kb={:.0f} skip={:.1f} ({:.0f} kb) waits={:.2f} "
+            "memexport draws={:.1f} "
+            "discard={:.1f} kverts={:.1f} coarse_draws={:.1f} "
+            "indexed_draws={:.1f} index_binds={:.1f} "
+            "texture_writes={:.1f} texture_revisits={:.1f} "
+            "uploads={:.1f} uploaded_kib={:.0f} large_upload_kib={:.0f} "
+            "verified_uploads={:.1f} verified_kib={:.0f} "
+            "coarse_eligible={:.1f}",
             (work.render_passes - last_work.render_passes) * per_swap,
             (work.render_pass_pixels - last_work.render_pass_pixels) *
                 per_swap / 1e6,
@@ -3212,12 +4006,83 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
             (work.readback_copies - last_work.readback_copies) * per_swap,
             (work.readback_bytes - last_work.readback_bytes) * per_swap /
                 1024.0,
-            (work.readback_waits - last_work.readback_waits) * per_swap);
+            (work.readback_gpu_copies_skipped -
+             last_work.readback_gpu_copies_skipped) *
+                per_swap,
+            (work.readback_gpu_bytes_skipped -
+             last_work.readback_gpu_bytes_skipped) *
+                per_swap / 1024.0,
+            (work.readback_waits - last_work.readback_waits) * per_swap,
+            (work.memexport_draws - last_work.memexport_draws) * per_swap,
+            (work.memexport_discard_draws - last_work.memexport_discard_draws) *
+                per_swap,
+            (work.memexport_vertices - last_work.memexport_vertices) *
+                per_swap / 1000.0,
+            (work.coarse_draws - last_work.coarse_draws) * per_swap,
+            (work.indexed_draws - last_work.indexed_draws) * per_swap,
+            (work.index_buffer_binds - last_work.index_buffer_binds) * per_swap,
+            (work.texture_sets_written - last_work.texture_sets_written) *
+                per_swap,
+            (work.texture_sets_revisited - last_work.texture_sets_revisited) *
+                per_swap,
+            (work.upload_regions - last_work.upload_regions) * per_swap,
+            (work.upload_bytes - last_work.upload_bytes) * per_swap / 1024.0,
+            (work.large_upload_bytes - last_work.large_upload_bytes) *
+                per_swap / 1024.0,
+            (shared_memory_->verified_uploads() -
+             android_last_verified_uploads_) *
+                per_swap,
+            (shared_memory_->verified_upload_bytes() -
+             android_last_verified_upload_bytes_) *
+                per_swap / 1024.0,
+            (work.coarse_eligible_draws - last_work.coarse_eligible_draws) *
+                per_swap);
+        android_last_verified_uploads_ = shared_memory_->verified_uploads();
+        android_last_verified_upload_bytes_ =
+            shared_memory_->verified_upload_bytes();
+        if (cvars::vulkan_render_pass_load_elision ||
+            cvars::vulkan_debug_force_load_dont_care) {
+          XELOGI(
+              "HaloReach LoadElision per_swap elided={:.1f} rejected={:.1f} "
+              "forced={:.1f}",
+              (work.load_elided - last_work.load_elided) * per_swap,
+              (work.load_elision_rejected - last_work.load_elision_rejected) *
+                  per_swap,
+              (work.load_forced - last_work.load_forced) * per_swap);
+        }
+        if (cvars::vulkan_gpu_timing || cvars::rt_transfer_skip_clean_copy) {
+          static RenderTargetCache::CleanCopySkipCounts last_skip_counts;
+          const RenderTargetCache::CleanCopySkipCounts& skip_counts =
+              RenderTargetCache::clean_copy_skip_counts();
+          XELOGI(
+              "HaloReach GpuXferSkip per_swap skipped={:.1f} tiles={:.1f} "
+              "blocked_depth={:.1f} blocked_stencil={:.1f} "
+              "blocked_color={:.1f} blocked_other={:.1f}",
+              double(skip_counts.skipped - last_skip_counts.skipped) *
+                  per_swap,
+              double(skip_counts.skipped_tiles -
+                     last_skip_counts.skipped_tiles) *
+                  per_swap,
+              double(skip_counts.blocked_depth -
+                     last_skip_counts.blocked_depth) *
+                  per_swap,
+              double(skip_counts.blocked_stencil -
+                     last_skip_counts.blocked_stencil) *
+                  per_swap,
+              double(skip_counts.blocked_color -
+                     last_skip_counts.blocked_color) *
+                  per_swap,
+              double(skip_counts.blocked_other -
+                     last_skip_counts.blocked_other) *
+                  per_swap);
+          last_skip_counts = skip_counts;
+        }
         last_work = work;
         static DeferredCommandBuffer::GpuTiming last_timing;
         const DeferredCommandBuffer::GpuTiming& timing =
             DeferredCommandBuffer::gpu_timing();
-        if (timing.submissions != last_timing.submissions) {
+        if (timing.submissions != last_timing.submissions ||
+            timing.dropped != last_timing.dropped) {
           std::string buckets;
           static const char* const kBucketNames[] = {"0", "1", "2-5",
                                                      "6-20", "21-100", "100+"};
@@ -3232,7 +4097,7 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
           XELOGI(
               "HaloReach GpuTime per_swap total={:.1f}ms glue={:.1f}ms "
               "(dispatch={:.1f}ms/{:.0f} copy={:.1f}ms/{:.0f}) "
-              "submissions={:.2f} passes(ms/count):{}",
+              "submissions={:.2f} dropped={:.2f} passes(ms/count):{}",
               (timing.total_ms - last_timing.total_ms) * per_swap,
               (timing.glue_ms - last_timing.glue_ms) * per_swap,
               (timing.dispatch_ms - last_timing.dispatch_ms) * per_swap,
@@ -3240,6 +4105,7 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
               (timing.copy_ms - last_timing.copy_ms) * per_swap,
               double(timing.copies - last_timing.copies) * per_swap,
               (timing.submissions - last_timing.submissions) * per_swap,
+              double(timing.dropped - last_timing.dropped) * per_swap,
               buckets);
           last_timing = timing;
           // Top compute pipelines by GPU time since the last summary.
@@ -3296,6 +4162,166 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
                    pass_sorted[i].second);
           }
           last_pass = DeferredCommandBuffer::pass_timing();
+          // Passes by what they were begun for.
+          static DeferredCommandBuffer::CategoryTiming last_category
+              [size_t(DeferredCommandBuffer::TimedPassCategory::kCount)];
+          const DeferredCommandBuffer::CategoryTiming* category =
+              DeferredCommandBuffer::category_timing();
+          auto category_ms = [&](DeferredCommandBuffer::TimedPassCategory c) {
+            return (category[size_t(c)].ms - last_category[size_t(c)].ms) *
+                   per_swap;
+          };
+          auto category_passes =
+              [&](DeferredCommandBuffer::TimedPassCategory c) {
+                return double(category[size_t(c)].passes -
+                              last_category[size_t(c)].passes) *
+                       per_swap;
+              };
+          XELOGI(
+              "HaloReach GpuCat per_swap guest={:.2f}ms/{:.1f} "
+              "transfer={:.2f}ms/{:.1f} other={:.2f}ms/{:.1f}",
+              category_ms(DeferredCommandBuffer::TimedPassCategory::kGuest),
+              category_passes(DeferredCommandBuffer::TimedPassCategory::kGuest),
+              category_ms(DeferredCommandBuffer::TimedPassCategory::kTransfer),
+              category_passes(
+                  DeferredCommandBuffer::TimedPassCategory::kTransfer),
+              category_ms(DeferredCommandBuffer::TimedPassCategory::kOther),
+              category_passes(
+                  DeferredCommandBuffer::TimedPassCategory::kOther));
+          {
+            // The transfer category is the passes begun for transfers, but
+            // guest draws using the same render pass and framebuffer continue
+            // in them - split the passes that only contain transfer draws
+            // from the ones shared with guest draws.
+            const DeferredCommandBuffer::CategoryTiming& transfer_now =
+                category[size_t(
+                    DeferredCommandBuffer::TimedPassCategory::kTransfer)];
+            const DeferredCommandBuffer::CategoryTiming& transfer_before =
+                last_category[size_t(
+                    DeferredCommandBuffer::TimedPassCategory::kTransfer)];
+            double shared_ms =
+                (transfer_now.shared_ms - transfer_before.shared_ms) * per_swap;
+            double shared_passes = double(transfer_now.shared_passes -
+                                          transfer_before.shared_passes) *
+                                   per_swap;
+            double all_ms = (transfer_now.ms - transfer_before.ms) * per_swap;
+            double all_passes =
+                double(transfer_now.passes - transfer_before.passes) *
+                per_swap;
+            double all_draws =
+                double(transfer_now.draws - transfer_before.draws) * per_swap;
+            double transfer_draws = double(transfer_now.transfer_draws -
+                                           transfer_before.transfer_draws) *
+                                    per_swap;
+            XELOGI(
+                "HaloReach GpuXferSplit per_swap transfer_only={:.2f}ms/{:.1f} "
+                "shared_with_guest_draws={:.2f}ms/{:.1f} "
+                "transfer_draws={:.1f} guest_draws_in_transfer_passes={:.1f}",
+                all_ms - shared_ms, all_passes - shared_passes, shared_ms,
+                shared_passes, transfer_draws, all_draws - transfer_draws);
+          }
+          std::copy(category,
+                    category + size_t(DeferredCommandBuffer::TimedPassCategory::
+                                          kCount),
+                    last_category);
+          static DeferredCommandBuffer::TransferClassCounts last_class_counts;
+          const DeferredCommandBuffer::TransferClassCounts& class_counts =
+              DeferredCommandBuffer::transfer_class_counts();
+          std::string class_drawn, class_skipped;
+          for (size_t i = 0; i < DeferredCommandBuffer::kTransferClassCount;
+               ++i) {
+            const char* separator = i ? "," : "";
+            class_drawn += fmt::format(
+                "{}{:.1f}", separator,
+                double(class_counts.drawn[i] - last_class_counts.drawn[i]) *
+                    per_swap);
+            class_skipped += fmt::format(
+                "{}{:.1f}", separator,
+                double(class_counts.skipped[i] -
+                       last_class_counts.skipped[i]) *
+                    per_swap);
+          }
+          XELOGI("HaloReach GpuXferClass per_swap drawn={} skipped={}",
+                 class_drawn, class_skipped);
+          last_class_counts = class_counts;
+          // Top transfer pass signatures by GPU time.
+          static std::unordered_map<uint64_t,
+                                    DeferredCommandBuffer::TransferTiming>
+              last_transfer;
+          std::vector<std::pair<double, uint64_t>> transfer_sorted;
+          for (const auto& entry : DeferredCommandBuffer::transfer_timing()) {
+            double ms = entry.second.ms - last_transfer[entry.first].ms;
+            if (ms > 0.0) {
+              transfer_sorted.emplace_back(ms, entry.first);
+            }
+          }
+          std::sort(transfer_sorted.begin(), transfer_sorted.end(),
+                    [](const auto& a, const auto& b) {
+                      return a.first > b.first;
+                    });
+          auto timed_rt_text = [](uint32_t packed) {
+            DeferredCommandBuffer::TimedRenderTarget rt =
+                DeferredCommandBuffer::UnpackTimedRenderTarget(packed);
+            if (!rt.valid) {
+              return std::string("none");
+            }
+            return fmt::format("{}{}_msaa{}_p{}_b{}", rt.is_depth ? 'd' : 'c',
+                               rt.resource_format, rt.msaa_samples,
+                               rt.pitch_tiles_at_32bpp, rt.base_tiles);
+          };
+          for (size_t i = 0; i < std::min(transfer_sorted.size(), size_t(20));
+               ++i) {
+            uint64_t signature = transfer_sorted[i].second;
+            const auto& now =
+                DeferredCommandBuffer::transfer_timing()[signature];
+            const auto& before = last_transfer[signature];
+            // draws includes the guest draws recorded into the passes begun
+            // for the transfers (shared passes) - xfer_draws are only the
+            // transfer draws.
+            XELOGI(
+                "HaloReach GpuXfer {:.2f}ms count={:.1f} draws={:.1f} "
+                "mpix={:.2f} src={} -> dst={} xfer_draws={:.1f} "
+                "shared={:.2f}ms/{:.1f}",
+                transfer_sorted[i].first * per_swap,
+                double(now.passes - before.passes) * per_swap,
+                double(now.draws - before.draws) * per_swap,
+                double(now.pixels - before.pixels) * per_swap / 1e6,
+                timed_rt_text(uint32_t(signature >> 32)),
+                timed_rt_text(uint32_t(signature)),
+                double(now.transfer_draws - before.transfer_draws) * per_swap,
+                (now.shared_ms - before.shared_ms) * per_swap,
+                double(now.shared_passes - before.shared_passes) * per_swap);
+          }
+          last_transfer = DeferredCommandBuffer::transfer_timing();
+          // Top single-draw guest passes by GPU time.
+          using SoloDrawKey = DeferredCommandBuffer::SoloDrawKey;
+          static std::unordered_map<SoloDrawKey,
+                                    DeferredCommandBuffer::DispatchTiming,
+                                    SoloDrawKey::Hasher>
+              last_solo;
+          std::vector<std::pair<double, SoloDrawKey>> solo_sorted;
+          for (const auto& entry : DeferredCommandBuffer::solo_draw_timing()) {
+            double ms = entry.second.ms - last_solo[entry.first].ms;
+            if (ms > 0.0) {
+              solo_sorted.emplace_back(ms, entry.first);
+            }
+          }
+          std::sort(solo_sorted.begin(), solo_sorted.end(),
+                    [](const auto& a, const auto& b) {
+                      return a.first > b.first;
+                    });
+          for (size_t i = 0; i < std::min(solo_sorted.size(), size_t(20));
+               ++i) {
+            const SoloDrawKey& key = solo_sorted[i].second;
+            const auto& now = DeferredCommandBuffer::solo_draw_timing()[key];
+            const auto& before = last_solo[key];
+            XELOGI("HaloReach GpuSolo {:.2f}ms count={:.1f} ps={:016X} "
+                   "vs={:016X} {}x{}",
+                   solo_sorted[i].first * per_swap,
+                   double(now.count - before.count) * per_swap, key.ps_hash,
+                   key.vs_hash, key.width, key.height);
+          }
+          last_solo = DeferredCommandBuffer::solo_draw_timing();
         }
 #if XE_PLATFORM_ANDROID
         if (cvars::vulkan_log_render_pass_breaks) {
@@ -3304,6 +4330,7 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
         }
 #endif
       }
+#if XE_PLATFORM_ANDROID
       if (pipeline_cache_ &&
           GetAndroidHaloExperiment().log_pipeline_key_census) {
         pipeline_cache_->LogPipelineKeyCensus("swap");
@@ -3397,12 +4424,14 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
             readback_buffers_.size() + memexport_readback_buffers_.size() +
                 size_t(memexport_readback_buffer_ != VK_NULL_HANDLE));
       }
+#endif  // XE_PLATFORM_ANDROID
       android_swap_last_summary_ms = now_ms;
       android_swap_last_total = android_swap_total;
       android_swap_last_refreshed = android_swap_refreshed_total;
     }
   }
 
+#if XE_PLATFORM_ANDROID
   if (cvars::halo_android_diagnostics &&
       cvars::halo_android_gpu_frame_dumps && guest_output_refreshed) {
     static uint32_t android_guest_output_frame_index = 0;
@@ -3712,6 +4741,20 @@ void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
     render_pass_begin_info.pClearValues = nullptr;
     deferred_command_buffer_.CmdVkBeginRenderPass(&render_pass_begin_info,
                                                   VK_SUBPASS_CONTENTS_INLINE);
+    // Diagnostic upper bound, may produce wrong results: don't load any
+    // attachment of guest draw passes. current_render_pass_ keeps the
+    // original render pass, so pass reuse is unchanged.
+    if (cvars::vulkan_debug_force_load_dont_care >= 2 &&
+        render_target_cache_->GetPath() ==
+            RenderTargetCache::Path::kHostRenderTargets &&
+        render_pass == render_target_cache_->last_update_render_pass()) {
+      VulkanRenderTargetCache::RenderPassKey guest_render_pass_key =
+          render_target_cache_->last_update_render_pass_key();
+      deferred_command_buffer_.ForceRenderPassNoLoad(
+          render_target_cache_->GetHostRenderTargetsRenderPassNoLoad(
+              guest_render_pass_key,
+              guest_render_pass_key.depth_and_color_used));
+    }
   }
   in_render_pass_ = true;
 }
@@ -4112,6 +5155,9 @@ VulkanCommandProcessor::AcquireScratchGpuBuffer(
 void VulkanCommandProcessor::BindExternalGraphicsPipeline(
     VkPipeline pipeline, bool keep_dynamic_depth_bias,
     bool keep_dynamic_blend_constants, bool keep_dynamic_stencil_mask_ref) {
+  // External pipelines have a static 1x1 fragment shading rate, binding them
+  // invalidates the dynamic one.
+  dynamic_fragment_shading_rate_update_needed_ = true;
   if (!keep_dynamic_depth_bias) {
     dynamic_depth_bias_update_needed_ = true;
   }
@@ -4137,6 +5183,9 @@ void VulkanCommandProcessor::BindExternalGraphicsPipeline(
 }
 
 void VulkanCommandProcessor::BindExternalComputePipeline(VkPipeline pipeline) {
+  current_guest_compute_pipeline_ = VK_NULL_HANDLE;
+  current_guest_compute_pipeline_layout_ = nullptr;
+  current_compute_descriptor_sets_bound_up_to_date_ = 0;
   if (current_external_compute_pipeline_ == pipeline) {
     return;
   }
@@ -4221,29 +5270,35 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
   // much driver compiler memory - can be in flight, which is what pushed the
   // device into system-wide critical memory pressure (t160-t166).
   if (pipeline_cache_) {
-    constexpr size_t kBacklogThrottleThreshold = 12;
-    constexpr size_t kBacklogThrottleResume = 4;
-    constexpr uint64_t kBacklogThrottleMaxMillis = 6;
+    constexpr size_t kBacklogThrottleThreshold = 14;
+    constexpr size_t kBacklogThrottleResume = 6;
+    constexpr uint64_t kBacklogThrottleMaxMillis = 4;
+    constexpr uint64_t kBacklogThrottleMinIntervalMillis = 33;
     VulkanPipelineCache::CreationStats throttle_stats =
         pipeline_cache_->GetCreationQueueStats();
     if (throttle_stats.queued >= kBacklogThrottleThreshold) {
-      const uint64_t throttle_deadline_ms =
-          xe::Clock::QueryHostUptimeMillis() + kBacklogThrottleMaxMillis;
-      for (;;) {
-        if (throttle_stats.queued < kBacklogThrottleResume) {
-          break;
+      const uint64_t start_ms = xe::Clock::QueryHostUptimeMillis();
+      if (start_ms - android_last_backlog_throttle_ms_ >=
+          kBacklogThrottleMinIntervalMillis) {
+        android_last_backlog_throttle_ms_ = start_ms;
+        const uint64_t throttle_deadline_ms =
+            start_ms + kBacklogThrottleMaxMillis;
+        for (;;) {
+          if (throttle_stats.queued < kBacklogThrottleResume) {
+            break;
+          }
+          const uint64_t now_ms = xe::Clock::QueryHostUptimeMillis();
+          if (now_ms >= throttle_deadline_ms) {
+            XELOGI(
+                "Android pipeline backlog throttle: queued={} busy={} after {} "
+                "ms stall",
+                throttle_stats.queued, throttle_stats.busy,
+                uint32_t(kBacklogThrottleMaxMillis));
+            break;
+          }
+          xe::threading::Sleep(std::chrono::milliseconds(1));
+          throttle_stats = pipeline_cache_->GetCreationQueueStats();
         }
-        const uint64_t now_ms = xe::Clock::QueryHostUptimeMillis();
-        if (now_ms >= throttle_deadline_ms) {
-          XELOGI(
-              "Android pipeline backlog throttle: queued={} busy={} after {} "
-              "ms stall",
-              throttle_stats.queued, throttle_stats.busy,
-              uint32_t(kBacklogThrottleMaxMillis));
-          break;
-        }
-        xe::threading::Sleep(std::chrono::milliseconds(1));
-        throttle_stats = pipeline_cache_->GetCreationQueueStats();
       }
     }
   }
@@ -4252,22 +5307,23 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
   // greatly exceed the sum of live allocation bytes on Adreno. Split at this
   // safe pre-draw boundary. The previous draw is fully encoded here, and the
   // next draw hasn't acquired texture pointers.
-  VulkanTextureCache::AllocatorMemoryUsage texture_allocator_usage;
   const VkDeviceSize texture_allocator_limit =
       VkDeviceSize(cvars::vulkan_texture_memory_limit_mb) << 20;
   const VkDeviceSize vulkan_heap_limit =
       VkDeviceSize(cvars::vulkan_memory_limit_mb) << 20;
   const uint64_t android_kgsl_limit =
       uint64_t(cvars::vulkan_kgsl_memory_limit_mb) << 20;
+  // Experiment-file reload between swaps too (long loads with few swaps);
+  // Poll() itself is rate-limited to 2 s.
+  if (!(++android_halo_experiment_poll_draws_ & 255)) {
+    PollAndroidHaloExperiment();
+  }
   const AndroidHaloExperiment& android_halo_experiment =
       GetAndroidHaloExperiment();
   const bool android_kgsl_preserve_pipeline_cache =
       android_halo_experiment.kgsl_preserve_pipeline_cache;
   const uint64_t android_kgsl_reclaim_cooldown_millis =
       android_halo_experiment.kgsl_reclaim_cooldown_ms;
-  static uint64_t android_kgsl_last_check_millis = 0;
-  static uint64_t android_memory_last_reclaim_millis = 0;
-  static uint64_t android_kgsl_usage = 0;
   // WO44: consistent KGSL-with-heap-fallback reads for every refresh inside
   // the reclaim cascade, so post-clear decisions use the same signal as the
   // trigger even when debugfs is SELinux-blocked.
@@ -4277,18 +5333,49 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
                        : VulkanTextureCache::AllocatorMemoryUsage{};
     return ReadAndroidGpuMemoryUsageWithFallback(allocator_usage.heap_usage_bytes);
   };
-  const uint64_t android_kgsl_now_millis =
-      xe::Clock::QueryHostUptimeMillis();
-  if (texture_cache_) {
-    texture_allocator_usage = texture_cache_->GetAllocatorMemoryUsage();
+  const bool texture_payload_limit_exceeded =
+      texture_cache_ && texture_cache_->IsHostMemoryUsageAboveHardLimit();
+  // All timers below are hundreds of milliseconds or more, so sample the host
+  // clock only every few draws - but always on the first draw and while the
+  // texture payload is over its limit (a reclaim may be due).
+  if (++android_draw_clock_counter_ >= kAndroidDrawClockSampleInterval ||
+      !android_draw_clock_millis_ || texture_payload_limit_exceeded) {
+    android_draw_clock_counter_ = 0;
+    android_draw_clock_millis_ = xe::Clock::QueryHostUptimeMillis();
+  }
+  // Not const - refreshed on reclaim cascade entry, which stamps it.
+  uint64_t android_kgsl_now_millis = android_draw_clock_millis_;
+  // vmaGetHeapBudgets is not free (it may query the driver), so the allocator
+  // usage is cached across draws and refreshed every 500 ms, together with the
+  // KGSL check, and before any allocator-based trigger is allowed to fire.
+  VulkanTextureCache::AllocatorMemoryUsage texture_allocator_usage =
+      android_texture_allocator_usage_;
+  bool texture_allocator_usage_fresh = false;
+  const auto refresh_texture_allocator_usage = [&]() {
+    if (!texture_cache_ || texture_allocator_usage_fresh) {
+      return;
+    }
+    android_texture_allocator_usage_ =
+        texture_cache_->GetAllocatorMemoryUsage();
+    android_texture_allocator_usage_millis_ = android_kgsl_now_millis;
+    android_texture_allocator_usage_valid_ = true;
+    texture_allocator_usage = android_texture_allocator_usage_;
+    texture_allocator_usage_fresh = true;
+  };
+  if (!android_texture_allocator_usage_valid_ ||
+      android_kgsl_now_millis >=
+          android_texture_allocator_usage_millis_ + 500) {
+    refresh_texture_allocator_usage();
   }
   if (android_kgsl_limit &&
-      android_kgsl_now_millis >= android_kgsl_last_check_millis + 500) {
+      android_kgsl_now_millis >= android_kgsl_last_check_millis_ + 500) {
+    // The heap fallback below needs current allocator usage.
+    refresh_texture_allocator_usage();
     // WO44: on SELinux-blocked devices this returns the Vulkan heap usage
     // instead of a bare 0, so the kgsl-limit reclaim valve stays live.
-    android_kgsl_usage = ReadAndroidGpuMemoryUsageWithFallback(
+    android_kgsl_usage_ = ReadAndroidGpuMemoryUsageWithFallback(
         texture_allocator_usage.heap_usage_bytes);
-    android_kgsl_last_check_millis = android_kgsl_now_millis;
+    android_kgsl_last_check_millis_ = android_kgsl_now_millis;
   }
   const uint64_t sparse_shared_memory_usage =
       shared_memory_ ? shared_memory_->host_gpu_memory_sparse_used_bytes() : 0;
@@ -4296,24 +5383,10 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
       android_halo_experiment.kgsl_exclude_sparse_shared_memory
           ? sparse_shared_memory_usage
           : 0;
-  const uint64_t vulkan_heap_usage_reclaimable =
-      texture_allocator_usage.heap_usage_bytes >
-              excluded_sparse_shared_memory_usage
-          ? texture_allocator_usage.heap_usage_bytes -
-                excluded_sparse_shared_memory_usage
-          : 0;
   const uint64_t android_kgsl_usage_reclaimable =
-      android_kgsl_usage > excluded_sparse_shared_memory_usage
-          ? android_kgsl_usage - excluded_sparse_shared_memory_usage
+      android_kgsl_usage_ > excluded_sparse_shared_memory_usage
+          ? android_kgsl_usage_ - excluded_sparse_shared_memory_usage
           : 0;
-  const bool texture_payload_limit_exceeded =
-      texture_cache_ && texture_cache_->IsHostMemoryUsageAboveHardLimit();
-  const bool texture_allocator_limit_exceeded_raw =
-      texture_allocator_limit &&
-      texture_allocator_usage.block_bytes > texture_allocator_limit;
-  const bool vulkan_heap_limit_exceeded_raw =
-      vulkan_heap_limit &&
-      vulkan_heap_usage_reclaimable > vulkan_heap_limit;
   const bool android_kgsl_limit_exceeded_raw =
       android_kgsl_limit &&
       android_kgsl_usage_reclaimable > android_kgsl_limit;
@@ -4342,13 +5415,40 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
   // WO36: all persistent pressure sources share one cooldown. Previously only
   // KGSL did, so a global Vulkan heap above its threshold submitted and waited
   // on every draw even while the live texture payload was only a few MiB.
-  const bool android_memory_reclaim_cooldown_elapsed =
-      android_kgsl_emergency_pressure ||
-      android_kgsl_now_millis >=
-          android_memory_last_reclaim_millis +
-              (android_kgsl_preserve_pipeline_cache
-                   ? android_kgsl_reclaim_cooldown_millis
-                   : 3000);
+  const bool android_memory_reclaim_cooldown_elapsed = AndroidReclaimDue(
+      android_kgsl_now_millis, android_memory_last_reclaim_millis_,
+      android_kgsl_preserve_pipeline_cache
+          ? android_kgsl_reclaim_cooldown_millis
+          : 3000,
+      android_kgsl_emergency_pressure, android_last_reclaim_emergency_);
+  uint64_t vulkan_heap_usage_reclaimable = 0;
+  bool texture_allocator_limit_exceeded_raw = false;
+  bool vulkan_heap_limit_exceeded_raw = false;
+  const auto evaluate_texture_allocator_usage = [&]() {
+    vulkan_heap_usage_reclaimable =
+        texture_allocator_usage.heap_usage_bytes >
+                excluded_sparse_shared_memory_usage
+            ? texture_allocator_usage.heap_usage_bytes -
+                  excluded_sparse_shared_memory_usage
+            : 0;
+    texture_allocator_limit_exceeded_raw =
+        texture_allocator_limit &&
+        texture_allocator_usage.block_bytes > texture_allocator_limit;
+    vulkan_heap_limit_exceeded_raw =
+        vulkan_heap_limit &&
+        vulkan_heap_usage_reclaimable > vulkan_heap_limit;
+  };
+  evaluate_texture_allocator_usage();
+  // A reclaim submits and waits for the GPU - never fire it on a stale cached
+  // allocator reading. Also refresh for an imminent payload-triggered reclaim
+  // so its log shows current numbers.
+  if (android_memory_reclaim_cooldown_elapsed &&
+      !texture_allocator_usage_fresh &&
+      (texture_payload_limit_exceeded || texture_allocator_limit_exceeded_raw ||
+       vulkan_heap_limit_exceeded_raw)) {
+    refresh_texture_allocator_usage();
+    evaluate_texture_allocator_usage();
+  }
   const bool texture_allocator_limit_exceeded =
       texture_allocator_limit_exceeded_raw &&
       android_memory_reclaim_cooldown_elapsed;
@@ -4366,6 +5466,10 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
       (texture_payload_pressure ||
        texture_allocator_limit_exceeded || vulkan_heap_limit_exceeded ||
        android_kgsl_limit_exceeded)) {
+    // The cascade stamps the reclaim and check times with this.
+    android_kgsl_now_millis = xe::Clock::QueryHostUptimeMillis();
+    android_draw_clock_millis_ = android_kgsl_now_millis;
+    android_draw_clock_counter_ = 0;
     const uint64_t usage_before = texture_cache_->GetTotalHostMemoryUsage();
     uint64_t readback_memory_usage = memexport_readback_buffer_size_;
     for (const auto& pair : readback_buffers_) {
@@ -4404,8 +5508,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
         "the next draw",
         (usage_before + ((UINT64_C(1) << 20) - 1)) >> 20,
         texture_cache_->GetHostMemoryHardLimitMB(),
-        (texture_allocator_usage.block_bytes +
-         ((VkDeviceSize(1) << 20) - 1)) >>
+        (texture_allocator_usage.block_bytes + ((VkDeviceSize(1) << 20) - 1)) >>
             20,
         (texture_allocator_usage.allocation_bytes +
          ((VkDeviceSize(1) << 20) - 1)) >>
@@ -4417,7 +5520,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
             20,
         (vulkan_heap_usage_reclaimable + ((UINT64_C(1) << 20) - 1)) >> 20,
         vulkan_heap_limit >> 20,
-        (android_kgsl_usage + ((UINT64_C(1) << 20) - 1)) >> 20,
+        (android_kgsl_usage_ + ((UINT64_C(1) << 20) - 1)) >> 20,
         (android_kgsl_usage_reclaimable + ((UINT64_C(1) << 20) - 1)) >> 20,
         android_kgsl_limit >> 20,
         (sparse_shared_memory_usage + ((UINT64_C(1) << 20) - 1)) >> 20,
@@ -4469,6 +5572,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
           UINT32_C(1)
           << SpirvShaderTranslator::kDescriptorSetSharedMemoryAndEdram;
       current_graphics_descriptor_sets_bound_up_to_date_ = 0;
+      current_compute_descriptor_sets_bound_up_to_date_ = 0;
       retained_pools_cleared = true;
     }
     VulkanTextureCache::AllocatorMemoryUsage texture_allocator_after =
@@ -4501,16 +5605,19 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
         current_guest_graphics_pipeline_ = VK_NULL_HANDLE;
         current_guest_graphics_pipeline_layout_ = nullptr;
         current_external_graphics_pipeline_ = VK_NULL_HANDLE;
+        current_guest_compute_pipeline_ = VK_NULL_HANDLE;
+        current_guest_compute_pipeline_layout_ = nullptr;
+        current_external_compute_pipeline_ = VK_NULL_HANDLE;
       } else {
         // Reclaim textures and render targets first. Only trim pipelines when
         // KGSL is still above the configured limit so short-lived spikes don't
         // force shader recompilation.
-        android_kgsl_usage = read_android_gpu_memory_usage();
-        android_kgsl_last_check_millis = android_kgsl_now_millis;
+        android_kgsl_usage_ = read_android_gpu_memory_usage();
+        android_kgsl_last_check_millis_ = android_kgsl_now_millis;
         texture_allocator_after = texture_cache_->GetAllocatorMemoryUsage();
         const uint64_t android_kgsl_after_reclaimable =
-            android_kgsl_usage > excluded_sparse_shared_memory_usage
-                ? android_kgsl_usage - excluded_sparse_shared_memory_usage
+            android_kgsl_usage_ > excluded_sparse_shared_memory_usage
+                ? android_kgsl_usage_ - excluded_sparse_shared_memory_usage
                 : 0;
         const uint64_t vulkan_heap_after_cache_reclaimable =
             texture_allocator_after.heap_usage_bytes >
@@ -4539,8 +5646,8 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
             current_guest_graphics_pipeline_ = VK_NULL_HANDLE;
             current_guest_graphics_pipeline_layout_ = nullptr;
             current_external_graphics_pipeline_ = VK_NULL_HANDLE;
-            android_kgsl_usage = read_android_gpu_memory_usage();
-            android_kgsl_last_check_millis = android_kgsl_now_millis;
+            android_kgsl_usage_ = read_android_gpu_memory_usage();
+            android_kgsl_last_check_millis_ = android_kgsl_now_millis;
           }
         }
 
@@ -4550,8 +5657,8 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
                           .kgsl_pipeline_emergency_headroom_mb)
              << 20);
         const uint64_t android_kgsl_emergency_usage =
-            android_kgsl_usage > excluded_sparse_shared_memory_usage
-                ? android_kgsl_usage - excluded_sparse_shared_memory_usage
+            android_kgsl_usage_ > excluded_sparse_shared_memory_usage
+                ? android_kgsl_usage_ - excluded_sparse_shared_memory_usage
                 : 0;
         if (android_kgsl_emergency_usage > android_kgsl_emergency_limit) {
           const size_t pipeline_count_before =
@@ -4563,31 +5670,36 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
               "Android KGSL remains at {} MB raw / {} MB reclaimable after "
               "partial reclamation (emergency limit {} MB); emergency LRU "
               "retaining {} of {} pipelines and resetting the driver cache",
-              (android_kgsl_usage + ((UINT64_C(1) << 20) - 1)) >> 20,
-              (android_kgsl_emergency_usage +
-               ((UINT64_C(1) << 20) - 1)) >>
-                  20,
-              android_kgsl_emergency_limit >> 20,
-              pipeline_keep_count, pipeline_count_before);
+              (android_kgsl_usage_ + ((UINT64_C(1) << 20) - 1)) >> 20,
+              (android_kgsl_emergency_usage + ((UINT64_C(1) << 20) - 1)) >> 20,
+              android_kgsl_emergency_limit >> 20, pipeline_keep_count,
+              pipeline_count_before);
           pipelines_trimmed +=
               pipeline_cache_->TrimCache(pipeline_keep_count, true, false);
           current_guest_graphics_pipeline_ = VK_NULL_HANDLE;
           current_guest_graphics_pipeline_layout_ = nullptr;
           current_external_graphics_pipeline_ = VK_NULL_HANDLE;
-          android_kgsl_usage = read_android_gpu_memory_usage();
-          android_kgsl_last_check_millis = android_kgsl_now_millis;
+          android_kgsl_usage_ = read_android_gpu_memory_usage();
+          android_kgsl_last_check_millis_ = android_kgsl_now_millis;
         }
       }
       current_graphics_descriptor_sets_bound_up_to_date_ = 0;
+      current_compute_descriptor_sets_bound_up_to_date_ = 0;
       texture_allocator_after = texture_cache_->GetAllocatorMemoryUsage();
     }
-    android_memory_last_reclaim_millis = android_kgsl_now_millis;
-    android_kgsl_usage = read_android_gpu_memory_usage();
-    android_kgsl_last_check_millis = android_kgsl_now_millis;
+    android_memory_last_reclaim_millis_ = android_kgsl_now_millis;
+    android_last_reclaim_emergency_ = android_kgsl_emergency_pressure;
+    android_kgsl_usage_ = read_android_gpu_memory_usage();
+    android_kgsl_last_check_millis_ = android_kgsl_now_millis;
+    // Seed the draw-path cache with the post-reclaim state.
+    android_texture_allocator_usage_ =
+        texture_cache_->GetAllocatorMemoryUsage();
+    android_texture_allocator_usage_millis_ = android_kgsl_now_millis;
+    android_texture_allocator_usage_valid_ = true;
     const uint64_t usage_after = texture_cache_->GetTotalHostMemoryUsage();
     const uint64_t android_kgsl_after_reclaimable =
-        android_kgsl_usage > excluded_sparse_shared_memory_usage
-            ? android_kgsl_usage - excluded_sparse_shared_memory_usage
+        android_kgsl_usage_ > excluded_sparse_shared_memory_usage
+            ? android_kgsl_usage_ - excluded_sparse_shared_memory_usage
             : 0;
     XELOGW(
         "Android Vulkan memory reclaimed {} MB payload; {} MB payload and {} "
@@ -4596,18 +5708,16 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
         "pipeline_cache_cleared={} retained_pools_cleared={}",
         (usage_before - usage_after) >> 20,
         (usage_after + ((UINT64_C(1) << 20) - 1)) >> 20,
-        (texture_allocator_after.block_bytes +
-         ((VkDeviceSize(1) << 20) - 1)) >>
+        (texture_allocator_after.block_bytes + ((VkDeviceSize(1) << 20) - 1)) >>
             20,
         (texture_allocator_after.heap_usage_bytes +
          ((VkDeviceSize(1) << 20) - 1)) >>
             20,
-        (android_kgsl_usage + ((UINT64_C(1) << 20) - 1)) >> 20,
+        (android_kgsl_usage_ + ((UINT64_C(1) << 20) - 1)) >> 20,
         (android_kgsl_after_reclaimable + ((UINT64_C(1) << 20) - 1)) >> 20,
         pipelines_trimmed, pipeline_cache_->pipeline_count(),
         pipeline_cache_->deferred_pipeline_count(),
-        uint32_t(pipeline_cache_cleared),
-        uint32_t(retained_pools_cleared));
+        uint32_t(pipeline_cache_cleared), uint32_t(retained_pools_cleared));
   }
 #endif
 
@@ -4629,7 +5739,8 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
   // to a compute shader and dispatch it after the draw if the draw doesn't use
   // tessellation.
   if (vertex_shader->memexport_eM_written() != 0 &&
-      device_properties.vertexPipelineStoresAndAtomics) {
+      (device_properties.vertexPipelineStoresAndAtomics ||
+       cvars::vulkan_memexport_compute)) {
     draw_util::AddMemExportRanges(regs, *vertex_shader, memexport_ranges_);
   }
 
@@ -4678,6 +5789,9 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
   VulkanShader::VulkanTranslation* vertex_shader_translation;
   VulkanShader::VulkanTranslation* pixel_shader_translation;
   uint32_t normalized_color_mask;
+  reg::RB_DEPTHCONTROL normalized_depth_control =
+      draw_util::GetNormalizedDepthControl(regs);
+  bool use_compute_memexport = false;
 
   // Two iterations because a submission (even the current one - in which case
   // it needs to be ended, and a new one must be started) may need to be awaited
@@ -4711,6 +5825,62 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
       }
       return true;
     }
+    const bool memexport_pure_discard =
+        !memexport_ranges_.empty() &&
+        vertex_shader->memexport_eM_written() != 0 && !pixel_shader &&
+        !primitive_processing_result.IsTessellated() &&
+        !active_occlusion_query_.valid &&
+        (!is_rasterization_done ||
+         (!normalized_depth_control.z_enable &&
+          !normalized_depth_control.stencil_enable));
+    const auto orig_host_vs_type =
+        primitive_processing_result.host_vertex_shader_type;
+    const bool orig_vs_expansion =
+        orig_host_vs_type ==
+            Shader::HostVertexShaderType::kPointListAsTriangleStrip ||
+        orig_host_vs_type ==
+            Shader::HostVertexShaderType::kRectangleListAsTriangleStrip;
+    const bool memexport_compute_index_supported =
+        primitive_processing_result.guest_draw_vertex_count > 0 &&
+        (primitive_processing_result.index_buffer_type ==
+             PrimitiveProcessor::ProcessedIndexBufferType::kNone ||
+         (primitive_processing_result.index_buffer_type ==
+              PrimitiveProcessor::ProcessedIndexBufferType::kGuestDMA &&
+          !primitive_processing_result.host_primitive_reset_enabled) ||
+         (orig_vs_expansion &&
+          (primitive_processing_result.index_buffer_type ==
+               PrimitiveProcessor::ProcessedIndexBufferType::
+                   kHostBuiltinForAuto ||
+           primitive_processing_result.index_buffer_type ==
+               PrimitiveProcessor::ProcessedIndexBufferType::
+                   kHostBuiltinForDMA)));
+    use_compute_memexport =
+        (cvars::vulkan_memexport_compute ||
+         !device_properties.vertexPipelineStoresAndAtomics) &&
+        memexport_pure_discard && memexport_compute_index_supported;
+    if (use_compute_memexport) {
+      primitive_processing_result.host_vertex_shader_type =
+          Shader::HostVertexShaderType::kMemExportCompute;
+    } else if (cvars::vulkan_memexport_skip_point_expansion &&
+               memexport_pure_discard &&
+               orig_host_vs_type ==
+                   Shader::HostVertexShaderType::kPointListAsTriangleStrip &&
+               primitive_processing_result.index_buffer_type ==
+                   PrimitiveProcessor::ProcessedIndexBufferType::
+                       kHostBuiltinForAuto &&
+               primitive_processing_result.guest_draw_vertex_count > 0) {
+      primitive_processing_result.host_primitive_type =
+          xenos::PrimitiveType::kPointList;
+      primitive_processing_result.host_vertex_shader_type =
+          Shader::HostVertexShaderType::kVertex;
+      primitive_processing_result.host_draw_vertex_count =
+          primitive_processing_result.guest_draw_vertex_count;
+      primitive_processing_result.host_primitive_reset_enabled = false;
+      primitive_processing_result.index_buffer_type =
+          PrimitiveProcessor::ProcessedIndexBufferType::kNone;
+      primitive_processing_result.host_index_buffer_handle = SIZE_MAX;
+    }
+
     // TODO(Triang3l): Geometry-type-specific vertex shader, vertex shader as
     // compute.
     // Skip unsupported host vertex shader types (but allow tessellation types
@@ -4718,6 +5888,8 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
     // not fully supported yet).
     if (primitive_processing_result.host_vertex_shader_type !=
             Shader::HostVertexShaderType::kVertex &&
+        primitive_processing_result.host_vertex_shader_type !=
+            Shader::HostVertexShaderType::kMemExportCompute &&
         primitive_processing_result.host_vertex_shader_type !=
             Shader::HostVertexShaderType::kPointListAsTriangleStrip &&
         primitive_processing_result.host_vertex_shader_type !=
@@ -4833,9 +6005,412 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
     CheckSubmissionCompletionAndDeviceLoss(sampler_overflow_await_submission);
   }
 
+  // Diagnostic telemetry for memexport draws when GPU timing is enabled.
+  if (cvars::vulkan_gpu_timing && !memexport_ranges_.empty()) {
+    struct MemExportDrawStats {
+      uint64_t draws = 0;
+      uint64_t verts = 0;
+      uint32_t min_verts = UINT32_MAX;
+      uint32_t max_verts = 0;
+      uint64_t indexed = 0;
+      uint64_t compute = 0;
+      uint64_t loop15_count_sum = 0;
+      uint32_t loop15_count_min = UINT32_MAX;
+      uint32_t loop15_count_max = 0;
+      uint32_t last_loop15 = 0;
+      uint32_t b20_on = 0;
+      uint32_t b22_on = 0;
+      uint32_t last_prim = 0;
+    };
+    static std::unordered_map<uint64_t, MemExportDrawStats> me_stats;
+    static uint64_t me_last_log_ms = 0;
+    const uint64_t vs_hash = vertex_shader->ucode_data_hash();
+    MemExportDrawStats& st = me_stats[vs_hash];
+    const uint32_t vcnt = primitive_processing_result.guest_draw_vertex_count;
+    ++st.draws;
+    st.verts += vcnt;
+    st.min_verts = std::min(st.min_verts, vcnt);
+    st.max_verts = std::max(st.max_verts, vcnt);
+    if (primitive_processing_result.index_buffer_type !=
+            PrimitiveProcessor::ProcessedIndexBufferType::kNone &&
+        primitive_processing_result.index_buffer_type !=
+            PrimitiveProcessor::ProcessedIndexBufferType::kHostBuiltinForAuto) {
+      ++st.indexed;
+    }
+    if (use_compute_memexport) {
+      ++st.compute;
+    }
+    const uint32_t loop15 = regs[XE_GPU_REG_SHADER_CONSTANT_LOOP_00 + 15];
+    const uint32_t loop15_cnt = loop15 & 0xFFu;
+    st.loop15_count_sum += loop15_cnt;
+    st.loop15_count_min = std::min(st.loop15_count_min, loop15_cnt);
+    st.loop15_count_max = std::max(st.loop15_count_max, loop15_cnt);
+    st.last_loop15 = loop15;
+    const uint32_t bool0 = regs[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031];
+    if (bool0 & (1u << 20)) ++st.b20_on;
+    if (bool0 & (1u << 22)) ++st.b22_on;
+    st.last_prim = uint32_t(prim_type);
+    const uint64_t now_ms = xe::Clock::QueryHostUptimeMillis();
+    if (!me_last_log_ms) {
+      me_last_log_ms = now_ms;
+    } else if (now_ms - me_last_log_ms >= 5000) {
+      for (const auto& entry : me_stats) {
+        const MemExportDrawStats& s = entry.second;
+        if (!s.draws) continue;
+        XELOGI(
+            "MemExportStats VS {:016X}: draws={} verts={} (min={} avg={:.1f} "
+            "max={}) indexed={} compute={} prim={} loop15_cnt(min/avg/max)="
+            "{}/{:.1f}/{} last_loop15=0x{:08X} b20={} b22={}",
+            entry.first, s.draws, s.verts, s.min_verts,
+            double(s.verts) / double(s.draws), s.max_verts, s.indexed,
+            s.compute, s.last_prim, s.loop15_count_min,
+            double(s.loop15_count_sum) / double(s.draws), s.loop15_count_max,
+            s.last_loop15, s.b20_on, s.b22_on);
+      }
+      me_stats.clear();
+      me_last_log_ms = now_ms;
+    }
+  }
+
+  // Pure rasterizer-discard memory export compute dispatch path.
+  if (use_compute_memexport) {
+    VkPipeline compute_pipeline = VK_NULL_HANDLE;
+    const VulkanPipelineCache::PipelineLayoutProvider*
+        compute_pipeline_layout_provider = nullptr;
+    if (!pipeline_cache_->ConfigureComputeMemExportPipeline(
+            vertex_shader_translation, &compute_pipeline,
+            &compute_pipeline_layout_provider)) {
+      XELOGE("IssueDraw: ConfigureComputeMemExportPipeline failed for VS={:016X}",
+             vertex_shader->ucode_data_hash());
+      return false;
+    }
+
+    if (debug_markers_enabled_) {
+      char label[draw_util::kDebugMarkerLabelMaxLength];
+      draw_util::FormatDrawDebugMarker(
+          label, sizeof(label), prim_type, primitive_processing_result,
+          vertex_shader->ucode_data_hash(), 0);
+      PushDebugMarker("CS %s", label);
+    }
+
+    // Request any vertex textures (e.g. tf22 curve/noise lookup tables).
+    uint32_t used_texture_mask =
+        vertex_shader->GetUsedTextureMaskAfterTranslation();
+    if (used_texture_mask) {
+      texture_cache_->RequestTextures(used_texture_mask);
+    }
+
+    // Ensure vertex buffers are resident.
+    const Shader::ConstantRegisterMap& constant_map_vertex =
+        vertex_shader->constant_register_map();
+    for (uint32_t i = 0; i < xe::countof(constant_map_vertex.vertex_fetch_bitmap);
+         ++i) {
+      uint32_t vfetch_bits_remaining = constant_map_vertex.vertex_fetch_bitmap[i];
+      uint32_t j;
+      while (xe::bit_scan_forward(vfetch_bits_remaining, &j)) {
+        vfetch_bits_remaining = xe::clear_lowest_bit(vfetch_bits_remaining);
+        uint32_t vfetch_index = i * 32 + j;
+        xenos::xe_gpu_vertex_fetch_t vfetch_constant =
+            regs.GetVertexFetch(vfetch_index);
+        if (vfetch_constant.type != xenos::FetchConstantType::kVertex &&
+            !(vfetch_constant.type ==
+                  xenos::FetchConstantType::kInvalidVertex &&
+              cvars::gpu_allow_invalid_fetch_constants) &&
+            !cvars::gpu_allow_invalid_fetch_constants) {
+          PopDebugMarker();
+          return false;
+        }
+        uint32_t address = vfetch_constant.address;
+        uint32_t size = vfetch_constant.size;
+        if (!shared_memory_->RequestRange(address << 2, size << 2)) {
+          PopDebugMarker();
+          return false;
+        }
+      }
+    }
+
+    // Request memexport target ranges.
+    uint32_t memexport_extent_start = UINT32_MAX, memexport_extent_end = 0;
+    for (const draw_util::MemExportRange& memexport_range : memexport_ranges_) {
+      uint32_t memexport_range_base_bytes = memexport_range.base_address_dwords
+                                            << 2;
+      if (!shared_memory_->RequestRange(memexport_range_base_bytes,
+                                        memexport_range.size_bytes)) {
+        PopDebugMarker();
+        return false;
+      }
+      memexport_extent_start =
+          std::min(memexport_extent_start, memexport_range_base_bytes);
+      memexport_extent_end =
+          std::max(memexport_extent_end,
+                   memexport_range_base_bytes + memexport_range.size_bytes);
+    }
+
+    // End any active graphics render pass before binding/dispatching compute.
+    EndRenderPass();
+
+    auto compute_pipeline_layout =
+        static_cast<const PipelineLayout*>(compute_pipeline_layout_provider);
+    if (current_guest_compute_pipeline_ != compute_pipeline) {
+      deferred_command_buffer_.CmdVkBindPipeline(
+          VK_PIPELINE_BIND_POINT_COMPUTE, compute_pipeline);
+      current_guest_compute_pipeline_ = compute_pipeline;
+      current_external_compute_pipeline_ = VK_NULL_HANDLE;
+    }
+    if (current_guest_compute_pipeline_layout_ != compute_pipeline_layout) {
+      if (current_guest_compute_pipeline_layout_) {
+        uint32_t descriptor_sets_kept =
+            uint32_t(SpirvShaderTranslator::kDescriptorSetCount);
+        if (current_guest_compute_pipeline_layout_
+                ->descriptor_set_layout_textures_vertex_ref() !=
+            compute_pipeline_layout
+                ->descriptor_set_layout_textures_vertex_ref()) {
+          descriptor_sets_kept = std::min(
+              descriptor_sets_kept,
+              uint32_t(SpirvShaderTranslator::kDescriptorSetTexturesVertex));
+        }
+        current_compute_descriptor_sets_bound_up_to_date_ &=
+            (UINT32_C(1) << descriptor_sets_kept) - 1;
+      } else {
+        current_compute_descriptor_sets_bound_up_to_date_ = 0;
+      }
+      current_guest_compute_pipeline_layout_ = compute_pipeline_layout;
+    }
+
+    draw_util::ViewportInfo dummy_viewport_info = {};
+    UpdateSystemConstantValues(primitive_polygonal, primitive_processing_result,
+                               false, dummy_viewport_info, used_texture_mask,
+                               normalized_depth_control, 0);
+    if (!UpdateBindings(vertex_shader, nullptr, /*is_compute=*/true)) {
+      PopDebugMarker();
+      return false;
+    }
+
+    if (memexport_extent_start < memexport_extent_end) {
+      static thread_local std::vector<std::pair<uint32_t, uint32_t>>
+          memexport_exact_ranges;
+      memexport_exact_ranges.clear();
+      for (const draw_util::MemExportRange& memexport_range :
+           memexport_ranges_) {
+        memexport_exact_ranges.emplace_back(
+            memexport_range.base_address_dwords << 2,
+            memexport_range.size_bytes);
+      }
+      shared_memory_->Use(
+          VulkanSharedMemory::Usage::kGuestDrawReadWrite,
+          std::make_pair(memexport_extent_start,
+                         memexport_extent_end - memexport_extent_start),
+          true, &memexport_exact_ranges);
+    } else {
+      shared_memory_->Use(VulkanSharedMemory::Usage::kRead, {}, true);
+    }
+
+    SubmitBarriers(true);
+
+    const uint32_t group_size = std::clamp(
+        cvars::vulkan_memexport_compute_group_size, uint32_t(1),
+        uint32_t(1024));
+    const uint32_t group_count_x =
+        (primitive_processing_result.guest_draw_vertex_count + group_size - 1) /
+        group_size;
+    deferred_command_buffer_.CmdVkDispatch(group_count_x, 1, 1);
+
+    shared_memory_->CommitPendingPassReads();
+    PopDebugMarker();
+
+    {
+      DeferredCommandBuffer::WorkStats& memexport_work_stats =
+          DeferredCommandBuffer::work_stats();
+      ++memexport_work_stats.memexport_draws;
+      ++memexport_work_stats.memexport_discard_draws;
+      memexport_work_stats.memexport_vertices +=
+          primitive_processing_result.guest_draw_vertex_count;
+    }
+    for (const draw_util::MemExportRange& memexport_range : memexport_ranges_) {
+      shared_memory_->RangeWrittenByGpu(memexport_range.base_address_dwords << 2,
+                                        memexport_range.size_bytes);
+    }
+    if (GetGPUSetting(GPUSetting::ReadbackMemexport)) {
+      uint32_t memexport_total_size = 0;
+      for (const draw_util::MemExportRange& memexport_range :
+           memexport_ranges_) {
+        memexport_total_size += memexport_range.size_bytes;
+      }
+      if (memexport_total_size > 0) {
+        if (cvars::readback_memexport_fast) {
+          IssueDraw_MemexportReadbackFastPath(memexport_total_size);
+        } else {
+          IssueDraw_MemexportReadbackFullPath(memexport_total_size);
+        }
+      }
+    }
+    return true;
+  }
+
   // Set up the render targets - this may perform dispatches and draws.
-  reg::RB_DEPTHCONTROL normalized_depth_control =
-      draw_util::GetNormalizedDepthControl(regs);
+
+  // vulkan_fast_clear_msaa_depth_alias: XDK D3DDevice::Clear clears 1x MSAA
+  // depth/stencil buffers using a 4x (or 2x) MSAA rectangle list draw. If the
+  // touched EDRAM tile range is already owned by the matching 1x MSAA depth
+  // render target, execute vkCmdClearAttachments directly on the 1x target in
+  // 2x coordinates instead of forcing a 1x -> MSAA -> 1x transfer round-trip.
+  if (cvars::vulkan_fast_clear_msaa_depth_alias && is_rasterization_done &&
+      !pixel_shader && !normalized_color_mask && memexport_ranges_.empty() &&
+      (edram_mode == xenos::EdramMode::kColorDepth ||
+       edram_mode == xenos::EdramMode::kDepthOnly) &&
+      !active_occlusion_query_.valid &&
+      render_target_cache_->GetPath() ==
+          RenderTargetCache::Path::kHostRenderTargets &&
+      texture_cache_->draw_resolution_scale_x() == 1 &&
+      texture_cache_->draw_resolution_scale_y() == 1 &&
+      !cvars::vulkan_debug_framebuffer_max_height &&
+      !cvars::vulkan_debug_tiny_scissor &&
+      !(cvars::vulkan_debug_scissor_fraction > 0.0 &&
+        cvars::vulkan_debug_scissor_fraction < 1.0)) {
+    auto vgt_draw_initiator = regs.Get<reg::VGT_DRAW_INITIATOR>();
+    auto rb_surface_info = regs.Get<reg::RB_SURFACE_INFO>();
+    if (vgt_draw_initiator.prim_type == xenos::PrimitiveType::kRectangleList &&
+        vgt_draw_initiator.num_indices == 3 && rb_surface_info.surface_pitch &&
+        (rb_surface_info.msaa_samples == xenos::MsaaSamples::k4X ||
+         rb_surface_info.msaa_samples == xenos::MsaaSamples::k2X)) {
+      const bool writes_depth =
+          normalized_depth_control.z_enable &&
+          normalized_depth_control.z_write_enable &&
+          normalized_depth_control.zfunc == xenos::CompareFunction::kAlways &&
+          !regs.Get<reg::PA_SU_SC_MODE_CNTL>().poly_offset_para_enable;
+      const bool keeps_depth =
+          !normalized_depth_control.z_enable ||
+          (!normalized_depth_control.z_write_enable &&
+           normalized_depth_control.zfunc == xenos::CompareFunction::kAlways);
+      auto is_stencil_const_overwrite = [](xenos::CompareFunction func,
+                                           xenos::StencilOp zpass_op,
+                                           uint32_t write_mask) -> bool {
+        return func == xenos::CompareFunction::kAlways &&
+               (zpass_op == xenos::StencilOp::kReplace ||
+                zpass_op == xenos::StencilOp::kZero) &&
+               write_mask == 0xFF;
+      };
+      const auto front_stencil = regs.Get<reg::RB_STENCILREFMASK>();
+      const uint32_t front_stencil_val =
+          normalized_depth_control.stencilzpass == xenos::StencilOp::kZero
+              ? 0u
+              : uint32_t(front_stencil.stencilref);
+      bool writes_stencil = false;
+      if (normalized_depth_control.stencil_enable &&
+          is_stencil_const_overwrite(normalized_depth_control.stencilfunc,
+                                     normalized_depth_control.stencilzpass,
+                                     front_stencil.stencilwritemask)) {
+        if (!normalized_depth_control.backface_enable) {
+          writes_stencil = true;
+        } else {
+          const auto back_stencil =
+              regs.Get<reg::RB_STENCILREFMASK>(XE_GPU_REG_RB_STENCILREFMASK_BF);
+          const uint32_t back_stencil_val =
+              normalized_depth_control.stencilzpass_bf ==
+                      xenos::StencilOp::kZero
+                  ? 0u
+                  : uint32_t(back_stencil.stencilref);
+          writes_stencil =
+              is_stencil_const_overwrite(
+                  normalized_depth_control.stencilfunc_bf,
+                  normalized_depth_control.stencilzpass_bf,
+                  back_stencil.stencilwritemask) &&
+              back_stencil_val == front_stencil_val;
+        }
+      }
+      const bool keeps_stencil = !normalized_depth_control.stencil_enable;
+      if ((writes_depth || keeps_depth) && (writes_stencil || keeps_stencil) &&
+          (writes_depth || writes_stencil)) {
+        int32_t covered_left, covered_top, covered_right, covered_bottom;
+        float rect_z = 0.0f;
+        bool exact_pixel_aligned = false;
+        if (render_target_cache_->EstimateSingleRectangleDrawCoveredPixels(
+                *vertex_shader, covered_left, covered_top, covered_right,
+                covered_bottom, &rect_z, &exact_pixel_aligned) &&
+            exact_pixel_aligned) {
+          draw_util::ViewportInfo fast_vp_info;
+          draw_util::GetViewportInfoArgs fast_gviargs{};
+          fast_gviargs.Setup(
+              1, 1, texture_cache_->draw_resolution_scale_x_divisor(),
+              texture_cache_->draw_resolution_scale_y_divisor(), false,
+              device_properties.maxViewportDimensions[0],
+              device_properties.maxViewportDimensions[1], true,
+              normalized_depth_control, false, true, false);
+          fast_gviargs.SetupRegisterValues(regs);
+          draw_util::GetHostViewportInfo(&fast_gviargs, fast_vp_info);
+
+          draw_util::Scissor fast_scissor;
+          draw_util::GetScissor(regs, fast_scissor);
+          int64_t x0 = std::max<int64_t>(
+              {covered_left, fast_scissor.offset[0], fast_vp_info.xy_offset[0],
+               0});
+          int64_t x1 = std::min<int64_t>(
+              {covered_right,
+               int64_t(fast_scissor.offset[0]) + fast_scissor.extent[0],
+               int64_t(fast_vp_info.xy_offset[0]) + fast_vp_info.xy_extent[0]});
+          int64_t y0 = std::max<int64_t>(
+              {covered_top, fast_scissor.offset[1], fast_vp_info.xy_offset[1],
+               0});
+          int64_t y1 = std::min<int64_t>(
+              {covered_bottom,
+               int64_t(fast_scissor.offset[1]) + fast_scissor.extent[1],
+               int64_t(fast_vp_info.xy_offset[1]) + fast_vp_info.xy_extent[1]});
+
+          bool z_valid = true;
+          float host_z = 0.0f;
+          if (writes_depth) {
+            float z_ndc =
+                rect_z * fast_vp_info.ndc_scale[2] + fast_vp_info.ndc_offset[2];
+            host_z = z_ndc * (fast_vp_info.z_max - fast_vp_info.z_min) +
+                     fast_vp_info.z_min;
+            z_valid = std::isfinite(z_ndc) && z_ndc >= 0.0f && z_ndc <= 1.0f &&
+                      std::isfinite(host_z) && host_z >= 0.0f && host_z <= 1.0f;
+          }
+          if (z_valid && x0 < x1 && y0 < y1 &&
+              fast_vp_info.xy_extent[0] && fast_vp_info.xy_extent[1]) {
+            const uint32_t msaa_samples_x_log2 =
+                rb_surface_info.msaa_samples == xenos::MsaaSamples::k4X ? 1u
+                                                                        : 0u;
+            const uint32_t scale_x = 1u << msaa_samples_x_log2;
+            const uint32_t scale_y = 2u;
+            const uint32_t pitch_tiles_at_32bpp =
+                ((uint32_t(rb_surface_info.surface_pitch)
+                  << msaa_samples_x_log2) +
+                 (xenos::kEdramTileWidthSamples - 1)) /
+                xenos::kEdramTileWidthSamples;
+            auto rb_depth_info = regs.Get<reg::RB_DEPTH_INFO>();
+            if (render_target_cache_->TryFastClearDepthAlias1x(
+                    rb_depth_info.depth_base, pitch_tiles_at_32bpp,
+                    rb_depth_info.depth_format, uint32_t(x0) * scale_x,
+                    uint32_t(y0) * scale_y, uint32_t(x1 - x0) * scale_x,
+                    uint32_t(y1 - y0) * scale_y, writes_depth, host_z,
+                    writes_stencil, front_stencil_val,
+                    vertex_shader->ucode_data_hash())) {
+              return true;
+            }
+          }
+        }
+      }
+    }
+  }
+  // vulkan_transfer_skip_overwritten_by_clear_draw: let the render target
+  // cache defer the transfers to the depth render target for clear draws
+  // until the draw is about to be recorded (below, before entering its render
+  // pass). The diagnostic options changing what the host draws disable this.
+  // vulkan_clear_draw_load_elision uses the same check.
+  const VulkanRenderTargetCache::DepthOverwriteState clear_draw_state =
+      GetClearDrawDepthOverwriteState(
+          regs, is_rasterization_done, pixel_shader != nullptr,
+          !memexport_ranges_.empty(), normalized_depth_control,
+          normalized_color_mask,
+          render_target_cache_->GetPath() ==
+                  RenderTargetCache::Path::kHostRenderTargets &&
+              texture_cache_->draw_resolution_scale_x() == 1 &&
+              texture_cache_->draw_resolution_scale_y() == 1 &&
+              !cvars::vulkan_debug_framebuffer_max_height &&
+              !(cvars::vulkan_debug_scissor_fraction > 0.0 &&
+                cvars::vulkan_debug_scissor_fraction < 1.0));
+  render_target_cache_->SetNextUpdateDepthOverwriteState(clear_draw_state);
   if (!render_target_cache_->Update(is_rasterization_done,
                                     normalized_depth_control,
                                     normalized_color_mask, *vertex_shader)) {
@@ -4859,13 +6434,16 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
   if (render_target_cache_->GetPath() ==
       RenderTargetCache::Path::kHostRenderTargets) {
     auto rb_surface_info = regs.Get<reg::RB_SURFACE_INFO>();
-    static uint32_t android_base675_probe_draw_poll_count = 0;
+    // Poll the live probe file by time, not every 64 draws: two failed
+    // /sdcard opens per poll were ~4% of the GPU command thread.
+    static uint64_t android_base675_probe_next_poll_millis = 0;
     static uint32_t android_base675_probe_mode =
         AndroidHaloLiveBase675ProbeMode().load(std::memory_order_relaxed);
     static uint64_t android_base675_probe_hash =
         GetAndroidHaloExperiment().base675_draw_probe_hash;
     static uint32_t android_base675_probe_log_count = 0;
-    if ((android_base675_probe_draw_poll_count++ & 63) == 0) {
+    if (android_kgsl_now_millis >= android_base675_probe_next_poll_millis) {
+      android_base675_probe_next_poll_millis = android_kgsl_now_millis + 500;
       uint32_t new_probe_mode =
           GetAndroidHaloExperiment().base675_draw_probe_mode;
       uint64_t new_probe_hash =
@@ -5370,6 +6948,8 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
   UpdateDynamicState(viewport_info, primitive_polygonal,
                      normalized_depth_control, draw_resolution_scale_x,
                      draw_resolution_scale_y);
+  UpdateFragmentShadingRate(vertex_shader, pixel_shader,
+                            normalized_depth_control);
 
   auto vgt_draw_initiator = regs.Get<reg::VGT_DRAW_INITIATOR>();
 
@@ -5418,8 +6998,6 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
       vfetch_bits_remaining = xe::clear_lowest_bit(vfetch_bits_remaining);
       uint32_t vfetch_index = i * 32 + j;
 
-      uint64_t vfetch_bit = uint64_t(1) << (vfetch_index & 63);
-
       xenos::xe_gpu_vertex_fetch_t vfetch_constant =
           regs.GetVertexFetch(vfetch_index);
       switch (vfetch_constant.type) {
@@ -5464,7 +7042,6 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
 
       uint32_t address = vfetch_constant.address;
       uint32_t size = vfetch_constant.size;
-      VertexBufferState& state = vertex_buffer_states_[vfetch_index];
       if (!shared_memory_->RequestRange(address << 2, size << 2)) {
         XELOGE(
             "Failed to request vertex buffer at 0x{:08X} (size {}) in the "
@@ -5473,11 +7050,6 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
             address << 2, size << 2);
         return false;
       }
-
-      // Update cache
-      state.address = address;
-      state.size = size;
-      vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
     }
   }
 
@@ -5524,15 +7096,142 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
     shared_memory_->Use(VulkanSharedMemory::Usage::kRead, {}, true);
   }
 
+  // vulkan_transfer_skip_overwritten_by_clear_draw and
+  // vulkan_clear_draw_load_elision: the area of the depth render target, in
+  // guest pixels, where this clear draw overwrites every sample of depth and
+  // stencil regardless of the previous contents - what the rectangle (with
+  // the vertices calculated on the CPU) entirely covers within the scissor
+  // and the viewport, which are the same ones as set by UpdateDynamicState
+  // (the resolution scale is 1 for clear_draw_state to be kCandidate).
+  const bool depth_overwrite_transfers_pending =
+      render_target_cache_->HasPendingDepthOverwriteTransfers();
+  VulkanRenderTargetCache::DepthOverwriteRectangle overwritten_rectangle = {};
+  VulkanRenderTargetCache::DepthOverwriteState overwritten_reject_state =
+      VulkanRenderTargetCache::DepthOverwriteState::kRejectGeometry;
+  if ((clear_draw_state ==
+           VulkanRenderTargetCache::DepthOverwriteState::kCandidate &&
+       (depth_overwrite_transfers_pending ||
+        (cvars::vulkan_clear_draw_load_elision &&
+         cvars::vulkan_render_pass_load_elision))) ||
+      (clear_draw_state ==
+           VulkanRenderTargetCache::DepthOverwriteState::kCandidateDepthOnly &&
+       depth_overwrite_transfers_pending)) {
+    int32_t covered_left, covered_top, covered_right, covered_bottom;
+    if (render_target_cache_->EstimateSingleRectangleDrawCoveredPixels(
+            *vertex_shader, covered_left, covered_top, covered_right,
+            covered_bottom)) {
+      overwritten_reject_state =
+          VulkanRenderTargetCache::DepthOverwriteState::kRejectNoCoverage;
+      draw_util::Scissor overwritten_scissor;
+      draw_util::GetScissor(regs, overwritten_scissor);
+      int64_t overwritten_bounds[2][2] = {
+          {covered_left, covered_right},
+          {covered_top, covered_bottom},
+      };
+      bool overwritten_bounds_valid =
+          viewport_info.xy_extent[0] && viewport_info.xy_extent[1];
+      for (uint32_t i = 0; i < 2 && overwritten_bounds_valid; ++i) {
+        int64_t bound_low = overwritten_bounds[i][0];
+        int64_t bound_high = overwritten_bounds[i][1];
+        bound_low = std::max(bound_low, int64_t(overwritten_scissor.offset[i]));
+        bound_high =
+            std::min(bound_high, int64_t(overwritten_scissor.offset[i]) +
+                                     int64_t(overwritten_scissor.extent[i]));
+        bound_low = std::max(bound_low, int64_t(viewport_info.xy_offset[i]));
+        bound_high =
+            std::min(bound_high, int64_t(viewport_info.xy_offset[i]) +
+                                     int64_t(viewport_info.xy_extent[i]));
+        bound_low = std::max(bound_low, int64_t(0));
+        // Inwards to 8 pixels (the alignment of resolve clear rectangles, that
+        // the transfer code expects of what it doesn't need to transfer).
+        bound_low = (bound_low + 7) & ~int64_t(7);
+        bound_high &= ~int64_t(7);
+        if (bound_low >= bound_high) {
+          overwritten_bounds_valid = false;
+          break;
+        }
+        overwritten_bounds[i][0] = bound_low;
+        overwritten_bounds[i][1] = bound_high;
+      }
+      if (overwritten_bounds_valid) {
+        overwritten_rectangle.x_pixels = uint32_t(overwritten_bounds[0][0]);
+        overwritten_rectangle.y_pixels = uint32_t(overwritten_bounds[1][0]);
+        overwritten_rectangle.width_pixels =
+            uint32_t(overwritten_bounds[0][1] - overwritten_bounds[0][0]);
+        overwritten_rectangle.height_pixels =
+            uint32_t(overwritten_bounds[1][1] - overwritten_bounds[1][0]);
+      }
+    }
+  }
+  const bool overwritten_rectangle_valid =
+      overwritten_rectangle.width_pixels != 0;
+
+  // vulkan_transfer_skip_overwritten_by_clear_draw: the transfers to the depth
+  // render target deferred by the render target cache for this clear draw.
+  // Nothing can prevent the draw from being recorded from now on (other than
+  // failures to bind what the transfers leave unbound), so the area it
+  // overwrites entirely doesn't need the previous contents. Done before
+  // entering the draw's render pass as the transfers need their own barriers
+  // (the transfer pass is the same as the draw's one if the draw only uses
+  // the depth render target, so the draw continues in it).
+  const uint64_t draw_render_pass_serial_before =
+      deferred_command_buffer_.render_pass_serial();
+  if (depth_overwrite_transfers_pending) {
+    render_target_cache_->EncodePendingDepthOverwriteTransfers(
+        overwritten_rectangle_valid ? &overwritten_rectangle : nullptr,
+        overwritten_reject_state);
+  }
+
   // After all commands that may dispatch, copy or insert barriers, submit the
   // barriers (may end the render pass), and (re)enter the render pass before
   // drawing.
+  const uint64_t rp_serial_before_draw_enter =
+      deferred_command_buffer_.render_pass_serial();
   SubmitBarriersAndEnterRenderTargetCacheRenderPass(
       render_target_cache_->last_update_render_pass(),
       render_target_cache_->last_update_framebuffer());
+  render_target_cache_->EncodePendingResolveClearsInCurrentRenderPass(
+      deferred_command_buffer_.render_pass_serial() !=
+      rp_serial_before_draw_enter);
 
-  if (render_target_cache_->HasPendingDrawPassTransfers()) {
-    if (!render_target_cache_->EncodePendingDrawPassTransfers()) {
+  // vulkan_clear_draw_load_elision: in a pass with only the depth attachment,
+  // the clear draw overwrites everything in its rectangle. Only if the pass
+  // has been begun for this draw (or for its transfers above, which can't
+  // touch the rectangle), so nothing recorded in it before the draw may
+  // depend on the loaded contents of the rectangle - it becomes a load
+  // elision candidate (a pass begun for the transfers already is one, with
+  // the same render pass variant), and the rectangle is reported once the
+  // draw is recorded.
+  VkRect2D clear_draw_overwrite_rect = {};
+  bool clear_draw_overwrite_reported = false;
+  if (overwritten_rectangle_valid && cvars::vulkan_clear_draw_load_elision &&
+      cvars::vulkan_render_pass_load_elision &&
+      deferred_command_buffer_.render_pass_serial() !=
+          draw_render_pass_serial_before) {
+    VkRenderPass clear_draw_no_load_render_pass =
+        render_target_cache_->GetLastUpdateDepthOnlyNoLoadRenderPass();
+    if (clear_draw_no_load_render_pass != VK_NULL_HANDLE) {
+      deferred_command_buffer_.MarkRenderPassLoadElisionCandidate(
+          clear_draw_no_load_render_pass);
+      clear_draw_overwrite_rect.offset.x =
+          int32_t(overwritten_rectangle.x_pixels);
+      clear_draw_overwrite_rect.offset.y =
+          int32_t(overwritten_rectangle.y_pixels);
+      clear_draw_overwrite_rect.extent.width =
+          overwritten_rectangle.width_pixels;
+      clear_draw_overwrite_rect.extent.height =
+          overwritten_rectangle.height_pixels;
+      clear_draw_overwrite_reported = true;
+      ++VulkanRenderTargetCache::clear_draw_load_elision_counts().reported;
+    }
+  }
+
+  if (render_target_cache_->HasPendingDrawPassTransfers() ||
+      depth_overwrite_transfers_pending) {
+    // The transfers replace the pipeline, the dynamic state and the bindings
+    // of the draw.
+    if (render_target_cache_->HasPendingDrawPassTransfers() &&
+        !render_target_cache_->EncodePendingDrawPassTransfers()) {
       if (!render_target_cache_->FlushPendingDrawPassTransfers()) {
         return false;
       }
@@ -5544,17 +7243,45 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
     UpdateDynamicState(viewport_info, primitive_polygonal,
                        normalized_depth_control, draw_resolution_scale_x,
                        draw_resolution_scale_y);
+    UpdateFragmentShadingRate(vertex_shader, pixel_shader,
+                              normalized_depth_control);
     if (!UpdateBindings(vertex_shader, pixel_shader)) {
       return false;
     }
   }
 
+  if (cvars::vulkan_gpu_timing) {
+    deferred_command_buffer_.TagRenderPassForTiming(
+        DeferredCommandBuffer::TimedPassCategory::kGuest, 0,
+        vertex_shader->ucode_data_hash(),
+        pixel_shader ? pixel_shader->ucode_data_hash() : 0);
+  }
+
   // Draw.
+  // vulkan_shrink_render_area_viewport: with clipping, polygons can't produce
+  // fragments outside the host viewport. Points and lines (possibly wide) and
+  // unclipped draws use only the scissor. Set after the pending transfers
+  // above, restored right after the draw so other draws see the default.
+  const bool draw_clipped_to_viewport =
+      !regs.Get<reg::PA_CL_CLIP_CNTL>().clip_disable && primitive_polygonal;
+  // Draws that can't produce any fragment output (pure memexport: no pixel
+  // shader, depth or stencil, and no occlusion query counting samples) don't
+  // need to expand the render pass area. Restored to false after the draw.
+  const bool draw_rasterizer_discard =
+      !is_rasterization_done ||
+      (!pixel_shader && !normalized_depth_control.z_enable &&
+       !normalized_depth_control.stencil_enable && !IsOcclusionQueryActive());
   if (primitive_processing_result.index_buffer_type ==
           PrimitiveProcessor::ProcessedIndexBufferType::kNone ||
       shader_32bit_index_dma) {
+    deferred_command_buffer_.SetCurrentDrawClippedToViewport(
+        draw_clipped_to_viewport);
+    deferred_command_buffer_.SetCurrentDrawRasterizerDiscard(
+        draw_rasterizer_discard);
     deferred_command_buffer_.CmdVkDraw(
         primitive_processing_result.host_draw_vertex_count, 1, 0, 0);
+    deferred_command_buffer_.SetCurrentDrawRasterizerDiscard(false);
+    deferred_command_buffer_.SetCurrentDrawClippedToViewport(true);
   } else {
     std::pair<VkBuffer, VkDeviceSize> index_buffer;
     switch (primitive_processing_result.index_buffer_type) {
@@ -5575,20 +7302,44 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
         assert_unhandled_case(primitive_processing_result.index_buffer_type);
         return false;
     }
-    deferred_command_buffer_.CmdVkBindIndexBuffer(
-        index_buffer.first, index_buffer.second,
-        primitive_processing_result.host_index_format ==
-                xenos::IndexFormat::kInt16
-            ? VK_INDEX_TYPE_UINT16
-            : VK_INDEX_TYPE_UINT32);
+    const uint32_t first_index =
+        deferred_command_buffer_.BindIndexBufferForDraw(
+            index_buffer.first, index_buffer.second,
+            primitive_processing_result.host_index_format ==
+                    xenos::IndexFormat::kInt16
+                ? VK_INDEX_TYPE_UINT16
+                : VK_INDEX_TYPE_UINT32,
+            primitive_processing_result.host_draw_vertex_count);
+    deferred_command_buffer_.SetCurrentDrawClippedToViewport(
+        draw_clipped_to_viewport);
+    deferred_command_buffer_.SetCurrentDrawRasterizerDiscard(
+        draw_rasterizer_discard);
     deferred_command_buffer_.CmdVkDrawIndexed(
-        primitive_processing_result.host_draw_vertex_count, 1, 0, 0, 0);
+        primitive_processing_result.host_draw_vertex_count, 1, first_index, 0,
+        0);
+    deferred_command_buffer_.SetCurrentDrawRasterizerDiscard(false);
+    deferred_command_buffer_.SetCurrentDrawClippedToViewport(true);
+  }
+  if (clear_draw_overwrite_reported) {
+    // Clipped to the scissor of the draw, which is still the current one.
+    deferred_command_buffer_.AddRenderPassOverwriteRect(
+        clear_draw_overwrite_rect, true);
   }
   shared_memory_->CommitPendingPassReads();
 
   // Pop debug marker for draw call.
   PopDebugMarker();
 
+  if (!memexport_ranges_.empty()) {
+    DeferredCommandBuffer::WorkStats& memexport_work_stats =
+        DeferredCommandBuffer::work_stats();
+    ++memexport_work_stats.memexport_draws;
+    if (draw_rasterizer_discard) {
+      ++memexport_work_stats.memexport_discard_draws;
+    }
+    memexport_work_stats.memexport_vertices +=
+        primitive_processing_result.host_draw_vertex_count;
+  }
   // Invalidate textures in memexported memory and watch for changes.
   for (const draw_util::MemExportRange& memexport_range : memexport_ranges_) {
     shared_memory_->RangeWrittenByGpu(memexport_range.base_address_dwords << 2,
@@ -6004,6 +7755,67 @@ void VulkanCommandProcessor::EvictOldReadbackBuffers(
   }
 }
 
+bool VulkanCommandProcessor::IsResolveReadbackDormant(uint32_t written_address,
+                                                      uint32_t written_length) {
+  const ReadbackResolveMode readback_mode = GetReadbackResolveMode();
+  const bool use_delayed_sync = (readback_mode == ReadbackResolveMode::kFast ||
+                                 readback_mode == ReadbackResolveMode::kSome);
+  if (!use_delayed_sync || !cvars::readback_resolve_deferred ||
+      !cvars::readback_resolve_adaptive_gpu_copy || !written_length ||
+      texture_cache_->IsDrawResolutionScaled() ||
+      uint64_t(written_length) <=
+          uint64_t(cvars::readback_resolve_defer_min_kb) * 1024) {
+    return false;
+  }
+  const uint64_t resolve_key =
+      MakeReadbackResolveKey(written_address, written_length);
+  auto it = readback_buffers_.find(resolve_key);
+  if (it == readback_buffers_.end()) {
+    return false;
+  }
+  ReadbackBuffer& rb = it->second;
+  if (memory_->ConsumeDeferredPhysicalWriteAccessed(resolve_key)) {
+    rb.unused_deferred_resolves = 0;
+    rb.gpu_copy_dormant = false;
+    return false;
+  }
+  if (!rb.gpu_copy_dormant) {
+    return false;
+  }
+  const uint32_t dormant_idx = rb.dormant_read_index;
+  if (rb.buffers[dormant_idx] == VK_NULL_HANDLE ||
+      written_length > rb.sizes[dormant_idx] ||
+      rb.mapped_data[dormant_idx] == nullptr) {
+    rb.gpu_copy_dormant = false;
+    rb.unused_deferred_resolves = 0;
+    return false;
+  }
+  return true;
+}
+
+void VulkanCommandProcessor::RecordDormantResolveReadbackSkipped(
+    uint32_t written_address, uint32_t written_length) {
+  const uint64_t resolve_key =
+      MakeReadbackResolveKey(written_address, written_length);
+  auto it = readback_buffers_.find(resolve_key);
+  if (it == readback_buffers_.end()) {
+    return;
+  }
+  ReadbackBuffer& rb = it->second;
+  const uint32_t dormant_idx = rb.dormant_read_index;
+  if (!rb.gpu_copy_dormant || rb.buffers[dormant_idx] == VK_NULL_HANDLE ||
+      written_length > rb.sizes[dormant_idx] ||
+      rb.mapped_data[dormant_idx] == nullptr) {
+    return;
+  }
+  rb.last_used_frame = frame_current_;
+  memory_->DeferPhysicalMemoryWrite(written_address, written_length,
+                                    rb.mapped_data[dormant_idx], resolve_key);
+  ++DeferredCommandBuffer::work_stats().readback_gpu_copies_skipped;
+  DeferredCommandBuffer::work_stats().readback_gpu_bytes_skipped +=
+      written_length;
+}
+
 bool VulkanCommandProcessor::IssueCopy() {
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
@@ -6119,6 +7931,37 @@ bool VulkanCommandProcessor::IssueCopy() {
 
     ReadbackBuffer& rb = readback_buffers_[resolve_key];
     rb.last_used_frame = frame_current_;
+
+    const bool use_delayed_sync_early =
+        (readback_mode == ReadbackResolveMode::kFast ||
+         readback_mode == ReadbackResolveMode::kSome);
+    const bool eligible_for_adaptive_skip =
+        use_delayed_sync_early && cvars::readback_resolve_deferred &&
+        cvars::readback_resolve_adaptive_gpu_copy &&
+        written_length > cvars::readback_resolve_defer_min_kb * 1024;
+    if (memory_->ConsumeDeferredPhysicalWriteAccessed(resolve_key) ||
+        !eligible_for_adaptive_skip) {
+      rb.unused_deferred_resolves = 0;
+      rb.gpu_copy_dormant = false;
+    } else if (rb.gpu_copy_dormant) {
+      const uint32_t dormant_idx = rb.dormant_read_index;
+      if (rb.buffers[dormant_idx] != VK_NULL_HANDLE &&
+          written_length <= rb.sizes[dormant_idx] &&
+          rb.mapped_data[dormant_idx] != nullptr) {
+        // Keep the deferred page-fault trap armed pointing to the last
+        // GPU-complete staging buffer; skip the GPU barrier and copy.
+        memory_->DeferPhysicalMemoryWrite(
+            written_address, written_length, rb.mapped_data[dormant_idx],
+            resolve_key);
+        ++DeferredCommandBuffer::work_stats().readback_gpu_copies_skipped;
+        DeferredCommandBuffer::work_stats().readback_gpu_bytes_skipped +=
+            written_length;
+        PopDebugMarker();
+        return true;
+      }
+      rb.gpu_copy_dormant = false;
+      rb.unused_deferred_resolves = 0;
+    }
 
     uint32_t write_index = rb.current_index;
     uint32_t size = AlignReadbackBufferSize(written_length);
@@ -6303,7 +8146,16 @@ bool VulkanCommandProcessor::IssueCopy() {
         // The previous resolve's data (already complete, as with the eager
         // copy) goes to guest memory on first CPU access.
         memory_->DeferPhysicalMemoryWrite(written_address, written_length,
-                                          readback_ptr);
+                                          readback_ptr, resolve_key);
+        if (cvars::readback_resolve_adaptive_gpu_copy) {
+          ++rb.unused_deferred_resolves;
+          const uint32_t idle_threshold =
+              std::max<uint32_t>(1, cvars::readback_resolve_adaptive_idle_frames);
+          if (rb.unused_deferred_resolves >= idle_threshold) {
+            rb.dormant_read_index = read_index;
+            rb.gpu_copy_dormant = true;
+          }
+        }
       } else {
         memory::vastcpy(dest_ptr, readback_ptr, written_length);
       }
@@ -6429,6 +8281,37 @@ bool VulkanCommandProcessor::IssueCopy() {
 
     ReadbackBuffer& rb = readback_buffers_[resolve_key];
     rb.last_used_frame = frame_current_;
+
+    const bool use_delayed_sync_early =
+        (readback_mode == ReadbackResolveMode::kFast ||
+         readback_mode == ReadbackResolveMode::kSome);
+    const bool eligible_for_adaptive_skip =
+        use_delayed_sync_early && cvars::readback_resolve_deferred &&
+        cvars::readback_resolve_adaptive_gpu_copy &&
+        written_length > cvars::readback_resolve_defer_min_kb * 1024;
+    if (memory_->ConsumeDeferredPhysicalWriteAccessed(resolve_key) ||
+        !eligible_for_adaptive_skip) {
+      rb.unused_deferred_resolves = 0;
+      rb.gpu_copy_dormant = false;
+    } else if (rb.gpu_copy_dormant) {
+      const uint32_t dormant_idx = rb.dormant_read_index;
+      if (rb.buffers[dormant_idx] != VK_NULL_HANDLE &&
+          written_length <= rb.sizes[dormant_idx] &&
+          rb.mapped_data[dormant_idx] != nullptr) {
+        memory_->DeferPhysicalMemoryWrite(
+            written_address, written_length, rb.mapped_data[dormant_idx],
+            resolve_key);
+        ++DeferredCommandBuffer::work_stats().readback_gpu_copies_skipped;
+        DeferredCommandBuffer::work_stats().readback_gpu_bytes_skipped +=
+            written_length;
+        if (debug_markers_enabled_) {
+          PopDebugMarker();
+        }
+        return true;
+      }
+      rb.gpu_copy_dormant = false;
+      rb.unused_deferred_resolves = 0;
+    }
 
     uint32_t write_index = rb.current_index;
     // Readback buffer is now 1x size (downscaled), not scaled_length
@@ -6847,13 +8730,30 @@ bool VulkanCommandProcessor::IssueCopy() {
     bool should_copy =
         (readback_mode == ReadbackResolveMode::kSome) ? is_cache_miss : true;
 
-    // Simple memcpy - data is already downscaled by GPU
+    // Simple memcpy (or deferred page-fault write) - data is already
+    // downscaled by GPU.
     if (should_copy && rb.mapped_data[read_index] != nullptr &&
         written_length <= rb.sizes[read_index]) {
-      uint8_t* physaddr = memory_->TranslatePhysical(written_address);
-      memory::vastcpy(physaddr,
-                      static_cast<uint8_t*>(rb.mapped_data[read_index]),
-                      written_length);
+      uint8_t* readback_ptr = static_cast<uint8_t*>(rb.mapped_data[read_index]);
+      if (cvars::readback_resolve_deferred && read_index != write_index &&
+          written_length > cvars::readback_resolve_defer_min_kb * 1024) {
+        memory_->DeferPhysicalMemoryWrite(written_address, written_length,
+                                          readback_ptr, resolve_key);
+        if (cvars::readback_resolve_adaptive_gpu_copy) {
+          ++rb.unused_deferred_resolves;
+          const uint32_t idle_threshold =
+              std::max<uint32_t>(1, cvars::readback_resolve_adaptive_idle_frames);
+          if (rb.unused_deferred_resolves >= idle_threshold) {
+            rb.dormant_read_index = read_index;
+            rb.gpu_copy_dormant = true;
+          }
+        }
+      } else {
+        uint8_t* physaddr = memory_->TranslatePhysical(written_address);
+        memory::vastcpy(physaddr, readback_ptr, written_length);
+      }
+      ++DeferredCommandBuffer::work_stats().readback_copies;
+      DeferredCommandBuffer::work_stats().readback_bytes += written_length;
 #if XE_PLATFORM_ANDROID
       ++android_resolve_copy_total;
       if (android_resolve_detail_log) {
@@ -7080,6 +8980,9 @@ bool VulkanCommandProcessor::InitializeOcclusionQueryResources() {
   occlusion_query_cursor_ = 0;
   pending_occlusion_queries_.clear();
   active_occlusion_query_ = {};
+  if (pipeline_cache_) {
+    pipeline_cache_->SetGuestOcclusionQueryActive(false);
+  }
   occlusion_query_resources_available_ = true;
   return true;
 }
@@ -7126,6 +9029,9 @@ void VulkanCommandProcessor::DisableHostOcclusionQueries() {
   }
   occlusion_query_resources_available_ = false;
   active_occlusion_query_ = {};
+  if (pipeline_cache_) {
+    pipeline_cache_->SetGuestOcclusionQueryActive(false);
+  }
   pending_occlusion_queries_.clear();
   occlusion_query_cursor_ = 0;
 }
@@ -7167,6 +9073,9 @@ bool VulkanCommandProcessor::BeginGuestOcclusionQuery(
   active_occlusion_query_.sample_count_address = sample_count_address;
   active_occlusion_query_.host_index = host_index;
   active_occlusion_query_.valid = true;
+  if (pipeline_cache_) {
+    pipeline_cache_->SetGuestOcclusionQueryActive(true);
+  }
   return true;
 }
 
@@ -7183,6 +9092,9 @@ bool VulkanCommandProcessor::EndGuestOcclusionQuery(
 
   // Mark as invalid BEFORE ending to prevent restart in BeginSubmission
   active_occlusion_query_.valid = false;
+  if (pipeline_cache_) {
+    pipeline_cache_->SetGuestOcclusionQueryActive(false);
+  }
 
   if (!BeginSubmission(true)) {
     return false;
@@ -7624,14 +9536,18 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
     dynamic_stencil_write_mask_back_update_needed_ = true;
     dynamic_stencil_reference_front_update_needed_ = true;
     dynamic_stencil_reference_back_update_needed_ = true;
+    dynamic_fragment_shading_rate_update_needed_ = true;
     current_render_pass_ = VK_NULL_HANDLE;
     current_framebuffer_ = nullptr;
     in_render_pass_ = false;
     current_guest_graphics_pipeline_ = VK_NULL_HANDLE;
     current_external_graphics_pipeline_ = VK_NULL_HANDLE;
+    current_guest_compute_pipeline_ = VK_NULL_HANDLE;
     current_external_compute_pipeline_ = VK_NULL_HANDLE;
     current_guest_graphics_pipeline_layout_ = nullptr;
+    current_guest_compute_pipeline_layout_ = nullptr;
     current_graphics_descriptor_sets_bound_up_to_date_ = 0;
+    current_compute_descriptor_sets_bound_up_to_date_ = 0;
 
     primitive_processor_->BeginSubmission();
 
@@ -8013,6 +9929,9 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
 }
 
 void VulkanCommandProcessor::ClearTransientDescriptorPools() {
+  for (auto& cache : texture_descriptor_cache_) {
+    cache.Clear();
+  }
   texture_transient_descriptor_sets_free_.clear();
   texture_transient_descriptor_sets_used_.clear();
   transient_descriptor_allocator_textures_.Reset();
@@ -8026,6 +9945,95 @@ void VulkanCommandProcessor::ClearTransientDescriptorPools() {
   single_transient_descriptors_used_.clear();
   transient_descriptor_allocator_storage_buffer_.Reset();
   transient_descriptor_allocator_uniform_buffer_.Reset();
+
+  // Must be dropped whenever uniform_buffer_pool_ pages may be destroyed, as
+  // the cache is keyed by their VkBuffer handles.
+  constants_dynamic_descriptor_sets_.clear();
+  constants_dynamic_descriptor_sets_free_.clear();
+  if (constants_dynamic_descriptor_allocator_) {
+    constants_dynamic_descriptor_allocator_->Reset();
+  }
+}
+
+VkDescriptorSet VulkanCommandProcessor::GetConstantsDynamicDescriptorSet() {
+  assert_true(constants_dynamic_offsets_);
+  ConstantsDynamicDescriptorSetKey key;
+  for (uint32_t i = 0; i < SpirvShaderTranslator::kConstantBufferCount; ++i) {
+    key.buffers[i] = current_constant_buffer_infos_[i].buffer;
+  }
+  auto it = constants_dynamic_descriptor_sets_.find(key);
+  if (it != constants_dynamic_descriptor_sets_.end()) {
+    it->second.last_usage_frame = frame_current_;
+    return it->second.set;
+  }
+  if (constants_dynamic_descriptor_sets_.size() >=
+      kConstantsDynamicDescriptorSetSoftLimit) {
+    // Recycle sets not referenced by any frame that may still be in flight.
+    for (auto recycle_it = constants_dynamic_descriptor_sets_.begin();
+         recycle_it != constants_dynamic_descriptor_sets_.end();) {
+      if (recycle_it->second.last_usage_frame <= frame_completed_) {
+        constants_dynamic_descriptor_sets_free_.push_back(
+            recycle_it->second.set);
+        recycle_it = constants_dynamic_descriptor_sets_.erase(recycle_it);
+      } else {
+        ++recycle_it;
+      }
+    }
+  }
+  VkDescriptorSet descriptor_set;
+  if (!constants_dynamic_descriptor_sets_free_.empty()) {
+    descriptor_set = constants_dynamic_descriptor_sets_free_.back();
+    constants_dynamic_descriptor_sets_free_.pop_back();
+  } else {
+    VkDescriptorPoolSize descriptor_count;
+    descriptor_count.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+    descriptor_count.descriptorCount =
+        SpirvShaderTranslator::kConstantBufferCount;
+    descriptor_set = constants_dynamic_descriptor_allocator_->Allocate(
+        descriptor_set_layout_constants_, &descriptor_count, 1);
+    if (descriptor_set == VK_NULL_HANDLE) {
+      return VK_NULL_HANDLE;
+    }
+  }
+  // Static offset 0 and a fixed range per binding - the dynamic offset is the
+  // upload offset. The float constant buffers have a variable size, so they
+  // use the largest possible range, and UpdateBindings places them so that
+  // the whole range is within the page buffer. The other ranges never change.
+  VkDescriptorBufferInfo
+      buffer_infos[SpirvShaderTranslator::kConstantBufferCount];
+  VkWriteDescriptorSet
+      write_descriptor_sets[SpirvShaderTranslator::kConstantBufferCount];
+  for (uint32_t i = 0; i < SpirvShaderTranslator::kConstantBufferCount; ++i) {
+    VkDescriptorBufferInfo& buffer_info = buffer_infos[i];
+    buffer_info.buffer = key.buffers[i];
+    buffer_info.offset = 0;
+    buffer_info.range =
+        (i == SpirvShaderTranslator::kConstantBufferFloatVertex ||
+         i == SpirvShaderTranslator::kConstantBufferFloatPixel)
+            ? kConstantsDynamicFloatConstantsRange
+            : current_constant_buffer_infos_[i].range;
+    VkWriteDescriptorSet& write_descriptor_set = write_descriptor_sets[i];
+    write_descriptor_set.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    write_descriptor_set.pNext = nullptr;
+    write_descriptor_set.dstSet = descriptor_set;
+    write_descriptor_set.dstBinding = i;
+    write_descriptor_set.dstArrayElement = 0;
+    write_descriptor_set.descriptorCount = 1;
+    write_descriptor_set.descriptorType =
+        VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+    write_descriptor_set.pImageInfo = nullptr;
+    write_descriptor_set.pBufferInfo = &buffer_info;
+    write_descriptor_set.pTexelBufferView = nullptr;
+  }
+  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+  vulkan_device->functions().vkUpdateDescriptorSets(
+      vulkan_device->device(), SpirvShaderTranslator::kConstantBufferCount,
+      write_descriptor_sets, 0, nullptr);
+  ConstantsDynamicDescriptorSet& cached_set =
+      constants_dynamic_descriptor_sets_[key];
+  cached_set.set = descriptor_set;
+  cached_set.last_usage_frame = frame_current_;
+  return descriptor_set;
 }
 
 void VulkanCommandProcessor::SplitPendingBarrier() {
@@ -8065,6 +10073,184 @@ void VulkanCommandProcessor::DestroyScratchBuffer() {
                                          scratch_buffer_);
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device,
                                          scratch_buffer_memory_);
+}
+
+void VulkanCommandProcessor::UpdateFragmentShadingRate(
+    const Shader* vertex_shader, const Shader* pixel_shader,
+    reg::RB_DEPTHCONTROL normalized_depth_control) {
+  const bool has_hw_fsr =
+      GetVulkanDevice()->cmd_set_fragment_shading_rate() != nullptr;
+  const bool count_only = !has_hw_fsr && cvars::vulkan_coarse_shading > 0 &&
+                          cvars::halo_android_diagnostics;
+  if (!has_hw_fsr && !count_only) {
+    return;
+  }
+  if (!pixel_shader && !normalized_depth_control.z_enable &&
+      !normalized_depth_control.stencil_enable && !IsOcclusionQueryActive() &&
+      (!has_hw_fsr || !dynamic_fragment_shading_rate_update_needed_)) {
+    // No fragment output (pure memexport, rasterizer discard) - the rate
+    // doesn't matter, keep the current one instead of changing it.
+    return;
+  }
+  const RegisterFile& regs = *register_file_;
+  int32_t level = cvars::vulkan_coarse_shading;
+  uint32_t rate = 1;
+  // Fragment height when it differs from the width (2x1 in levels 10 and 11),
+  // otherwise 0 (square, rate x rate).
+  uint32_t rate_height = 0;
+  auto rb_surface_info = regs.Get<reg::RB_SURFACE_INFO>();
+  const bool single_sample =
+      rb_surface_info.msaa_samples == xenos::MsaaSamples::k1X;
+  if (level == 8 || level == 9) {
+    // Halo-tuned: 2x2 for depth-tested scene draws (including blended and
+    // alpha-tested), and for draws without the depth test only on multiple
+    // render targets (deferred / effect passes) or with heavy pixel shaders,
+    // keeping light HUD / UI / text shaders at the full rate. 9 also allows
+    // supported MSAA passes and smaller depth-tested targets like 7.
+    // Ucode dwords at which a pixel shader without the depth test is shaded
+    // coarsely (ALU instructions are 3 dwords).
+    constexpr size_t kHeavyPixelShaderUcodeDwords = 64;
+    const bool tuned_extended = level == 9;
+    const bool tuned_allow_msaa =
+        tuned_extended && GetVulkanDevice()->supports_coarse_msaa_2x2() &&
+        (rb_surface_info.msaa_samples == xenos::MsaaSamples::k2X ||
+         rb_surface_info.msaa_samples == xenos::MsaaSamples::k4X);
+    const bool tuned_wide = rb_surface_info.surface_pitch >= 1024;
+    const bool tuned_small_scene = tuned_extended &&
+                                   normalized_depth_control.z_enable &&
+                                   rb_surface_info.surface_pitch >= 256;
+    if (pixel_shader && (single_sample || tuned_allow_msaa) &&
+        (tuned_wide || tuned_small_scene) && !pixel_shader->writes_depth() &&
+        !pixel_shader->memexport_eM_written() &&
+        !(vertex_shader && vertex_shader->memexport_eM_written())) {
+      if (normalized_depth_control.z_enable) {
+        rate = 2;
+      } else {
+        bool mrt =
+            render_target_cache_->GetPath() ==
+                RenderTargetCache::Path::kHostRenderTargets &&
+            xe::bit_count(uint32_t(render_target_cache_
+                                       ->last_update_render_pass_key()
+                                       .depth_and_color_used >>
+                                   1)) >= 2;
+        if (mrt || pixel_shader->ucode_dword_count() >=
+                       kHeavyPixelShaderUcodeDwords) {
+          rate = 2;
+        }
+      }
+    }
+  }
+  if (level == 10 || level == 11) {
+    // HUD-safe 3D-only: only depth-tested draws (the 3D scene - HUD, UI, text
+    // and full-screen post-processing don't use the depth test) on wide
+    // single-sample targets are shaded coarsely, everything without the depth
+    // test stays at the full rate.
+    // 10: 2x2 for depth-tested draws not writing depth (particles,
+    // volumetrics, transparency), 2x1 for depth-writing draws to a 7e3 HDR
+    // RT0 or with non-trivial pixel shaders.
+    // 11: like 10, but 2x2 for depth-writing draws to a 7e3 HDR RT0 with heavy
+    // pixel shaders, 2x1 for all other depth-writing draws.
+    // 2x1 and 2x2 for 1 sample are required by VK_KHR_fragment_shading_rate.
+    constexpr size_t kTrivialPixelShaderUcodeDwords = 24;
+    constexpr size_t kHeavyHdrPixelShaderUcodeDwords = 48;
+    if (pixel_shader && normalized_depth_control.z_enable && single_sample &&
+        rb_surface_info.surface_pitch >= 1024 &&
+        !pixel_shader->writes_depth() &&
+        !pixel_shader->memexport_eM_written() &&
+        !(vertex_shader && vertex_shader->memexport_eM_written())) {
+      xenos::ColorRenderTargetFormat rt0_format =
+          regs.Get<reg::RB_COLOR_INFO>(
+                  reg::RB_COLOR_INFO::rt_register_indices[0])
+              .color_format;
+      const bool rt0_written = (regs[XE_GPU_REG_RB_COLOR_MASK] & 0xF) != 0;
+      const bool rt0_hdr =
+          rt0_written &&
+          (rt0_format == xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT ||
+           rt0_format == xenos::ColorRenderTargetFormat::
+                             k_2_10_10_10_FLOAT_AS_16_16_16_16);
+      const size_t ps_ucode_dwords = pixel_shader->ucode_dword_count();
+      if (!normalized_depth_control.z_write_enable) {
+        rate = 2;
+      } else if (level == 11 && rt0_hdr &&
+                 ps_ucode_dwords >= kHeavyHdrPixelShaderUcodeDwords) {
+        rate = 2;
+      } else if (level == 11 || rt0_hdr ||
+                 (rt0_written &&
+                  ps_ucode_dwords > kTrivialPixelShaderUcodeDwords)) {
+        rate = 2;
+        rate_height = 1;
+      }
+    }
+  }
+  if (level == 12) {
+    // HUD-safe 2x2 all 3D: 2x2 for all depth-tested 3D scene draws (including
+    // blended, alpha-tested, smaller depth-tested targets pitch >= 256, and
+    // supported MSAA passes), while keeping all non-depth-tested draws (HUD,
+    // UI, text, full-screen post-processing) at full 1x1 resolution.
+    const bool allow_msaa_12 =
+        GetVulkanDevice()->supports_coarse_msaa_2x2() &&
+        (rb_surface_info.msaa_samples == xenos::MsaaSamples::k2X ||
+         rb_surface_info.msaa_samples == xenos::MsaaSamples::k4X);
+    if (pixel_shader && normalized_depth_control.z_enable &&
+        (single_sample || allow_msaa_12) &&
+        rb_surface_info.surface_pitch >= 256 &&
+        !pixel_shader->writes_depth() &&
+        !pixel_shader->memexport_eM_written() &&
+        !(vertex_shader && vertex_shader->memexport_eM_written())) {
+      rate = 2;
+    }
+  }
+  const bool extended = level == 7;
+  const bool allow_msaa =
+      extended && GetVulkanDevice()->supports_coarse_msaa_2x2() &&
+      (rb_surface_info.msaa_samples == xenos::MsaaSamples::k2X ||
+       rb_surface_info.msaa_samples == xenos::MsaaSamples::k4X);
+  const bool wide = rb_surface_info.surface_pitch >= 1024;
+  // A coarse pixel in a downsampled effect may cover a large region of the
+  // final image. Keep small post-processing targets at their original rate.
+  const bool small_scene = extended && normalized_depth_control.z_enable &&
+                           rb_surface_info.surface_pitch >= 256;
+  if (level > 0 && level < 8 && pixel_shader &&
+      (single_sample || allow_msaa) && (wide || small_scene) &&
+      !pixel_shader->writes_depth() && !pixel_shader->memexport_eM_written() &&
+      !(vertex_shader && vertex_shader->memexport_eM_written()) &&
+      (level == 4 || level == 6 || extended ||
+       normalized_depth_control.z_enable)) {
+    auto rb_colorcontrol = regs.Get<reg::RB_COLORCONTROL>();
+    bool alpha_dependent_coverage = pixel_shader->kills_pixels() ||
+                                    rb_colorcontrol.alpha_test_enable ||
+                                    rb_colorcontrol.alpha_to_mask_enable;
+    auto rb_blendcontrol = regs.Get<reg::RB_BLENDCONTROL>();
+    bool blended = rb_blendcontrol.color_srcblend != xenos::BlendFactor::kOne ||
+                   rb_blendcontrol.color_destblend != xenos::BlendFactor::kZero;
+    if (level >= 3 || (!alpha_dependent_coverage && (level >= 2 || !blended))) {
+      rate = wide && single_sample && level >= 5 &&
+                     GetVulkanDevice()->supports_coarse_4x4()
+                 ? 4
+                 : 2;
+    }
+  }
+  if (!rate_height) {
+    rate_height = rate;
+  }
+  if (rate != 1 || rate_height != 1) {
+    ++DeferredCommandBuffer::work_stats().coarse_eligible_draws;
+    if (has_hw_fsr) {
+      ++DeferredCommandBuffer::work_stats().coarse_draws;
+    }
+  }
+  if (!has_hw_fsr) {
+    return;
+  }
+  if (!dynamic_fragment_shading_rate_update_needed_ &&
+      dynamic_fragment_shading_rate_ == rate &&
+      dynamic_fragment_shading_rate_height_ == rate_height) {
+    return;
+  }
+  dynamic_fragment_shading_rate_ = rate;
+  dynamic_fragment_shading_rate_height_ = rate_height;
+  dynamic_fragment_shading_rate_update_needed_ = false;
+  deferred_command_buffer_.CmdVkSetFragmentShadingRate(rate, rate_height);
 }
 
 void VulkanCommandProcessor::UpdateDynamicState(
@@ -8111,11 +10297,62 @@ void VulkanCommandProcessor::UpdateDynamicState(
   scissor.offset[1] *= draw_resolution_scale_y;
   scissor.extent[0] *= draw_resolution_scale_x;
   scissor.extent[1] *= draw_resolution_scale_y;
+  {
+    // Diagnostic: shrink guest draws only (transfers use SetScissor directly)
+    // to estimate how much fill a sub-native resolution would save. The
+    // viewport is left unchanged, so the content is cropped, not scaled.
+    double scissor_fraction = cvars::vulkan_debug_scissor_fraction;
+    if (scissor_fraction > 0.0 && scissor_fraction < 1.0) {
+      for (uint32_t i = 0; i < 2; ++i) {
+        uint64_t left = scissor.offset[i];
+        uint64_t right = left + scissor.extent[i];
+        if (viewport_info.xy_extent[0] && viewport_info.xy_extent[1]) {
+          // Both are in host pixels here.
+          uint64_t viewport_left = viewport_info.xy_offset[i];
+          uint64_t viewport_right = viewport_left + viewport_info.xy_extent[i];
+          left = std::max(left, viewport_left);
+          right = std::min(right, viewport_right);
+        }
+        uint32_t extent = 0;
+        if (right > left) {
+          extent = std::max(
+              uint32_t(1),
+              uint32_t(std::ceil(double(right - left) * scissor_fraction)));
+        }
+        scissor.offset[i] = uint32_t(left);
+        scissor.extent[i] = extent;
+      }
+    }
+  }
   VkRect2D scissor_rect;
   scissor_rect.offset.x = int32_t(scissor.offset[0]);
   scissor_rect.offset.y = int32_t(scissor.offset[1]);
   scissor_rect.extent.width = scissor.extent[0];
   scissor_rect.extent.height = scissor.extent[1];
+  if (cvars::vulkan_debug_framebuffer_max_height &&
+      render_target_cache_->GetPath() ==
+          RenderTargetCache::Path::kHostRenderTargets) {
+    // Diagnostic capped framebuffer: keep the scissor within the render area
+    // (the render targets are already updated for this draw).
+    const VulkanRenderTargetCache::Framebuffer* scissor_framebuffer =
+        render_target_cache_->last_update_framebuffer();
+    if (scissor_framebuffer) {
+      uint32_t max_x = scissor_framebuffer->host_extent.width;
+      uint32_t max_y = scissor_framebuffer->host_extent.height;
+      uint32_t x0 = std::min(uint32_t(scissor_rect.offset.x), max_x);
+      uint32_t y0 = std::min(uint32_t(scissor_rect.offset.y), max_y);
+      uint32_t x1 = uint32_t(std::min(
+          uint64_t(scissor_rect.offset.x) + scissor_rect.extent.width,
+          uint64_t(max_x)));
+      uint32_t y1 = uint32_t(std::min(
+          uint64_t(scissor_rect.offset.y) + scissor_rect.extent.height,
+          uint64_t(max_y)));
+      scissor_rect.offset.x = int32_t(x0);
+      scissor_rect.offset.y = int32_t(y0);
+      scissor_rect.extent.width = x1 - x0;
+      scissor_rect.extent.height = y1 - y0;
+    }
+  }
   SetScissor(scissor_rect);
 
   if (render_target_cache_->GetPath() ==
@@ -8368,11 +10605,17 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
   if (shader_32bit_index_dma) {
     flags |= SpirvShaderTranslator::kSysFlag_VertexIndexLoad;
   }
+  const bool is_compute_memexport =
+      primitive_processing_result.host_vertex_shader_type ==
+      Shader::HostVertexShaderType::kMemExportCompute;
   if (primitive_processing_result.index_buffer_type ==
-      PrimitiveProcessor::ProcessedIndexBufferType::kHostBuiltinForDMA) {
+          PrimitiveProcessor::ProcessedIndexBufferType::kHostBuiltinForDMA ||
+      (is_compute_memexport &&
+       primitive_processing_result.index_buffer_type ==
+           PrimitiveProcessor::ProcessedIndexBufferType::kGuestDMA)) {
     flags |= SpirvShaderTranslator::kSysFlag_ComputeOrPrimitiveVertexIndexLoad;
     if (vgt_draw_initiator.index_size == xenos::IndexFormat::kInt32) {
-      flags |= SpirvShaderTranslator ::
+      flags |= SpirvShaderTranslator::
           kSysFlag_ComputeOrPrimitiveVertexIndexLoad32Bit;
     }
   }
@@ -8476,7 +10719,8 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
       primitive_processing_result.host_vertex_shader_type ==
           Shader::HostVertexShaderType::kPointListAsTriangleStrip ||
       primitive_processing_result.host_vertex_shader_type ==
-          Shader::HostVertexShaderType::kRectangleListAsTriangleStrip;
+          Shader::HostVertexShaderType::kRectangleListAsTriangleStrip ||
+      is_compute_memexport;
   const uint32_t vertex_index_count =
       is_vs_expansion_draw ? primitive_processing_result.guest_draw_vertex_count
                            : primitive_processing_result.host_draw_vertex_count;
@@ -8934,7 +11178,8 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
 }
 
 bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
-                                            const VulkanShader* pixel_shader) {
+                                            const VulkanShader* pixel_shader,
+                                            bool is_compute) {
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
@@ -9006,6 +11251,24 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
         ~(UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetConstants);
     size_t uniform_buffer_alignment =
         size_t(vulkan_device->properties().minUniformBufferOffsetAlignment);
+    // With dynamic constant buffers, the float constant descriptors have the
+    // largest possible range, which must fit in the page buffer at every
+    // dynamic offset. Near the end of a page, request the full range instead
+    // (rare - only the last few KB of a page are wasted).
+    const auto request_float_constants =
+        [&](size_t size, VkDescriptorBufferInfo& buffer_info) -> uint8_t* {
+      uint8_t* float_constants_mapping = uniform_buffer_pool_->Request(
+          frame_current_, size, uniform_buffer_alignment, buffer_info.buffer,
+          buffer_info.offset);
+      if (float_constants_mapping && constants_dynamic_offsets_ &&
+          buffer_info.offset + kConstantsDynamicFloatConstantsRange >
+              VkDeviceSize(uniform_buffer_pool_page_size_min_)) {
+        float_constants_mapping = uniform_buffer_pool_->Request(
+            frame_current_, size_t(kConstantsDynamicFloatConstantsRange),
+            uniform_buffer_alignment, buffer_info.buffer, buffer_info.offset);
+      }
+      return float_constants_mapping;
+    };
     // System constants.
     if (!(current_constant_buffers_up_to_date_ &
           (UINT32_C(1) << SpirvShaderTranslator::kConstantBufferSystem))) {
@@ -9107,27 +11370,14 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
       size_t float_constants_size =
           sizeof(float) * 4 *
           std::max(float_constant_count_vertex, UINT32_C(1));
-      uint8_t* mapping = uniform_buffer_pool_->Request(
-          frame_current_, float_constants_size, uniform_buffer_alignment,
-          buffer_info.buffer, buffer_info.offset);
+      uint8_t* mapping = request_float_constants(float_constants_size,
+                                                 buffer_info);
       if (!mapping) {
         return false;
       }
       buffer_info.range = VkDeviceSize(float_constants_size);
-      for (uint32_t i = 0; i < 4; ++i) {
-        uint64_t float_constant_map_entry =
-            current_float_constant_map_vertex_[i];
-        uint32_t float_constant_index;
-        while (xe::bit_scan_forward(float_constant_map_entry,
-                                    &float_constant_index)) {
-          float_constant_map_entry &= ~(1ull << float_constant_index);
-          std::memcpy(mapping,
-                      &regs[XE_GPU_REG_SHADER_CONSTANT_000_X + (i << 8) +
-                            (float_constant_index << 2)],
-                      sizeof(float) * 4);
-          mapping += sizeof(float) * 4;
-        }
-      }
+      PackFloatConstants(mapping, &regs[XE_GPU_REG_SHADER_CONSTANT_000_X],
+                         current_float_constant_map_vertex_);
       current_constant_buffers_up_to_date_ |=
           UINT32_C(1) << SpirvShaderTranslator::kConstantBufferFloatVertex;
     }
@@ -9138,27 +11388,14 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
           [SpirvShaderTranslator::kConstantBufferFloatPixel];
       size_t float_constants_size =
           sizeof(float) * 4 * std::max(float_constant_count_pixel, UINT32_C(1));
-      uint8_t* mapping = uniform_buffer_pool_->Request(
-          frame_current_, float_constants_size, uniform_buffer_alignment,
-          buffer_info.buffer, buffer_info.offset);
+      uint8_t* mapping = request_float_constants(float_constants_size,
+                                                 buffer_info);
       if (!mapping) {
         return false;
       }
       buffer_info.range = VkDeviceSize(float_constants_size);
-      for (uint32_t i = 0; i < 4; ++i) {
-        uint64_t float_constant_map_entry =
-            current_float_constant_map_pixel_[i];
-        uint32_t float_constant_index;
-        while (xe::bit_scan_forward(float_constant_map_entry,
-                                    &float_constant_index)) {
-          float_constant_map_entry &= ~(1ull << float_constant_index);
-          std::memcpy(mapping,
-                      &regs[XE_GPU_REG_SHADER_CONSTANT_256_X + (i << 8) +
-                            (float_constant_index << 2)],
-                      sizeof(float) * 4);
-          mapping += sizeof(float) * 4;
-        }
-      }
+      PackFloatConstants(mapping, &regs[XE_GPU_REG_SHADER_CONSTANT_256_X],
+                         current_float_constant_map_pixel_);
       current_constant_buffers_up_to_date_ |=
           UINT32_C(1) << SpirvShaderTranslator::kConstantBufferFloatPixel;
     }
@@ -9263,26 +11500,24 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
 #endif
 
   // Textures and samplers.
-  const std::vector<VulkanShader::SamplerBinding>& samplers_vertex =
-      vertex_shader->GetSamplerBindingsAfterTranslation();
-  const std::vector<VulkanShader::TextureBinding>& textures_vertex =
+  const auto& textures_vertex =
       vertex_shader->GetTextureBindingsAfterTranslation();
-  uint32_t sampler_count_vertex = uint32_t(samplers_vertex.size());
-  uint32_t texture_count_vertex = uint32_t(textures_vertex.size());
-  const std::vector<VulkanShader::SamplerBinding>* samplers_pixel;
-  const std::vector<VulkanShader::TextureBinding>* textures_pixel;
-  uint32_t sampler_count_pixel, texture_count_pixel;
-  if (pixel_shader) {
-    samplers_pixel = &pixel_shader->GetSamplerBindingsAfterTranslation();
-    textures_pixel = &pixel_shader->GetTextureBindingsAfterTranslation();
-    sampler_count_pixel = uint32_t(samplers_pixel->size());
-    texture_count_pixel = uint32_t(textures_pixel->size());
-  } else {
-    samplers_pixel = nullptr;
-    textures_pixel = nullptr;
-    sampler_count_pixel = 0;
-    texture_count_pixel = 0;
-  }
+  const auto* textures_pixel =
+      pixel_shader ? &pixel_shader->GetTextureBindingsAfterTranslation()
+                   : nullptr;
+  const uint32_t texture_count_vertex = uint32_t(textures_vertex.size());
+  const uint32_t texture_count_pixel =
+      textures_pixel ? uint32_t(textures_pixel->size()) : 0;
+  // IssueDraw has already resolved all samplers for these shaders.
+  const uint32_t sampler_count_vertex =
+      uint32_t(current_samplers_vertex_.size());
+  const uint32_t sampler_count_pixel = uint32_t(current_samplers_pixel_.size());
+  assert_true(sampler_count_vertex ==
+              vertex_shader->GetSamplerBindingsAfterTranslation().size());
+  assert_true(sampler_count_pixel ==
+              (pixel_shader
+                   ? pixel_shader->GetSamplerBindingsAfterTranslation().size()
+                   : 0));
 #if XE_PLATFORM_ANDROID
   if (android_base1350_draw_context_.valid &&
       GetAndroidHaloExperiment().log_texture_bindings) {
@@ -9324,14 +11559,26 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
     }
   }
 #endif
-  // TODO(Triang3l): Reuse texture and sampler bindings if not changed.
+  // Revalidate each stage against the current image views and samplers below.
   current_graphics_descriptor_set_values_up_to_date_ &=
       ~((UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetTexturesVertex) |
         (UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetTexturesPixel));
 
   // Make sure new descriptor sets are bound to the command buffer.
 
+  const PipelineLayout* active_pipeline_layout =
+      is_compute ? current_guest_compute_pipeline_layout_
+                 : current_guest_graphics_pipeline_layout_;
+  uint32_t& active_descriptor_sets_bound_up_to_date =
+      is_compute ? current_compute_descriptor_sets_bound_up_to_date_
+                 : current_graphics_descriptor_sets_bound_up_to_date_;
+  const uint32_t graphics_bound_before =
+      current_graphics_descriptor_sets_bound_up_to_date_;
+  const uint32_t compute_bound_before =
+      current_compute_descriptor_sets_bound_up_to_date_;
   current_graphics_descriptor_sets_bound_up_to_date_ &=
+      current_graphics_descriptor_set_values_up_to_date_;
+  current_compute_descriptor_sets_bound_up_to_date_ &=
       current_graphics_descriptor_set_values_up_to_date_;
 
   // Fill the texture and sampler write image infos.
@@ -9344,57 +11591,40 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
       (texture_count_pixel || sampler_count_pixel) &&
       !(current_graphics_descriptor_set_values_up_to_date_ &
         (UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetTexturesPixel));
-  descriptor_write_image_info_.clear();
-  descriptor_write_image_info_.reserve(
-      (write_vertex_textures ? texture_count_vertex + sampler_count_vertex
-                             : 0) +
-      (write_pixel_textures ? texture_count_pixel + sampler_count_pixel : 0));
-  size_t vertex_texture_image_info_offset = descriptor_write_image_info_.size();
-  if (write_vertex_textures && texture_count_vertex) {
-    for (const VulkanShader::TextureBinding& texture_binding :
-         textures_vertex) {
-      VkDescriptorImageInfo& descriptor_image_info =
-          descriptor_write_image_info_.emplace_back();
-      descriptor_image_info.imageView =
-          texture_cache_->GetActiveBindingOrNullImageView(
-              texture_binding.fetch_constant, texture_binding.dimension,
-              bool(texture_binding.is_signed));
-      descriptor_image_info.imageLayout =
-          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    }
+  // These records are rewritten every draw. Keep the high-water allocation
+  // and fill every field, including when a slot changes from view to sampler.
+  const size_t image_count = size_t(texture_count_vertex) +
+                             sampler_count_vertex + texture_count_pixel +
+                             sampler_count_pixel;
+  if (descriptor_write_image_info_.size() < image_count) {
+    descriptor_write_image_info_.resize(image_count);
   }
-  size_t vertex_sampler_image_info_offset = descriptor_write_image_info_.size();
-  if (write_vertex_textures && sampler_count_vertex) {
-    for (const std::pair<VulkanTextureCache::SamplerParameters, VkSampler>&
-             sampler_pair : current_samplers_vertex_) {
-      VkDescriptorImageInfo& descriptor_image_info =
-          descriptor_write_image_info_.emplace_back();
-      descriptor_image_info.sampler = sampler_pair.second;
+  size_t image_index = 0;
+  auto fill_textures = [&](const auto& textures) {
+    for (const VulkanShader::TextureBinding& binding : textures) {
+      VkImageView view = texture_cache_->GetActiveBindingOrNullImageView(
+          binding.fetch_constant, binding.dimension, bool(binding.is_signed));
+      descriptor_write_image_info_[image_index++] = {
+          VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     }
-  }
-  size_t pixel_texture_image_info_offset = descriptor_write_image_info_.size();
-  if (write_pixel_textures && texture_count_pixel) {
-    for (const VulkanShader::TextureBinding& texture_binding :
-         *textures_pixel) {
-      VkDescriptorImageInfo& descriptor_image_info =
-          descriptor_write_image_info_.emplace_back();
-      descriptor_image_info.imageView =
-          texture_cache_->GetActiveBindingOrNullImageView(
-              texture_binding.fetch_constant, texture_binding.dimension,
-              bool(texture_binding.is_signed));
-      descriptor_image_info.imageLayout =
-          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  };
+  auto fill_samplers = [&](const auto& samplers) {
+    for (const auto& sampler : samplers) {
+      descriptor_write_image_info_[image_index++] = {
+          sampler.second, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
     }
+  };
+  const size_t vertex_texture_image_info_offset = image_index;
+  fill_textures(textures_vertex);
+  const size_t vertex_sampler_image_info_offset = image_index;
+  fill_samplers(current_samplers_vertex_);
+  const size_t pixel_texture_image_info_offset = image_index;
+  if (textures_pixel) {
+    fill_textures(*textures_pixel);
   }
-  size_t pixel_sampler_image_info_offset = descriptor_write_image_info_.size();
-  if (write_pixel_textures && sampler_count_pixel) {
-    for (const std::pair<VulkanTextureCache::SamplerParameters, VkSampler>&
-             sampler_pair : current_samplers_pixel_) {
-      VkDescriptorImageInfo& descriptor_image_info =
-          descriptor_write_image_info_.emplace_back();
-      descriptor_image_info.sampler = sampler_pair.second;
-    }
-  }
+  const size_t pixel_sampler_image_info_offset = image_index;
+  fill_samplers(current_samplers_pixel_);
+  assert_true(image_index == image_count);
 
   // Write the new descriptor sets.
 
@@ -9410,9 +11640,74 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
       current_graphics_descriptor_set_values_up_to_date_ &
       (UINT32_C(1)
        << SpirvShaderTranslator::kDescriptorSetSharedMemoryAndEdram));
+  // Look up exactly the views and samplers requested by this draw. Always do
+  // the resource lookups above so their usage is tracked even on a cache hit.
+  const bool reuse_texture_descriptor_sets =
+      cvars::vulkan_reuse_texture_descriptor_sets;
+  const uint64_t texture_descriptor_submission = GetCurrentSubmission();
+  const auto texture_bindings = [&](uint32_t stage) {
+    return TextureDescriptorCache::Bindings{
+        texture_descriptor_submission,
+        frame_current_,
+        stage ? active_pipeline_layout->descriptor_set_layout_textures_pixel_ref()
+              : active_pipeline_layout
+                    ->descriptor_set_layout_textures_vertex_ref(),
+        stage ? texture_count_pixel : texture_count_vertex,
+        stage ? sampler_count_pixel : sampler_count_vertex,
+        descriptor_write_image_info_.data() +
+            (stage ? pixel_texture_image_info_offset
+                   : vertex_texture_image_info_offset)};
+  };
+  if (reuse_texture_descriptor_sets) {
+    for (uint32_t stage = 0; stage < 2; ++stage) {
+      bool& write_stage_textures =
+          stage ? write_pixel_textures : write_vertex_textures;
+      if (!write_stage_textures) {
+        continue;
+      }
+      VkDescriptorSet reused =
+          texture_descriptor_cache_[stage].Find(texture_bindings(stage));
+      if (reused == VK_NULL_HANDLE) {
+        continue;
+      }
+      const uint32_t descriptor_set_index =
+          stage ? uint32_t(SpirvShaderTranslator::kDescriptorSetTexturesPixel)
+                : uint32_t(SpirvShaderTranslator::kDescriptorSetTexturesVertex);
+      const uint32_t descriptor_set_bit = UINT32_C(1) << descriptor_set_index;
+      if (current_graphics_descriptor_sets_[descriptor_set_index] == reused) {
+        // Still bound with a compatible layout - no need to rebind either.
+        current_graphics_descriptor_sets_bound_up_to_date_ |=
+            graphics_bound_before & descriptor_set_bit;
+        current_compute_descriptor_sets_bound_up_to_date_ |=
+            compute_bound_before & descriptor_set_bit;
+      } else {
+        ++DeferredCommandBuffer::work_stats().texture_sets_revisited;
+      }
+      current_graphics_descriptor_sets_[descriptor_set_index] = reused;
+      write_descriptor_set_bits |= descriptor_set_bit;
+      write_stage_textures = false;
+    }
+  }
   // Constant buffers.
   if (!(current_graphics_descriptor_set_values_up_to_date_ &
-        (UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetConstants))) {
+        (UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetConstants)) &&
+      constants_dynamic_offsets_) {
+    // Usually the same cached set as for the previous draw - only the dynamic
+    // offsets change. The bound bit for the constants set is already cleared
+    // (the values bit is clear), so it's rebound with the new offsets below.
+    VkDescriptorSet constants_descriptor_set =
+        GetConstantsDynamicDescriptorSet();
+    if (constants_descriptor_set == VK_NULL_HANDLE) {
+      return false;
+    }
+    write_descriptor_set_bits |=
+        UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetConstants;
+    current_graphics_descriptor_sets_
+        [SpirvShaderTranslator::kDescriptorSetConstants] =
+            constants_descriptor_set;
+  } else if (!(current_graphics_descriptor_set_values_up_to_date_ &
+               (UINT32_C(1)
+                << SpirvShaderTranslator::kDescriptorSetConstants))) {
     VkDescriptorSet constants_descriptor_set;
     if (!constants_transient_descriptors_free_.empty()) {
       constants_descriptor_set = constants_transient_descriptors_free_.back();
@@ -9459,8 +11754,7 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
         write_descriptor_sets.data() + write_descriptor_set_count;
     uint32_t texture_descriptor_set_write_count = WriteTransientTextureBindings(
         true, texture_count_vertex, sampler_count_vertex,
-        current_guest_graphics_pipeline_layout_
-            ->descriptor_set_layout_textures_vertex_ref(),
+        active_pipeline_layout->descriptor_set_layout_textures_vertex_ref(),
         descriptor_write_image_info_.data() + vertex_texture_image_info_offset,
         descriptor_write_image_info_.data() + vertex_sampler_image_info_offset,
         write_textures);
@@ -9480,8 +11774,7 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
         write_descriptor_sets.data() + write_descriptor_set_count;
     uint32_t texture_descriptor_set_write_count = WriteTransientTextureBindings(
         false, texture_count_pixel, sampler_count_pixel,
-        current_guest_graphics_pipeline_layout_
-            ->descriptor_set_layout_textures_pixel_ref(),
+        active_pipeline_layout->descriptor_set_layout_textures_pixel_ref(),
         descriptor_write_image_info_.data() + pixel_texture_image_info_offset,
         descriptor_write_image_info_.data() + pixel_sampler_image_info_offset,
         write_textures);
@@ -9500,6 +11793,26 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
     dfn.vkUpdateDescriptorSets(device, write_descriptor_set_count,
                                write_descriptor_sets.data(), 0, nullptr);
   }
+  // Publish only after both stages were allocated and updated successfully.
+  // If a later allocation fails, no unwritten set may be reused on retry.
+  if (write_vertex_textures || write_pixel_textures) {
+    DeferredCommandBuffer::work_stats().texture_sets_written +=
+        uint32_t(write_vertex_textures) + uint32_t(write_pixel_textures);
+    if (reuse_texture_descriptor_sets) {
+      if (write_vertex_textures) {
+        texture_descriptor_cache_[0].Insert(
+            texture_bindings(0),
+            current_graphics_descriptor_sets_
+                [SpirvShaderTranslator::kDescriptorSetTexturesVertex]);
+      }
+      if (write_pixel_textures) {
+        texture_descriptor_cache_[1].Insert(
+            texture_bindings(1),
+            current_graphics_descriptor_sets_
+                [SpirvShaderTranslator::kDescriptorSetTexturesPixel]);
+      }
+    }
+  }
   // Only make valid if all descriptor sets have been allocated and written
   // successfully.
   current_graphics_descriptor_set_values_up_to_date_ |=
@@ -9517,28 +11830,42 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
         ~(UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetTexturesPixel);
   }
   uint32_t descriptor_sets_remaining =
-      descriptor_sets_needed &
-      ~current_graphics_descriptor_sets_bound_up_to_date_;
+      descriptor_sets_needed & ~active_descriptor_sets_bound_up_to_date;
   uint32_t descriptor_set_index;
   while (
       xe::bit_scan_forward(descriptor_sets_remaining, &descriptor_set_index)) {
     uint32_t descriptor_set_mask_tzcnt =
         xe::tzcnt(~(descriptor_sets_remaining |
                     ((UINT32_C(1) << descriptor_set_index) - 1)));
-    // TODO(Triang3l): Bind to compute for memexport emulation without vertex
-    // shader memory stores.
+    // Dynamic offsets for every dynamic descriptor in the bound range - in
+    // binding order of the constants set, the only set with them.
+    uint32_t dynamic_offset_count = 0;
+    uint32_t dynamic_offsets[SpirvShaderTranslator::kConstantBufferCount];
+    if (constants_dynamic_offsets_ &&
+        uint32_t(SpirvShaderTranslator::kDescriptorSetConstants) >=
+            descriptor_set_index &&
+        uint32_t(SpirvShaderTranslator::kDescriptorSetConstants) <
+            descriptor_set_mask_tzcnt) {
+      for (uint32_t i = 0; i < SpirvShaderTranslator::kConstantBufferCount;
+           ++i) {
+        dynamic_offsets[i] = uint32_t(current_constant_buffer_infos_[i].offset);
+      }
+      dynamic_offset_count = SpirvShaderTranslator::kConstantBufferCount;
+    }
     deferred_command_buffer_.CmdVkBindDescriptorSets(
-        VK_PIPELINE_BIND_POINT_GRAPHICS,
-        current_guest_graphics_pipeline_layout_->GetPipelineLayout(),
-        descriptor_set_index, descriptor_set_mask_tzcnt - descriptor_set_index,
-        current_graphics_descriptor_sets_ + descriptor_set_index, 0, nullptr);
+        is_compute ? VK_PIPELINE_BIND_POINT_COMPUTE
+                   : VK_PIPELINE_BIND_POINT_GRAPHICS,
+        active_pipeline_layout->GetPipelineLayout(), descriptor_set_index,
+        descriptor_set_mask_tzcnt - descriptor_set_index,
+        current_graphics_descriptor_sets_ + descriptor_set_index,
+        dynamic_offset_count, dynamic_offset_count ? dynamic_offsets : nullptr);
     if (descriptor_set_mask_tzcnt >= 32) {
       break;
     }
     descriptor_sets_remaining &=
         ~((UINT32_C(1) << descriptor_set_mask_tzcnt) - 1);
   }
-  current_graphics_descriptor_sets_bound_up_to_date_ |= descriptor_sets_needed;
+  active_descriptor_sets_bound_up_to_date |= descriptor_sets_needed;
 
   return true;
 }

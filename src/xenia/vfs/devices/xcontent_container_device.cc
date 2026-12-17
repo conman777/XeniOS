@@ -132,10 +132,10 @@ bool XContentContainerDevice::Initialize() {
   }
 
   auto header_loading_result = ReadHeaderAndVerify(header_file);
+  fclose(header_file);
   if (header_loading_result != Result::kSuccess) {
     XELOGE("Error reading XContent header: {}",
            static_cast<int32_t>(header_loading_result));
-    fclose(header_file);
     return false;
   }
 
@@ -177,7 +177,9 @@ XContentContainerDevice::ReadContainerHeader(
     return {};
   }
 
-  return ReadContainerHeader(header_file);
+  auto header = ReadContainerHeader(header_file);
+  fclose(header_file);
+  return header;
 }
 
 std::unique_ptr<XContentContainerHeader>

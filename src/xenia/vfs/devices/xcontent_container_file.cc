@@ -24,6 +24,7 @@ void XContentContainerFile::Destroy() { delete this; }
 X_STATUS XContentContainerFile::ReadSync(std::span<uint8_t> buffer,
                                          size_t byte_offset,
                                          size_t* out_bytes_read) {
+  *out_bytes_read = 0;
   if (byte_offset >= entry_->size()) {
     return X_STATUS_END_OF_FILE;
   }
@@ -33,9 +34,10 @@ X_STATUS XContentContainerFile::ReadSync(std::span<uint8_t> buffer,
   size_t remaining_length =
       std::min(buffer.size(), entry_->size() - byte_offset);
 
-  *out_bytes_read = 0;
-  for (size_t i = 0; i < entry_->block_list().size(); i++) {
-    auto& record = entry_->block_list()[i];
+  for (const auto& record : entry_->block_list()) {
+    if (!remaining_length) {
+      break;
+    }
     if (src_offset + record.length <= byte_offset) {
       // Doesn't begin in this region. Skip it.
       src_offset += record.length;
@@ -51,15 +53,16 @@ X_STATUS XContentContainerFile::ReadSync(std::span<uint8_t> buffer,
                          record.offset + read_offset, record.file);
 
     *out_bytes_read += num_read;
+    // Never splice data from the next record into a truncated region.
+    if (num_read != read_length) {
+      return X_STATUS_UNSUCCESSFUL;
+    }
     p += num_read;
     src_offset += record.length;
     remaining_length -= read_length;
-    if (remaining_length == 0) {
-      break;
-    }
   }
 
-  return X_STATUS_SUCCESS;
+  return remaining_length ? X_STATUS_UNSUCCESSFUL : X_STATUS_SUCCESS;
 }
 
 }  // namespace vfs

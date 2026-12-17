@@ -19,23 +19,51 @@
 #include "xenia/gpu/trace_protocol.h"
 #include "xenia/memory.h"
 
+#if XE_PLATFORM_ANDROID
+#include "xenia/base/cvar.h"
+#include "xenia/gpu/vulkan/android_halo_experiment.h"
+DECLARE_path(android_external_files_dir);
+#endif
+
 namespace xe {
 namespace gpu {
 
-bool TraceReader::Open(const std::string_view path) {
-  Close();
-
-  mmap_.reset();
+static std::unique_ptr<MappedMemory> OpenTraceMapping(std::string_view path) {
 #if XE_PLATFORM_ANDROID
   if (xe::filesystem::IsAndroidContentUri(path)) {
-    mmap_ =
-        MappedMemory::OpenForAndroidContentUri(path, MappedMemory::Mode::kRead);
+    return MappedMemory::OpenForAndroidContentUri(path,
+                                                  MappedMemory::Mode::kRead);
   }
 #endif  // XE_PLATFORM_ANDROID
-  if (!mmap_) {
-    mmap_ = MappedMemory::Open(xe::to_path(path), MappedMemory::Mode::kRead);
+  return MappedMemory::Open(xe::to_path(path), MappedMemory::Mode::kRead);
+}
+
+#if XE_PLATFORM_ANDROID
+void TraceReader::PrepareAndroidTitle(std::string_view path) {
+  uint32_t title_id = 0;
+  auto mapping = OpenTraceMapping(path);
+  if (mapping && mapping->size() >= sizeof(TraceHeader)) {
+    const auto* header = reinterpret_cast<const TraceHeader*>(mapping->data());
+    if (header->version == kTraceFormatVersion) {
+      title_id = header->title_id;
+    }
   }
-  if (!mmap_) {
+  std::string experiment_path;
+  if (const char* override_path = std::getenv("XENIA_HALO_EXPERIMENT_PATH")) {
+    experiment_path = override_path;
+  } else if (!cvars::android_external_files_dir.empty()) {
+    experiment_path = xe::path_to_utf8(cvars::android_external_files_dir /
+                                       "halo_experiment.txt");
+  }
+  vulkan::GetAndroidHaloExperimentController().SelectTitle(title_id,
+                                                           experiment_path);
+}
+#endif
+
+bool TraceReader::Open(const std::string_view path) {
+  Close();
+  mmap_ = OpenTraceMapping(path);
+  if (!mmap_ || mmap_->size() < sizeof(TraceHeader)) {
     return false;
   }
 

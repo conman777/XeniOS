@@ -216,7 +216,14 @@ void ReadConfig(const std::filesystem::path& file_path,
 }
 
 uint32_t LoadGameConfigForFile(const std::filesystem::path& game_path) {
-  if (game_path.empty() || !std::filesystem::exists(game_path)) {
+  // A removable volume may disappear, or Android may revoke storage
+  // access between the launcher's library scan and native startup.
+  std::error_code ec;
+  if (game_path.empty() || !std::filesystem::is_regular_file(game_path, ec)) {
+    if (ec) {
+      XELOGW("Cannot inspect game for configuration: {} ({})", game_path,
+             ec.message());
+    }
     return 0;
   }
 
@@ -226,7 +233,7 @@ uint32_t LoadGameConfigForFile(const std::filesystem::path& game_path) {
 
   uint32_t title_id = 0;
 
-  if (ext == ".iso") {
+  if (ext == ".iso" || ext == ".xiso") {
     if (auto metadata = xe::vfs::ExtractIsoMetadata(game_path)) {
       title_id = metadata->title_id;
     }
@@ -262,7 +269,7 @@ uint32_t LoadGameConfigForFile(const std::filesystem::path& game_path) {
   auto title_id_str = fmt::format("{:08X}", title_id);
   const auto game_config_path = GetGameConfigPath(title_id_str);
 
-  if (!std::filesystem::exists(game_config_path)) {
+  if (!std::filesystem::is_regular_file(game_config_path, ec)) {
     return title_id;
   }
 

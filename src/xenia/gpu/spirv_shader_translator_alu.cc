@@ -25,6 +25,9 @@ DECLARE_bool(spirv_guest_zero_multiply_vs);
 DECLARE_bool(spirv_guest_zero_multiply_fast);
 DECLARE_bool(spirv_guest_zero_multiply_vector_mul);
 DECLARE_bool(spirv_guest_zero_multiply_nan_to_zero);
+DECLARE_bool(spirv_guest_zero_multiply_dot_and_scalar);
+DECLARE_bool(spirv_fast_finite_zero_multiply);
+DECLARE_bool(spirv_reduce_transcendental_precision);
 
 namespace xe {
 namespace gpu {
@@ -34,18 +37,62 @@ bool SpirvShaderTranslator::IsGuestZeroMultiplyEnabled() const {
          (!is_vertex_shader() || cvars::spirv_guest_zero_multiply_vs);
 }
 
+bool SpirvShaderTranslator::IsFastFiniteZeroMultiplyActive() const {
+  return IsGuestZeroMultiplyEnabled() && cvars::spirv_fast_finite_zero_multiply;
+}
+
+bool SpirvShaderTranslator::IsVectorZeroMultiplyRuleActive() const {
+  return IsGuestZeroMultiplyEnabled() &&
+         !cvars::spirv_fast_finite_zero_multiply &&
+         cvars::spirv_guest_zero_multiply_vector_mul;
+}
+
+bool SpirvShaderTranslator::IsDotAndScalarZeroMultiplyRuleActive() const {
+  return IsGuestZeroMultiplyEnabled() &&
+         !cvars::spirv_fast_finite_zero_multiply &&
+         cvars::spirv_guest_zero_multiply_dot_and_scalar;
+}
+
+spv::Id SpirvShaderTranslator::SanitizeFiniteFloat(spv::Id value,
+                                                   bool nan_to_negative_limit) {
+  EnsureBuildPointAvailable();
+  assert_true(builder_->getTypeId(value) == type_float_);
+  spv::Id const_limit_neg = builder_->makeFloatConstant(-kFastFiniteLimit);
+  // min(max(+-infinity, -limit), limit) is +-limit. FClamp is undefined for
+  // NaN, but its result is not selected in this case.
+  spv::Id clamped = builder_->createTriBuiltinCall(
+      type_float_, ext_inst_glsl_std_450_, GLSLstd450FClamp, value,
+      const_limit_neg, builder_->makeFloatConstant(kFastFiniteLimit));
+  return builder_->createTriOp(
+      spv::OpSelect, type_float_,
+      builder_->createUnaryOp(spv::OpIsNan, type_bool_, value),
+      nan_to_negative_limit ? const_limit_neg : const_float_0_, clamped);
+}
+
 spv::Id SpirvShaderTranslator::ZeroIfAnyOperandIsZero(spv::Id value,
                                                       spv::Id operand_0_abs,
-                                                      spv::Id operand_1_abs) {
-  if (!IsGuestZeroMultiplyEnabled()) {
+                                                      spv::Id operand_1_abs,
+                                                      bool allow_nan_to_zero) {
+  if (!IsDotAndScalarZeroMultiplyRuleActive()) {
     return value;
   }
   EnsureBuildPointAvailable();
   int num_components = builder_->getNumComponents(value);
+  if (allow_nan_to_zero && cvars::spirv_guest_zero_multiply_nan_to_zero) {
+    // Cheaper approximation of the zero rule, the same as for vector mul/mad:
+    // a NaN product (0 * infinity, 0 * NaN, or a NaN operand) becomes +0.
+    // Differs from the exact rule only for NaN from NaN operands and the sign
+    // of zero.
+    return builder_->createTriOp(
+        spv::OpSelect, type_float_vectors_[num_components - 1],
+        builder_->createUnaryOp(spv::OpIsNan,
+                                type_bool_vectors_[num_components - 1], value),
+        const_float_vectors_0_[num_components - 1], value);
+  }
   assert_true(builder_->getNumComponents(operand_0_abs) == num_components);
   assert_true(builder_->getNumComponents(operand_1_abs) == num_components);
   return builder_->createTriOp(
-      spv::OpSelect, type_float_,
+      spv::OpSelect, type_float_vectors_[num_components - 1],
       builder_->createBinOp(
           spv::OpFOrdEqual, type_bool_vectors_[num_components - 1],
           builder_->createBinBuiltinCall(
@@ -62,6 +109,12 @@ spv::Id SpirvShaderTranslator::ReduceFloatPrecision(spv::Id value,
   // Denormals may be flushed to zero, closer approximating Xbox 360
   // hardware behavior.
   assert_true(mantissa_bits > 0 && mantissa_bits < 23);
+
+  if (!cvars::spirv_reduce_transcendental_precision) {
+    // Full 23-bit mantissa: the callers only compare the result with
+    // infinities or sanitize it, neither of which depends on the low bits.
+    return value;
+  }
 
   EnsureBuildPointAvailable();
 
@@ -157,6 +210,52 @@ void SpirvShaderTranslator::ProcessAluInstruction(
   if (instr.IsNop()) {
     // Don't even disassemble or update predication.
     return;
+  }
+
+  // For spirv_specialize_memexport - whether the stream constants used in eA
+  // writes describe all the possible memory export formats (see
+  // memexport_eA_noncanonical_).
+  if (instr.vector_and_constant_result.GetUsedWriteMask()) {
+    if (instr.vector_and_constant_result.storage_target ==
+            InstructionStorageTarget::kExportAddress &&
+        instr.GetMemExportStreamConstant() == UINT32_MAX) {
+      if (memexport_eM_potentially_written_before) {
+        memexport_eA_noncanonical_ = true;
+      } else {
+        memexport_eA_noncanonical_pending_ = true;
+      }
+    } else if (instr.vector_and_constant_result.storage_target ==
+                   InstructionStorageTarget::kExportData &&
+               memexport_eA_noncanonical_pending_) {
+      memexport_eA_noncanonical_ = true;
+    }
+  }
+  // For the per-stream spirv_specialize_memexport - which stream constant eA
+  // is known to be from after this instruction (see
+  // current_memexport_stream_slot_). Only an unconditional canonical write of
+  // the whole eA makes it known, any other eA write (not canonical,
+  // predicated, in a conditional exec, or with the scalar result also going
+  // to eA) makes it unknown.
+  {
+    bool eA_written_by_vector =
+        instr.vector_and_constant_result.storage_target ==
+            InstructionStorageTarget::kExportAddress &&
+        instr.vector_and_constant_result.GetUsedWriteMask();
+    bool eA_written_by_scalar =
+        instr.scalar_result.storage_target ==
+            InstructionStorageTarget::kExportAddress &&
+        instr.scalar_result.GetUsedWriteMask();
+    if (eA_written_by_vector || eA_written_by_scalar) {
+      uint32_t memexport_stream_constant = instr.GetMemExportStreamConstant();
+      if (memexport_stream_constant != UINT32_MAX && eA_written_by_vector &&
+          !eA_written_by_scalar && !instr.is_predicated &&
+          current_exec_unconditional_) {
+        current_memexport_stream_slot_ =
+            GetMemExportStreamSlot(memexport_stream_constant);
+      } else {
+        current_memexport_stream_slot_ = kUnknownMemExportStreamSlot;
+      }
+    }
   }
 
   UpdateInstructionPredication(instr.is_predicated, instr.predicate_condition);
@@ -293,14 +392,19 @@ spv::Id SpirvShaderTranslator::ProcessVectorAluOperation(
           used_result_components &
           ~instr.vector_operands[0].GetIdenticalComponents(
               instr.vector_operands[1]);
+      // Whether the zero multiplication rule is applied at all here - with
+      // spirv_guest_zero_multiply (or spirv_guest_zero_multiply_vs in vertex
+      // shaders) disabled, or with spirv_fast_finite_zero_multiply, the
+      // product is left as is, without any comparison and selection, so the
+      // driver can see a plain multiplication (and the addition for mad).
+      bool zero_rule =
+          multiplicands_different && IsVectorZeroMultiplyRuleActive();
       // Cheaper approximation of the zero rule (spirv_guest_zero_multiply_nan_
       // to_zero): a NaN product becomes +0. Matches the rule for 0 * infinity
       // and 0 * NaN, differs only for NaN from NaN operands and the sign of
       // zero.
       bool zero_rule_nan_to_zero =
-          multiplicands_different &&
-          cvars::spirv_guest_zero_multiply_vector_mul &&
-          cvars::spirv_guest_zero_multiply_nan_to_zero;
+          zero_rule && cvars::spirv_guest_zero_multiply_nan_to_zero;
       if (zero_rule_nan_to_zero) {
         spv::Id bool_type =
             used_result_component_count > 1
@@ -311,8 +415,7 @@ spv::Id SpirvShaderTranslator::ProcessVectorAluOperation(
             builder_->createUnaryOp(spv::OpIsNan, bool_type, result),
             const_float_vectors_0_[used_result_component_count - 1], result);
       }
-      if (multiplicands_different && !zero_rule_nan_to_zero &&
-          cvars::spirv_guest_zero_multiply_vector_mul) {
+      if (zero_rule && !zero_rule_nan_to_zero) {
         // Shader Model 3: +0 or denormal * anything = +-0.
         spv::Id different_operands[2] = {multiplicands[0], multiplicands[1]};
         spv::Id different_result = result;
@@ -596,6 +699,9 @@ spv::Id SpirvShaderTranslator::ProcessVectorAluOperation(
           component_mask & ~instr.vector_operands[0].GetIdenticalComponents(
                                instr.vector_operands[1]);
       auto compute_dot = [&](bool zero_rule) {
+        // Not emitting the unused absolute operand values if the rule is
+        // disabled (ZeroIfAnyOperandIsZero would return the product as is).
+        zero_rule = zero_rule && IsDotAndScalarZeroMultiplyRuleActive();
         spv::Id dot = spv::NoResult;
         for (uint32_t i = 0; i < component_count; ++i) {
           spv::Id operand_components[2];
@@ -608,12 +714,15 @@ spv::Id SpirvShaderTranslator::ProcessVectorAluOperation(
               operand_components[1]);
           if (zero_rule && (different & (1 << i))) {
             // Shader Model 3: +0 or denormal * anything = +-0.
+            // Always exact here - with spirv_guest_zero_multiply_fast, this is
+            // the NaN redo path.
             product = ZeroIfAnyOperandIsZero(
                 product,
                 GetAbsoluteOperand(operand_components[0],
                                    instr.vector_operands[0]),
                 GetAbsoluteOperand(operand_components[1],
-                                   instr.vector_operands[1]));
+                                   instr.vector_operands[1]),
+                false);
           }
           if (!i) {
             dot = product;
@@ -626,7 +735,7 @@ spv::Id SpirvShaderTranslator::ProcessVectorAluOperation(
       };
       spv::Id result;
       if (different && cvars::spirv_guest_zero_multiply_fast &&
-          IsGuestZeroMultiplyEnabled()) {
+          IsDotAndScalarZeroMultiplyRuleActive()) {
         // The zero rule only changes the result (other than the sign of an
         // exact zero) when a product is 0 * infinity or NaN, which makes the
         // plain dot product NaN - only then redo it with the rule.
@@ -950,7 +1059,8 @@ spv::Id SpirvShaderTranslator::ProcessVectorAluOperation(
                 : operands[1];
         result_y = builder_->createNoContractionBinOp(
             spv::OpFMul, type_float_, operands_y[0], operands_y[1]);
-        if (!(instr.vector_operands[0].GetIdenticalComponents(
+        if (IsDotAndScalarZeroMultiplyRuleActive() &&
+            !(instr.vector_operands[0].GetIdenticalComponents(
                   instr.vector_operands[1]) &
               0b0010)) {
           // Shader Model 3: +0 or denormal * anything = +-0.
@@ -1089,7 +1199,7 @@ spv::Id SpirvShaderTranslator::ProcessScalarAluOperation(
       GetOperandScalarXY(operand_storage[0], instr.scalar_operands[0], a, b);
       spv::Id result =
           builder_->createNoContractionBinOp(spv::OpFMul, type_float_, a, b);
-      if (a != b) {
+      if (a != b && IsDotAndScalarZeroMultiplyRuleActive()) {
         // Shader Model 3: +0 or denormal * anything = +-0.
         result = ZeroIfAnyOperandIsZero(
             result, GetAbsoluteOperand(a, instr.scalar_operands[0]),
@@ -1104,6 +1214,9 @@ spv::Id SpirvShaderTranslator::ProcessScalarAluOperation(
           builder_->createLoad(var_main_previous_scalar_, spv::NoPrecision);
       spv::Id result =
           builder_->createNoContractionBinOp(spv::OpFMul, type_float_, a, ps);
+      if (!IsDotAndScalarZeroMultiplyRuleActive()) {
+        return result;
+      }
       // Shader Model 3: +0 or denormal * anything = +-0.
       return ZeroIfAnyOperandIsZero(
           result, GetAbsoluteOperand(a, instr.scalar_operands[0]),
@@ -1120,6 +1233,17 @@ spv::Id SpirvShaderTranslator::ProcessScalarAluOperation(
       spv::Id const_float_max_neg = builder_->makeFloatConstant(-FLT_MAX);
       spv::Id condition = builder_->createBinOp(
           spv::OpFUnordNotEqual, type_bool_, ps, const_float_max_neg);
+      // With spirv_fast_finite_zero_multiply, the infinities and NaNs that
+      // this instruction checks for (primarily from the logarithm of zero or
+      // of a negative number in ps) have been clamped to +-kFastFiniteLimit by
+      // SanitizeFiniteFloat - treating everything from that magnitude as not
+      // finite, to take the same -FLT_MAX path as without the clamping.
+      spv::Id const_finite_limit_neg = const_float_max_neg;
+      spv::Op finite_op = spv::OpFOrdGreaterThanEqual;
+      if (IsFastFiniteZeroMultiplyActive()) {
+        const_finite_limit_neg = builder_->makeFloatConstant(-kFastFiniteLimit);
+        finite_op = spv::OpFOrdGreaterThan;
+      }
       // isfinite(ps), or |ps| <= FLT_MAX, or -|ps| >= -FLT_MAX, since -FLT_MAX
       // is already loaded to an SGPR, this is also false if it's NaN.
       spv::Id ps_abs = builder_->createUnaryBuiltinCall(
@@ -1128,8 +1252,8 @@ spv::Id SpirvShaderTranslator::ProcessScalarAluOperation(
           spv::OpFNegate, type_float_, ps_abs);
       condition = builder_->createBinOp(
           spv::OpLogicalAnd, type_bool_, condition,
-          builder_->createBinOp(spv::OpFOrdGreaterThanEqual, type_bool_,
-                                ps_abs_neg, const_float_max_neg));
+          builder_->createBinOp(finite_op, type_bool_, ps_abs_neg,
+                                const_finite_limit_neg));
       // isfinite(src0.b), or -|src0.b| >= -FLT_MAX for the same reason.
       spv::Id b = GetOperandComponents(operand_storage[0],
                                        instr.scalar_operands[0], 0b0010);
@@ -1145,8 +1269,8 @@ spv::Id SpirvShaderTranslator::ProcessScalarAluOperation(
       }
       condition = builder_->createBinOp(
           spv::OpLogicalAnd, type_bool_, condition,
-          builder_->createBinOp(spv::OpFOrdGreaterThanEqual, type_bool_,
-                                b_abs_neg, const_float_max_neg));
+          builder_->createBinOp(finite_op, type_bool_, b_abs_neg,
+                                const_finite_limit_neg));
       // src0.b > 0 (need !(src0.b <= 0), but src0.b has already been checked
       // for NaN).
       condition = builder_->createBinOp(
@@ -1165,9 +1289,11 @@ spv::Id SpirvShaderTranslator::ProcessScalarAluOperation(
                         : b;
         product =
             builder_->createNoContractionBinOp(spv::OpFMul, type_float_, a, ps);
-        // Shader Model 3: +0 or denormal * anything = +-0.
-        product = ZeroIfAnyOperandIsZero(
-            product, GetAbsoluteOperand(a, instr.scalar_operands[0]), ps_abs);
+        if (IsDotAndScalarZeroMultiplyRuleActive()) {
+          // Shader Model 3: +0 or denormal * anything = +-0.
+          product = ZeroIfAnyOperandIsZero(
+              product, GetAbsoluteOperand(a, instr.scalar_operands[0]), ps_abs);
+        }
       }
       multiply_if.makeEndIf();
       // Merge - choose between the product and -FLT_MAX.
@@ -1239,39 +1365,70 @@ spv::Id SpirvShaderTranslator::ProcessScalarAluOperation(
           GLSLstd450(kOps[size_t(instr.scalar_opcode)]),
           GetOperandComponents(operand_storage[0], instr.scalar_operands[0],
                                0b0001));
+    // With spirv_fast_finite_zero_multiply, the results of all the
+    // instructions below that can be infinity or NaN for finite operands are
+    // made finite (see IsFastFiniteZeroMultiplyActive), as the last step, so
+    // both the destination and ps get the finite value.
     case ucode::AluScalarOpcode::kExp: {
+      // +infinity from overflow.
       spv::Id result = builder_->createUnaryBuiltinCall(
           type_float_, ext_inst_glsl_std_450_, GLSLstd450Exp2,
           GetOperandComponents(operand_storage[0], instr.scalar_operands[0],
                                0b0001));
-      return ReduceFloatPrecision(result, 21);
+      result = ReduceFloatPrecision(result, 21);
+      if (IsFastFiniteZeroMultiplyActive()) {
+        result = SanitizeFiniteFloat(result);
+      }
+      return result;
     }
     case ucode::AluScalarOpcode::kLog: {
+      // -infinity for 0, NaN for negative. NaN becomes 0, like the NaN product
+      // of it does with spirv_guest_zero_multiply_nan_to_zero.
       spv::Id result = builder_->createUnaryBuiltinCall(
           type_float_, ext_inst_glsl_std_450_, GLSLstd450Log2,
           GetOperandComponents(operand_storage[0], instr.scalar_operands[0],
                                0b0001));
-      return ReduceFloatPrecision(result, 21);
+      result = ReduceFloatPrecision(result, 21);
+      if (IsFastFiniteZeroMultiplyActive()) {
+        result = SanitizeFiniteFloat(result);
+      }
+      return result;
     }
     case ucode::AluScalarOpcode::kSqrt: {
+      // NaN for negative.
       spv::Id result = builder_->createUnaryBuiltinCall(
           type_float_, ext_inst_glsl_std_450_, GLSLstd450Sqrt,
           GetOperandComponents(operand_storage[0], instr.scalar_operands[0],
                                0b0001));
-      return ReduceFloatPrecision(result, 21);
+      result = ReduceFloatPrecision(result, 21);
+      if (IsFastFiniteZeroMultiplyActive()) {
+        result = SanitizeFiniteFloat(result);
+      }
+      return result;
     }
     case ucode::AluScalarOpcode::kRsq: {
+      // +infinity for 0, NaN for negative.
       spv::Id result = builder_->createUnaryBuiltinCall(
           type_float_, ext_inst_glsl_std_450_, GLSLstd450InverseSqrt,
           GetOperandComponents(operand_storage[0], instr.scalar_operands[0],
                                0b0001));
-      return ReduceFloatPrecision(result, 21);
+      result = ReduceFloatPrecision(result, 21);
+      if (IsFastFiniteZeroMultiplyActive()) {
+        result = SanitizeFiniteFloat(result);
+      }
+      return result;
     }
     case ucode::AluScalarOpcode::kLogc: {
       spv::Id result = builder_->createUnaryBuiltinCall(
           type_float_, ext_inst_glsl_std_450_, GLSLstd450Log2,
           GetOperandComponents(operand_storage[0], instr.scalar_operands[0],
                                0b0001));
+      if (IsFastFiniteZeroMultiplyActive()) {
+        // -kFastFiniteLimit instead of -FLT_MAX for -infinity (-FLT_MAX
+        // doubled is infinity again), and also for NaN, so muls_prev2 still
+        // returns -FLT_MAX for the logarithm of zero or of a negative number.
+        return SanitizeFiniteFloat(result, true);
+      }
       return builder_->createTriOp(
           spv::OpSelect, type_float_,
           builder_->createBinOp(spv::OpFOrdEqual, type_bool_, result,
@@ -1284,6 +1441,10 @@ spv::Id SpirvShaderTranslator::ProcessScalarAluOperation(
           GetOperandComponents(operand_storage[0], instr.scalar_operands[0],
                                0b0001));
       result = ReduceFloatPrecision(result, 21);
+      if (IsFastFiniteZeroMultiplyActive()) {
+        // +-kFastFiniteLimit instead of +-FLT_MAX for +-infinity.
+        return SanitizeFiniteFloat(result);
+      }
       result = builder_->createTriOp(
           spv::OpSelect, type_float_,
           builder_->createBinOp(spv::OpFOrdEqual, type_bool_, result,
@@ -1314,14 +1475,24 @@ spv::Id SpirvShaderTranslator::ProcessScalarAluOperation(
                                 builder_->makeFloatConstant(-INFINITY)),
           builder_->makeUintConstant(uint32_t(INT32_MIN)),
           builder_->createUnaryOp(spv::OpBitcast, type_uint_, result));
-      return builder_->createUnaryOp(spv::OpBitcast, type_float_, result);
+      result = builder_->createUnaryOp(spv::OpBitcast, type_float_, result);
+      if (IsFastFiniteZeroMultiplyActive()) {
+        // After +-infinity has become +-0 - for NaN and large finite values.
+        result = SanitizeFiniteFloat(result);
+      }
+      return result;
     }
     case ucode::AluScalarOpcode::kRcp: {
+      // +-infinity for 0.
       spv::Id result = builder_->createNoContractionBinOp(
           spv::OpFDiv, type_float_, const_float_1_,
           GetOperandComponents(operand_storage[0], instr.scalar_operands[0],
                                0b0001));
-      return ReduceFloatPrecision(result, 21);
+      result = ReduceFloatPrecision(result, 21);
+      if (IsFastFiniteZeroMultiplyActive()) {
+        result = SanitizeFiniteFloat(result);
+      }
+      return result;
     }
     case ucode::AluScalarOpcode::kRsqc: {
       spv::Id result = builder_->createUnaryBuiltinCall(
@@ -1329,6 +1500,10 @@ spv::Id SpirvShaderTranslator::ProcessScalarAluOperation(
           GetOperandComponents(operand_storage[0], instr.scalar_operands[0],
                                0b0001));
       result = ReduceFloatPrecision(result, 21);
+      if (IsFastFiniteZeroMultiplyActive()) {
+        // +-kFastFiniteLimit instead of +-FLT_MAX for +-infinity.
+        return SanitizeFiniteFloat(result);
+      }
       result = builder_->createTriOp(
           spv::OpSelect, type_float_,
           builder_->createBinOp(spv::OpFOrdEqual, type_bool_, result,
@@ -1359,7 +1534,12 @@ spv::Id SpirvShaderTranslator::ProcessScalarAluOperation(
                                 builder_->makeFloatConstant(-INFINITY)),
           builder_->makeUintConstant(uint32_t(INT32_MIN)),
           builder_->createUnaryOp(spv::OpBitcast, type_uint_, result));
-      return builder_->createUnaryOp(spv::OpBitcast, type_float_, result);
+      result = builder_->createUnaryOp(spv::OpBitcast, type_float_, result);
+      if (IsFastFiniteZeroMultiplyActive()) {
+        // After +-infinity has become +-0 - for NaN and large finite values.
+        result = SanitizeFiniteFloat(result);
+      }
+      return result;
     }
 
     case ucode::AluScalarOpcode::kSetpEq:
@@ -1443,7 +1623,8 @@ spv::Id SpirvShaderTranslator::ProcessScalarAluOperation(
           operand_storage[1], instr.scalar_operands[1], 0b0001);
       spv::Id result = builder_->createNoContractionBinOp(
           spv::OpFMul, type_float_, operand_0, operand_1);
-      if (!(instr.scalar_operands[0].GetIdenticalComponents(
+      if (IsDotAndScalarZeroMultiplyRuleActive() &&
+          !(instr.scalar_operands[0].GetIdenticalComponents(
                 instr.scalar_operands[1]) &
             0b0001)) {
         // Shader Model 3: +0 or denormal * anything = +-0.

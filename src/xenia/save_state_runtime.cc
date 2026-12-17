@@ -12,6 +12,9 @@
 #include <algorithm>
 #include <utility>
 
+#include "xenia/base/logging.h"
+#include "xenia/cpu/ppc/ppc_context.h"
+
 namespace xe::save_state {
 
 HeldGuestBoundary::HeldGuestBoundary(
@@ -126,6 +129,7 @@ HeldGuestBoundary LiveGuestRuntime::AcquireBoundary(
   }
 
   std::vector<GuestThreadBinding> bindings;
+  BarrierBeginResult begin;
   {
     std::lock_guard<std::mutex> lock(registry_mutex_);
     if (enrollment_frozen_) {
@@ -134,31 +138,44 @@ HeldGuestBoundary LiveGuestRuntime::AcquireBoundary(
     }
     enrollment_frozen_ = true;
     bindings = bindings_;
-  }
 
-  // If every guest thread is currently inside a tracked kernel wait, freezing
-  // enrollment is itself a complete boundary. Threads leaving their waits will
-  // block in RegisterThread until this held boundary is released.
-  if (bindings.empty()) {
-    return HeldGuestBoundary(this, 0, {});
-  }
+    // If every guest thread is currently inside a tracked kernel wait, freezing
+    // enrollment is itself a complete boundary. Threads leaving their waits will
+    // block in RegisterThread until this held boundary is released.
+    if (bindings.empty()) {
+      return HeldGuestBoundary(this, 0, {});
+    }
 
-  std::vector<uint32_t> participant_ids;
-  participant_ids.reserve(bindings.size());
-  for (const GuestThreadBinding& binding : bindings) {
-    participant_ids.push_back(binding.thread_id);
-  }
-  BarrierBeginResult begin = barrier_.Begin(std::move(participant_ids));
-  if (!begin.accepted()) {
-    UnfreezeEnrollment();
-    set_error(begin.error == BarrierError::kBusy
-                  ? LiveBoundaryError::kBusy
-                  : LiveBoundaryError::kBarrierRejected);
-    return {};
+    std::vector<uint32_t> participant_ids;
+    participant_ids.reserve(bindings.size());
+    for (const GuestThreadBinding& binding : bindings) {
+      participant_ids.push_back(binding.thread_id);
+    }
+    // Begin the barrier before releasing registry_mutex_ so any thread entering
+    // UnregisterThread() after enrollment_frozen_ becomes visible is guaranteed
+    // to see the active requested_generation rather than sleeping indefinitely
+    // on registry_condition_ before generation is published.
+    begin = barrier_.Begin(std::move(participant_ids));
+    if (!begin.accepted()) {
+      enrollment_frozen_ = false;
+      registry_condition_.notify_all();
+      set_error(begin.error == BarrierError::kBusy
+                    ? LiveBoundaryError::kBusy
+                    : LiveBoundaryError::kBarrierRejected);
+      return {};
+    }
   }
 
   const BarrierWaitResult wait = barrier_.WaitForAll(begin.generation, timeout);
   if (wait != BarrierWaitResult::kReached) {
+    for (const GuestThreadBinding& binding : bindings) {
+      auto* ctx = reinterpret_cast<const xe::cpu::ppc::PPCContext*>(binding.context);
+      if (ctx) {
+        XELOGE("Save-state barrier participant tid={} last_guest_pc=0x{:08X} lr=0x{:08X} r3=0x{:016X} req_gen_ptr={}",
+               binding.thread_id, ctx->last_guest_pc, uint32_t(ctx->lr),
+               ctx->r[3], ctx->save_state_requested_generation != nullptr);
+      }
+    }
     // WaitForAll rolls back the barrier on timeout. Cancel is harmless for
     // any other failure and guarantees that no participant remains parked.
     barrier_.Cancel(begin.generation);

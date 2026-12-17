@@ -176,6 +176,17 @@ if both are constant, return nullptr, nullptr
   // OPCODE_SOURCE_OFFSET
   const hir::Instr* GetNonFakePrev() const;
 
+  // Backends that sleep on db16cyc can yield once per uninterrupted run.
+  // Check after block splitting so a branch into the run still yields.
+  bool FollowsDelayExecution() const {
+    const Instr* previous = prev;
+    while (previous && (previous->GetOpcodeNum() == OPCODE_SOURCE_OFFSET ||
+                        previous->GetOpcodeNum() == OPCODE_COMMENT)) {
+      previous = previous->prev;
+    }
+    return previous && previous->GetOpcodeNum() == OPCODE_DELAY_EXECUTION;
+  }
+
   uint32_t GuestAddressFor() const;
 
   bool AllScalarIntegral();  // dest and all srcs are scalar integral

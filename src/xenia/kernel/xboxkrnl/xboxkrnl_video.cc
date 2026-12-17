@@ -488,12 +488,15 @@ void VdSwap_entry(
   assert_true(*width == 1 + gpu_fetch.size_2d.width);
   assert_true(*height == 1 + gpu_fetch.size_2d.height);
 
-  // The caller seems to reserve 64 words (256b) in the primary ringbuffer
-  // for this method to do what it needs. We just zero them out and send a
-  // token value. It'd be nice to figure out what this is really doing so
-  // that we could simulate it, though due to TCR I bet all games need to
-  // use this method.
-  buffer_ptr.Zero(64 * 4);
+  // Every word in the reserved packet is written below, including NOPs.
+  // The packet can cross a page boundary. Resolve outstanding watches
+  // before the compiler emits vector stores into guest memory.
+  constexpr uint32_t kPacketWords = 64;
+#if XE_PLATFORM_ANDROID
+  kernel_memory()->TriggerPhysicalMemoryCallbacks(
+      global_critical_region::Acquire(), buffer_ptr.guest_address(),
+      kPacketWords * sizeof(uint32_t), true, true);
+#endif
 
   uint32_t offset = 0;
   auto dwords = buffer_ptr.as_array<uint32_t>();
@@ -516,7 +519,7 @@ void VdSwap_entry(
   dwords[offset++] = *height;
 
   // Fill the rest of the buffer with NOP packets.
-  for (uint32_t i = offset; i < 64; i++) {
+  for (uint32_t i = offset; i < kPacketWords; i++) {
     dwords[i] = xenos::MakePacketType2();
   }
 }

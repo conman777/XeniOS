@@ -95,6 +95,9 @@ bool TraceViewer::OnInitialize() {
     return false;
   }
 
+#if XE_PLATFORM_ANDROID
+  TraceReader::PrepareAndroidTitle(path);
+#endif
   if (!Setup()) {
     xe::ShowSimpleMessageBox(xe::SimpleMessageBoxType::Error,
                              "Unable to setup trace viewer");

@@ -49,6 +49,8 @@ enum CacheControlType {
 enum ArithmeticFlags {
   ARITHMETIC_UNSIGNED = (1 << 2),
   ARITHMETIC_SATURATE = (1 << 3),
+  // fnmadd, fnmsub and vnmsubfp negate the rounded result, except NaNs.
+  ARITHMETIC_NEGATE_RESULT = (1 << 4),
 };
 
 constexpr uint32_t MakePermuteMask(uint32_t sel_x, uint32_t x, uint32_t sel_y,
@@ -293,6 +295,8 @@ enum Opcode {
   OPCODE_DELAY_EXECUTION,  // for db16cyc
   OPCODE_RESERVED_LOAD,
   OPCODE_RESERVED_STORE,
+  OPCODE_CLEAR_FP_EXCEPTIONS,
+  OPCODE_GET_FP_EXCEPTIONS,
 
   __OPCODE_MAX_VALUE,  // Keep at end.
 };

@@ -671,11 +671,10 @@ dword_result_t NtRemoveIoCompletion_entry(
     status = X_STATUS_INVALID_HANDLE;
   }
 
-  uint64_t timeout_ticks =
-      timeout ? static_cast<uint32_t>(*timeout)
-              : static_cast<uint64_t>(std::numeric_limits<int64_t>::min());
+  const uint64_t timeout_ticks = timeout ? static_cast<uint64_t>(*timeout) : 0;
   XIOCompletion::IONotification notification;
-  if (port->WaitForNotification(timeout_ticks, &notification)) {
+  if (port->WaitForNotification(timeout ? &timeout_ticks : nullptr,
+                                &notification)) {
     if (key_context) {
       *key_context = notification.key_context;
     }

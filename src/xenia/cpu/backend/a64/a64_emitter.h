@@ -190,6 +190,8 @@ class A64Emitter : public oaknut::VectorCodeGenerator {
 
   oaknut::Label& epilog_label() { return *epilog_label_; }
 
+  void BeginVmxFpcr();
+  void EndVmxFpcr();
   void MarkSourceOffset(const hir::Instr* i);
   void EmitSaveStateSafePointPoll();
   void EmitSaveStateUnwindCheck();
@@ -279,6 +281,8 @@ class A64Emitter : public oaknut::VectorCodeGenerator {
 
   size_t stack_size_ = 0;
   bool save_state_poll_emitted_for_block_ = false;
+  size_t vmx_fpcr_restore_index_ = 0;
+  size_t vmx_fpcr_reuse_end_ = 0;
 
   static const uint8_t gpr_reg_map_[GPR_COUNT];
   static const uint8_t fpr_reg_map_[FPR_COUNT];

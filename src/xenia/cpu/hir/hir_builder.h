@@ -205,6 +205,10 @@ class HIRBuilder {
   void MemoryBarrier();
   void DelayExecution();
   void SetRoundingMode(Value* value);
+  void ClearFPExceptions();
+  // Bits 0..4 are invalid, divide by zero, overflow, underflow, inexact.
+  // Depend on the result even if guest code immediately overwrites it.
+  Value* GetFPExceptions(Value* result);
   Value* Max(Value* value1, Value* value2);
   Value* VectorMax(Value* value1, Value* value2, TypeName part_type,
                    uint32_t arithmetic_flags = 0);
@@ -244,8 +248,10 @@ class HIRBuilder {
   Value* Mul(Value* value1, Value* value2, uint32_t arithmetic_flags = 0);
   Value* MulHi(Value* value1, Value* value2, uint32_t arithmetic_flags = 0);
   Value* Div(Value* value1, Value* value2, uint32_t arithmetic_flags = 0);
-  Value* MulAdd(Value* value1, Value* value2, Value* value3);  // (1 * 2) + 3
-  Value* MulSub(Value* value1, Value* value2, Value* value3);  // (1 * 2) - 3
+  Value* MulAdd(Value* value1, Value* value2, Value* value3,
+                uint32_t arithmetic_flags = 0);
+  Value* MulSub(Value* value1, Value* value2, Value* value3,
+                uint32_t arithmetic_flags = 0);
 
   Value* Neg(Value* value);
   Value* Abs(Value* value);

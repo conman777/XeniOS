@@ -10,6 +10,7 @@
 #include "xenia/ui/vulkan/vulkan_device.h"
 
 #include "xenia/base/assert.h"
+#include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/platform.h"
 
@@ -18,6 +19,60 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+#if XE_PLATFORM_ANDROID
+#define XE_UI_VULKAN_COARSE_SHADING_DEFAULT 12
+#else
+#define XE_UI_VULKAN_COARSE_SHADING_DEFAULT 0
+#endif
+DEFINE_int32(
+    vulkan_coarse_shading, XE_UI_VULKAN_COARSE_SHADING_DEFAULT,
+    "Shade the 3D scene at a coarser rate than its resolution "
+    "(VK_KHR_fragment_shading_rate); geometry edges, depth and blending stay "
+    "at full resolution.\n"
+    " 0: Off.\n"
+    " 1: 2x2 for opaque depth-tested draws on wide render targets.\n"
+    " 2: Also blended depth-tested draws.\n"
+    " 3: Also alpha-tested draws.\n"
+    " 4: Also draws without the depth test (HUD, full-screen passes).\n"
+    " 5: Like 3 with 4x4 shading where supported.\n"
+    " 6: Like 4 with 4x4 shading where supported.\n"
+    " 7: Also use 2x2 on smaller depth-tested targets (pitch >= 256) and "
+    "supported MSAA passes.\n"
+    " 8: Halo-tuned 2x2 on wide single-sample targets: all depth-tested "
+    "draws (including blended and alpha-tested), plus draws without the "
+    "depth test only to multiple render targets or with heavy pixel shaders "
+    "(>= 64 ucode dwords), keeping light HUD / UI shaders at full rate.\n"
+    " 9: Like 8, plus supported MSAA passes and smaller depth-tested targets "
+    "(pitch >= 256).\n"
+    " 10: HUD-safe 3D (depth-tested only): 2x2 for non-depth-writing draws, "
+    "2x1 for depth-writing draws to HDR targets or with pixel shaders "
+    "> 24 ucode dwords.\n"
+    " 11: HUD-safe 3D (depth-tested only): 2x2 for non-depth-writing and "
+    "heavy HDR draws (>= 48 ucode dwords), 2x1 for lighter depth-writing "
+    "draws.\n"
+    " 12: HUD-safe 2x2 all 3D: 2x2 for all depth-tested 3D draws (including "
+    "blended, alpha-tested, smaller depth-tested targets pitch >= 256, and "
+    "supported MSAA passes), keeping all non-depth-tested HUD/UI/text/post "
+    "passes at full 1x1 resolution.\n"
+    "Read at startup, changing it recompiles all pipelines once.",
+    "Vulkan");
+#undef XE_UI_VULKAN_COARSE_SHADING_DEFAULT
+
+#if XE_PLATFORM_ANDROID
+#define XE_UI_VULKAN_ROBUST_BUFFER_ACCESS_DEFAULT false
+#else
+#define XE_UI_VULKAN_ROBUST_BUFFER_ACCESS_DEFAULT true
+#endif
+DEFINE_bool(
+    vulkan_robust_buffer_access, XE_UI_VULKAN_ROBUST_BUFFER_ACCESS_DEFAULT,
+    "Enable robustBufferAccess when the device supports it (bounds-checked "
+    "uniform and storage buffer accesses). Safer for out-of-range guest "
+    "constant and vertex fetch indices, but adds per-access overhead on some "
+    "GPUs (notably Adreno). Disabled by default on Android. Read at device "
+    "creation.",
+    "Vulkan");
+#undef XE_UI_VULKAN_ROBUST_BUFFER_ACCESS_DEFAULT
 
 namespace xe {
 namespace ui {
@@ -234,6 +289,14 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
 #undef XE_UI_VULKAN_STRUCT_PROMOTED_EXTENSION
 #undef XE_UI_VULKAN_LOCAL_PROMOTED_EXTENSION
 
+  // Query optional shading capabilities separately from required extensions.
+  bool caps_KHR_fragment_shading_rate = false;
+  bool caps_EXT_fragment_density_map = false;
+  // Dependencies of VK_KHR_fragment_shading_rate before Vulkan 1.2.
+  bool caps_KHR_create_renderpass2 = false;
+  bool caps_KHR_multiview = false;
+  bool caps_KHR_maintenance2 = false;
+
   std::vector<const char*> enabled_extensions;
   {
     uint32_t supported_extension_count = 0;
@@ -259,6 +322,22 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       assert_true(supported_extension_count == supported_extensions.size());
       for (const VkExtensionProperties& supported_extension :
            supported_extensions) {
+        if (!std::strcmp(supported_extension.extensionName,
+                         VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME)) {
+          caps_KHR_fragment_shading_rate = true;
+        } else if (!std::strcmp(supported_extension.extensionName,
+                                VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME)) {
+          caps_EXT_fragment_density_map = true;
+        } else if (!std::strcmp(supported_extension.extensionName,
+                                VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME)) {
+          caps_KHR_create_renderpass2 = true;
+        } else if (!std::strcmp(supported_extension.extensionName,
+                                VK_KHR_MULTIVIEW_EXTENSION_NAME)) {
+          caps_KHR_multiview = true;
+        } else if (!std::strcmp(supported_extension.extensionName,
+                                VK_KHR_MAINTENANCE_2_EXTENSION_NAME)) {
+          caps_KHR_maintenance2 = true;
+        }
         const auto requested_extension_it =
             requested_extensions.find(supported_extension.extensionName);
         if (requested_extension_it == requested_extensions.cend()) {
@@ -273,6 +352,37 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       }
     }
   }
+
+  // Coarse shading (vulkan_coarse_shading): enable the extension with its
+  // pre-1.2 dependencies, only when requested, so nothing changes otherwise.
+  bool enable_fragment_shading_rate = false;
+  if (with_gpu_emulation && cvars::vulkan_coarse_shading > 0 &&
+      caps_KHR_fragment_shading_rate && caps_KHR_create_renderpass2 &&
+      caps_KHR_multiview && caps_KHR_maintenance2 &&
+      get_physical_device_properties2_supported) {
+    enable_fragment_shading_rate = true;
+    const char* const fragment_shading_rate_extensions[] = {
+        VK_KHR_MAINTENANCE_2_EXTENSION_NAME,
+        VK_KHR_MULTIVIEW_EXTENSION_NAME,
+        VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME,
+        VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME,
+    };
+    for (const char* const extension_name : fragment_shading_rate_extensions) {
+      bool already_enabled = false;
+      for (const char* const enabled_extension : enabled_extensions) {
+        if (!std::strcmp(enabled_extension, extension_name)) {
+          already_enabled = true;
+          break;
+        }
+      }
+      if (!already_enabled) {
+        enabled_extensions.emplace_back(extension_name);
+      }
+    }
+  }
+  VkPhysicalDeviceFragmentShadingRateFeaturesKHR
+      enabled_fragment_shading_rate_features = {
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR};
 
   if (with_swapchain && !device->extensions_.ext_KHR_swapchain) {
     XELOGW("Vulkan device '{}' doesn't support swapchains",
@@ -412,6 +522,137 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     }
     ifn.vkGetPhysicalDeviceProperties2(physical_device, &properties_2);
     ifn.vkGetPhysicalDeviceFeatures2(physical_device, &supported_features_2);
+  }
+
+  // The launcher offers conservative 2x2 shading on single-sample surfaces.
+  // Check the advertised rate as well as the feature before using it.
+  bool supports_single_sample_2x2 = false;
+  if (!caps_KHR_fragment_shading_rate) {
+    XELOGI("VulkanCaps: VK_KHR_fragment_shading_rate supported=0");
+  } else if (!get_physical_device_properties2_supported) {
+    XELOGI(
+        "VulkanCaps: VK_KHR_fragment_shading_rate supported=1 (features not "
+        "queried, no VK_KHR_get_physical_device_properties2)");
+  } else {
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR fsr_features = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR};
+    VkPhysicalDeviceFeatures2 fsr_features_2 = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    fsr_features_2.pNext = &fsr_features;
+    ifn.vkGetPhysicalDeviceFeatures2(physical_device, &fsr_features_2);
+    VkPhysicalDeviceFragmentShadingRatePropertiesKHR fsr_properties = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_PROPERTIES_KHR};
+    VkPhysicalDeviceProperties2 fsr_properties_2 = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    fsr_properties_2.pNext = &fsr_properties;
+    ifn.vkGetPhysicalDeviceProperties2(physical_device, &fsr_properties_2);
+    std::string fsr_rates;
+    // This optional instance function is outside the core function table.
+    auto get_fragment_shading_rates =
+        ifn.vkGetInstanceProcAddr
+            ? PFN_vkGetPhysicalDeviceFragmentShadingRatesKHR(
+                  ifn.vkGetInstanceProcAddr(
+                      vulkan_instance->instance(),
+                      "vkGetPhysicalDeviceFragmentShadingRatesKHR"))
+            : nullptr;
+    if (!get_fragment_shading_rates) {
+      fsr_rates = "unavailable";
+    } else {
+      uint32_t fsr_rate_count = 0;
+      if (get_fragment_shading_rates(physical_device, &fsr_rate_count,
+                                     nullptr) != VK_SUCCESS) {
+        fsr_rate_count = 0;
+      }
+      std::vector<VkPhysicalDeviceFragmentShadingRateKHR> fsr_rate_list(
+          fsr_rate_count);
+      for (VkPhysicalDeviceFragmentShadingRateKHR& fsr_rate : fsr_rate_list) {
+        fsr_rate.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_KHR;
+        fsr_rate.pNext = nullptr;
+      }
+      if (fsr_rate_count) {
+        VkResult fsr_rates_result = get_fragment_shading_rates(
+            physical_device, &fsr_rate_count, fsr_rate_list.data());
+        if (fsr_rates_result != VK_SUCCESS &&
+            fsr_rates_result != VK_INCOMPLETE) {
+          fsr_rate_count = 0;
+        }
+      }
+      fsr_rate_count = std::min(fsr_rate_count, uint32_t(fsr_rate_list.size()));
+      for (uint32_t i = 0; i < fsr_rate_count; ++i) {
+        const VkPhysicalDeviceFragmentShadingRateKHR& fsr_rate =
+            fsr_rate_list[i];
+        if (fsr_rate.fragmentSize.width == 4 &&
+            fsr_rate.fragmentSize.height == 4 &&
+            (fsr_rate.sampleCounts & VK_SAMPLE_COUNT_1_BIT)) {
+          device->supports_coarse_4x4_ = true;
+        }
+        if (fsr_rate.fragmentSize.width == 2 &&
+            fsr_rate.fragmentSize.height == 2) {
+          supports_single_sample_2x2 |=
+              (fsr_rate.sampleCounts & VK_SAMPLE_COUNT_1_BIT) != 0;
+          constexpr VkSampleCountFlags msaa_counts =
+              VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT;
+          device->supports_coarse_msaa_2x2_ =
+              (fsr_rate.sampleCounts & msaa_counts) == msaa_counts;
+        }
+        fsr_rates += fmt::format("{}{}x{}(samples=0x{:X})", i ? "," : "",
+                                 fsr_rate.fragmentSize.width,
+                                 fsr_rate.fragmentSize.height,
+                                 uint32_t(fsr_rate.sampleCounts));
+      }
+      if (!fsr_rate_count) {
+        fsr_rates = "none";
+      }
+    }
+    XELOGI(
+        "VulkanCaps: VK_KHR_fragment_shading_rate supported=1 "
+        "pipelineFragmentShadingRate={} primitiveFragmentShadingRate={} "
+        "attachmentFragmentShadingRate={} "
+        "fragmentShadingRateWithShaderSampleMask={} "
+        "fragmentShadingRateWithShaderDepthStencilWrites={} "
+        "maxFragmentSize={}x{} rates={}",
+        uint32_t(fsr_features.pipelineFragmentShadingRate),
+        uint32_t(fsr_features.primitiveFragmentShadingRate),
+        uint32_t(fsr_features.attachmentFragmentShadingRate),
+        uint32_t(fsr_properties.fragmentShadingRateWithShaderSampleMask),
+        uint32_t(fsr_properties.fragmentShadingRateWithShaderDepthStencilWrites),
+        fsr_properties.maxFragmentSize.width,
+        fsr_properties.maxFragmentSize.height, fsr_rates);
+  }
+  if (!caps_EXT_fragment_density_map) {
+    XELOGI("VulkanCaps: VK_EXT_fragment_density_map supported=0");
+  } else if (!get_physical_device_properties2_supported) {
+    XELOGI(
+        "VulkanCaps: VK_EXT_fragment_density_map supported=1 (features not "
+        "queried, no VK_KHR_get_physical_device_properties2)");
+  } else {
+    VkPhysicalDeviceFragmentDensityMapFeaturesEXT fdm_features = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_FEATURES_EXT};
+    VkPhysicalDeviceFeatures2 fdm_features_2 = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    fdm_features_2.pNext = &fdm_features;
+    ifn.vkGetPhysicalDeviceFeatures2(physical_device, &fdm_features_2);
+    VkPhysicalDeviceFragmentDensityMapPropertiesEXT fdm_properties = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_PROPERTIES_EXT};
+    VkPhysicalDeviceProperties2 fdm_properties_2 = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    fdm_properties_2.pNext = &fdm_properties;
+    ifn.vkGetPhysicalDeviceProperties2(physical_device, &fdm_properties_2);
+    XELOGI(
+        "VulkanCaps: VK_EXT_fragment_density_map supported=1 "
+        "fragmentDensityMap={} fragmentDensityMapDynamic={} "
+        "fragmentDensityMapNonSubsampledImages={} "
+        "minFragmentDensityTexelSize={}x{} maxFragmentDensityTexelSize={}x{} "
+        "fragmentDensityInvocations={}",
+        uint32_t(fdm_features.fragmentDensityMap),
+        uint32_t(fdm_features.fragmentDensityMapDynamic),
+        uint32_t(fdm_features.fragmentDensityMapNonSubsampledImages),
+        fdm_properties.minFragmentDensityTexelSize.width,
+        fdm_properties.minFragmentDensityTexelSize.height,
+        fdm_properties.maxFragmentDensityTexelSize.width,
+        fdm_properties.maxFragmentDensityTexelSize.height,
+        uint32_t(fdm_properties.fragmentDensityInvocations));
   }
 
   uint32_t queue_family_count = 0;
@@ -650,6 +891,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   XE_UI_VULKAN_LIMIT(maxPerStageDescriptorSamplers)
   XE_UI_VULKAN_LIMIT(maxPerStageDescriptorStorageBuffers)
   XE_UI_VULKAN_LIMIT(maxPerStageDescriptorSampledImages)
+  XE_UI_VULKAN_LIMIT(maxDescriptorSetUniformBuffersDynamic)
   XE_UI_VULKAN_LIMIT(maxPerStageResources)
   XE_UI_VULKAN_LIMIT(maxVertexOutputComponents)
   XE_UI_VULKAN_LIMIT(maxTessellationEvaluationOutputComponents)
@@ -679,7 +921,13 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   XE_UI_VULKAN_LIMIT(nonCoherentAtomSize)
 
   if (with_gpu_emulation) {
-    XE_UI_VULKAN_FEATURE(robustBufferAccess)
+    if (cvars::vulkan_robust_buffer_access) {
+      XE_UI_VULKAN_FEATURE(robustBufferAccess)
+    } else if (supported_features.robustBufferAccess) {
+      XELOGI(
+          "* robustBufferAccess supported, disabled by "
+          "vulkan_robust_buffer_access");
+    }
     XE_UI_VULKAN_FEATURE(fullDrawIndexUint32)
     XE_UI_VULKAN_FEATURE(independentBlend)
     XE_UI_VULKAN_FEATURE(geometryShader)
@@ -849,6 +1097,32 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
 #undef XE_UI_VULKAN_ENUM_PROPERTY_2
 #undef XE_UI_VULKAN_FEATURE_2
 
+  // Confirm the feature and request only the pipeline rate.
+  if (cvars::vulkan_coarse_shading > 0 && !supports_single_sample_2x2) {
+    enable_fragment_shading_rate = false;
+  }
+  if (enable_fragment_shading_rate) {
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR
+        supported_fragment_shading_rate_features = {
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR};
+    VkPhysicalDeviceFeatures2 fragment_shading_rate_features_2 = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    fragment_shading_rate_features_2.pNext =
+        &supported_fragment_shading_rate_features;
+    ifn.vkGetPhysicalDeviceFeatures2(physical_device,
+                                     &fragment_shading_rate_features_2);
+    if (supported_fragment_shading_rate_features.pipelineFragmentShadingRate) {
+      enabled_fragment_shading_rate_features.pipelineFragmentShadingRate =
+          VK_TRUE;
+      enabled_fragment_shading_rate_features.pNext =
+          const_cast<void*>(device_create_info.pNext);
+      device_create_info.pNext = &enabled_fragment_shading_rate_features;
+    } else {
+      // The extensions stay enabled, which is harmless without the feature.
+      enable_fragment_shading_rate = false;
+    }
+  }
+
   // Create the device.
 
   const VkResult device_create_result = ifn.vkCreateDevice(
@@ -982,6 +1256,17 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
 #undef XE_UI_VULKAN_FUNCTION_PROMOTED
 
 #undef XE_UI_VULKAN_FUNCTION
+
+  if (enable_fragment_shading_rate) {
+    device->cmd_set_fragment_shading_rate_ =
+        PFN_vkCmdSetFragmentShadingRateKHR(ifn.vkGetDeviceProcAddr(
+            device->device_, "vkCmdSetFragmentShadingRateKHR"));
+    XELOGI("VulkanCaps: coarse shading (pipeline fragment shading rate) {}",
+           device->cmd_set_fragment_shading_rate_ ? "enabled"
+                                                  : "function missing");
+  } else if (with_gpu_emulation && cvars::vulkan_coarse_shading > 0) {
+    XELOGI("VulkanCaps: requested coarse shading unavailable, using full rate");
+  }
 
   if (!dynamic_rendering_functions_loaded) {
     device->extensions_.ext_1_3_KHR_dynamic_rendering = false;

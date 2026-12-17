@@ -652,12 +652,11 @@ TextureCache::Texture::Texture(TextureCache& texture_cache,
 }
 
 TextureCache::Texture::~Texture() {
-  if (mips_watch_handle_) {
-    texture_cache().shared_memory().UnwatchMemoryRange(mips_watch_handle_);
-  }
-  if (base_watch_handle_) {
-    texture_cache().shared_memory().UnwatchMemoryRange(base_watch_handle_);
-  }
+  // The guest may be invalidating a texture concurrently with eviction.
+  // UnwatchMemoryRange checks the handle under the callback's lock.
+  auto& shared_memory = texture_cache().shared_memory();
+  shared_memory.UnwatchMemoryRange(mips_watch_handle_);
+  shared_memory.UnwatchMemoryRange(base_watch_handle_);
 
   // Only remove from usage list if we were added to it (track_usage=true).
   if (in_usage_list_) {

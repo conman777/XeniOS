@@ -97,6 +97,9 @@ XFile::XFile() : XObject(kObjectType), completion_port_lock_() {
 }
 
 XFile::~XFile() {
+  if (!file_) {
+    return;
+  }
   // TODO(benvanik): signal that the file is closing?
   ReversibleAdmissionGate::Lease kernel_completion_admission;
   ReversibleAdmissionGate::Lease vfs_write_admission;
@@ -471,11 +474,12 @@ bool XFile::Save(ByteStream* stream) {
     return false;
   }
 
-  stream->Write(file_->entry()->absolute_path());
+  stream->Write(file_ ? file_->entry()->absolute_path() : absolute_path_);
   stream->Write<uint64_t>(position_);
-  stream->Write(file_access());
-  stream->Write<bool>(
-      (file_->entry()->attributes() & vfs::kFileAttributeDirectory) != 0);
+  stream->Write(file_ ? file_access() : unavailable_access_);
+  stream->Write<bool>(file_ ? (file_->entry()->attributes() &
+                               vfs::kFileAttributeDirectory) != 0
+                            : unavailable_is_directory_);
   stream->Write<bool>(is_synchronous_);
 
   return true;
@@ -496,6 +500,8 @@ object_ref<XFile> XFile::Restore(KernelState* kernel_state,
   auto access = stream->Read<uint32_t>();
   auto is_directory = stream->Read<bool>();
   auto is_synchronous = stream->Read<bool>();
+  file->position_ = position;
+  file->is_synchronous_ = is_synchronous;
 
   // XELOGD("XFile {:08X} ({})", file->handle(), abs_path);
 
@@ -505,13 +511,13 @@ object_ref<XFile> XFile::Restore(KernelState* kernel_state,
       nullptr, abs_path, vfs::FileDisposition::kOpen, access, is_directory,
       false, &vfs_file, &action);
   if (XFAILED(res)) {
-    // XELOGE("Failed to open XFile: error {:08X}", res);
+    file->unavailable_access_ = access;
+    file->unavailable_is_directory_ = is_directory;
+    XELOGW("Save-state file unavailable: {} (status {:08X})", abs_path, res);
     return object_ref<XFile>(file);
   }
 
   file->file_ = vfs_file;
-  file->position_ = position;
-  file->is_synchronous_ = is_synchronous;
 
   return object_ref<XFile>(file);
 }

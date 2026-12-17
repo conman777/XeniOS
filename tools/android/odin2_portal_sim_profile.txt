@@ -1,0 +1,36 @@
+# Odin2 Portal (Adreno 740 / Snapdragon 8 Gen 2) PC AVD mirror profile.
+# Keeps render pass structure, memory limits, coarse-shading eligibility, and
+# Qualcomm SPIR-V float-control behavior identical to the physical Odin2 Portal
+# while emitting GpuWork + GpuTime pass-bucket counters for odin_perf_model.py.
+readback_resolve=fast
+mount_cache=false
+halo_android_gpu_frame_dumps=0
+readback_memexport=false
+readback_memexport_fast=false
+async_shader_compilation=true
+vulkan_pipeline_creation_threads=1
+texture_cache_memory_limit_soft=160
+texture_cache_memory_limit_soft_lifetime=10
+texture_cache_memory_limit_hard=320
+texture_cache_memory_limit_render_to_texture=64
+vulkan_render_target_memory_limit_mb=512
+vulkan_memory_limit_mb=3328
+vulkan_kgsl_memory_limit_mb=3584
+vulkan_texture_memory_limit_mb=1024
+halo_android_diag_log_draws=0
+halo_android_diag_log_texture_bindings=0
+dump_shaders=
+vulkan_gpu_timing=true
+vulkan_debug_skip_transfer_classes=0
+vulkan_shrink_render_area=true
+vulkan_transfer_in_draw_pass=true
+vulkan_render_pass_load_elision=true
+vulkan_reuse_texture_descriptor_sets=true
+vulkan_coarse_shading=12
+store_shaders=false
+readback_resolve_max_kb=256
+android_swapchain_max_height=0
+vulkan_shared_memory_texel_buffer=true
+spirv_disable_float_controls=true
+log_level=2
+halo_android_diagnostics=true

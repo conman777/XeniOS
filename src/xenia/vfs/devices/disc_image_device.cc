@@ -13,6 +13,7 @@
 #include <string_view>
 #include <vector>
 
+#include "xenia/base/cvar.h"
 #include "xenia/base/literals.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
@@ -20,6 +21,8 @@
 #include "xenia/base/utf8.h"
 #include "xenia/vfs/devices/disc_image_entry.h"
 #include "xenia/vfs/gdfx_util.h"
+
+DECLARE_bool(halo_android_io_verbose);
 
 namespace xe {
 namespace vfs {
@@ -71,7 +74,7 @@ bool DiscImageDevice::Initialize() {
     XELOGFS("DiscImageDevice::Initialize");
   }
 
-  ParseState state = {0};
+  ParseState state{};
   state.ptr = mmap_ ? mmap_->data() : nullptr;
   state.size = image_size_;
   auto result = Verify(&state);
@@ -121,7 +124,7 @@ Entry* DiscImageDevice::ResolvePath(const std::string_view path) {
   // some\PATH.foo
   XELOGFS("DiscImageDevice::ResolvePath({})", path);
   auto* entry = root_entry_->ResolvePath(path);
-  if (ShouldLogHaloDiscPath(path)) {
+  if (cvars::halo_android_io_verbose && ShouldLogHaloDiscPath(path)) {
     if (entry) {
       XELOGI(
           "HaloReach VFS disc resolve path='{}' -> abs='{}' size=0x{:X} "
@@ -153,15 +156,16 @@ DiscImageDevice::Error DiscImageDevice::Verify(ParseState* state) {
 
       uint32_t root_sector = xe::load<uint32_t>(fs_data + 20);
       uint32_t root_size = xe::load<uint32_t>(fs_data + 24);
-      if (root_size < 13 || root_size > 32 * 1024 * 1024) {
+      const size_t root_offset = offset + size_t(root_sector) * kGdfxSectorSize;
+      if (root_size < 15 || root_size > kGdfxMaxDirectorySize ||
+          root_offset > state->size || root_size > state->size - root_offset) {
         continue;
       }
 
       state->game_offset = offset;
       state->root_sector = root_sector;
       state->root_size = root_size;
-      state->root_offset =
-          state->game_offset + (state->root_sector * kGdfxSectorSize);
+      state->root_offset = root_offset;
       return Error::kSuccess;
     }
     return Error::kErrorFileMismatch;
@@ -199,17 +203,24 @@ DiscImageDevice::Error DiscImageDevice::ReadAllEntries(
   root_entry->attributes_ = kFileAttributeDirectory;
   root_entry_ = std::unique_ptr<Entry>(root_entry);
 
-  if (!ReadEntry(state, root_buffer, 0, root_entry)) {
-    return Error::kErrorOutOfMemory;
+  if (!ReadEntry(state, {root_buffer, state->root_size}, state->root_offset, 0,
+                 root_entry, 0)) {
+    return Error::kErrorDamagedFile;
   }
 
   return Error::kSuccess;
 }
 
-bool DiscImageDevice::ReadEntry(ParseState* state, const uint8_t* buffer,
-                                uint16_t entry_ordinal,
-                                DiscImageEntry* parent) {
-  const uint8_t* p = buffer + (entry_ordinal * 4);
+bool DiscImageDevice::ReadEntry(ParseState* state,
+                                std::span<const uint8_t> buffer,
+                                size_t directory_offset, uint16_t entry_ordinal,
+                                DiscImageEntry* parent, size_t depth) {
+  const size_t position = size_t(entry_ordinal) * 4;
+  if (depth >= 128 || position + 14 > buffer.size() ||
+      !state->visited_entries.insert(directory_offset + position).second) {
+    return false;
+  }
+  const uint8_t* p = buffer.data() + position;
 
   uint16_t node_l = xe::load<uint16_t>(p + 0);
   uint16_t node_r = xe::load<uint16_t>(p + 2);
@@ -217,9 +228,16 @@ bool DiscImageDevice::ReadEntry(ParseState* state, const uint8_t* buffer,
   size_t length = xe::load<uint32_t>(p + 8);
   uint8_t attributes = xe::load<uint8_t>(p + 12);
   uint8_t name_length = xe::load<uint8_t>(p + 13);
+  const size_t data_offset = state->game_offset + sector * kGdfxSectorSize;
+  if (!name_length || position + 14 + name_length > buffer.size() ||
+      (length &&
+       (data_offset > state->size || length > state->size - data_offset))) {
+    return false;
+  }
   auto name_buffer = reinterpret_cast<const char*>(p + 14);
 
-  if (node_l && !ReadEntry(state, buffer, node_l, parent)) {
+  if (node_l &&
+      !ReadEntry(state, buffer, directory_offset, node_l, parent, depth + 1)) {
     return false;
   }
 
@@ -248,17 +266,15 @@ bool DiscImageDevice::ReadEntry(ParseState* state, const uint8_t* buffer,
     entry->data_size_ = 0;
     if (length) {
       // Not a leaf - read in children.
-      const size_t folder_offset =
-          state->game_offset + (sector * kGdfxSectorSize);
-      if (folder_offset > state->size ||
-          length > (state->size - folder_offset)) {
-        // Out of bounds read.
+      const size_t folder_offset = data_offset;
+      if (length > kGdfxMaxDirectorySize) {
         return false;
       }
       if (state->ptr) {
         // Read child list directly from mapped memory.
         uint8_t* folder_ptr = state->ptr + folder_offset;
-        if (!ReadEntry(state, folder_ptr, 0, entry.get())) {
+        if (!ReadEntry(state, {folder_ptr, length}, folder_offset, 0,
+                       entry.get(), depth + 1)) {
           return false;
         }
       } else {
@@ -266,14 +282,15 @@ bool DiscImageDevice::ReadEntry(ParseState* state, const uint8_t* buffer,
         if (!ReadImage(folder_offset, folder_data.data(), folder_data.size())) {
           return false;
         }
-        if (!ReadEntry(state, folder_data.data(), 0, entry.get())) {
+        if (!ReadEntry(state, folder_data, folder_offset, 0, entry.get(),
+                       depth + 1)) {
           return false;
         }
       }
     }
   } else {
     // File.
-    entry->data_offset_ = state->game_offset + (sector * kGdfxSectorSize);
+    entry->data_offset_ = data_offset;
     entry->data_size_ = length;
   }
 
@@ -281,7 +298,8 @@ bool DiscImageDevice::ReadEntry(ParseState* state, const uint8_t* buffer,
   parent->children_.emplace_back(std::move(entry));
 
   // Read next file in the list.
-  if (node_r && !ReadEntry(state, buffer, node_r, parent)) {
+  if (node_r &&
+      !ReadEntry(state, buffer, directory_offset, node_r, parent, depth + 1)) {
     return false;
   }
 
@@ -307,13 +325,9 @@ bool DiscImageDevice::ReadImage(size_t offset, void* buffer,
   if (!file_handle_->Read(offset, buffer, length, &bytes_read)) {
     return false;
   }
-  if (bytes_read != length) {
-    return false;
-  }
-#if XE_PLATFORM_ANDROID
-  file_handle_->DiscardCachedData(offset, length);
-#endif
-  return true;
+  // Keep recently streamed assets available for repeated reads. Android can
+  // reclaim clean file pages under pressure without an eviction per request.
+  return bytes_read == length;
 }
 
 }  // namespace vfs

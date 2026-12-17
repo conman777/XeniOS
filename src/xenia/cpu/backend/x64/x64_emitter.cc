@@ -38,6 +38,7 @@
 #include "xenia/cpu/processor.h"
 #include "xenia/cpu/symbol.h"
 #include "xenia/cpu/thread_state.h"
+#include "xenia/save_state_runtime.h"
 
 DEFINE_bool(debugprint_trap_log, false,
             "Log debugprint traps to the active debugger", "CPU");
@@ -71,6 +72,26 @@ namespace x64 {
 using xe::cpu::hir::HIRBuilder;
 using xe::cpu::hir::Instr;
 using namespace xe::literals;
+
+namespace {
+
+uint64_t PollSaveStateSafePoint(void* raw_context) {
+  auto* context = reinterpret_cast<ppc::PPCContext*>(raw_context);
+  auto* runtime = context->save_state_runtime;
+  const auto* requested_generation =
+      context->save_state_requested_generation;
+  if (!runtime || !requested_generation) {
+    return 0;
+  }
+  const uint64_t generation =
+      requested_generation->load(std::memory_order_acquire);
+  if (generation) {
+    runtime->Poll(context->thread_id, generation);
+  }
+  return 0;
+}
+
+}  // namespace
 
 static constexpr size_t kMaxCodeSize = 1_MiB;
 
@@ -309,6 +330,7 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
   auto block = builder->first_block();
   synchronize_stack_on_next_instruction_ = false;
   while (block) {
+    save_state_poll_emitted_for_block_ = false;
     ForgetMxcsrMode();  // at start of block, mxcsr mode is undefined
 
     // Mark block labels.
@@ -413,6 +435,19 @@ void X64Emitter::MarkSourceOffset(const Instr* i) {
   entry->hir_offset = uint32_t(i->block->ordinal << 16) | i->ordinal;
   entry->code_offset = static_cast<uint32_t>(getSize());
 
+  if (synchronize_stack_on_next_instruction_) {
+    synchronize_stack_on_next_instruction_ = false;
+    EnsureSynchronizedGuestAndHostStack();
+  }
+
+  mov(dword[GetContextReg() + offsetof(ppc::PPCContext, last_guest_pc)],
+      entry->guest_address);
+
+  if (!save_state_poll_emitted_for_block_) {
+    EmitSaveStateSafePointPoll();
+    save_state_poll_emitted_for_block_ = true;
+  }
+
   if (cvars::emit_source_annotations) {
     nop(2);
     mov(eax, entry->guest_address);
@@ -426,6 +461,31 @@ void X64Emitter::MarkSourceOffset(const Instr* i) {
     inc(qword[low_address(trace_data_->instruction_execute_counts() +
                           instruction_index * 8)]);
   }
+}
+
+void X64Emitter::EmitSaveStateSafePointPoll() {
+  // Emitted only at the first SourceOffset of an HIR basic block, after
+  // last_guest_pc and all architectural registers are synchronized.
+  // The raw load is only a hint; the C++ helper performs an acquire load and
+  // the barrier revalidates the generation while holding its mutex.
+  Xbyak::Label done;
+  mov(rax, qword[GetContextReg() +
+                 offsetof(ppc::PPCContext, save_state_requested_generation)]);
+  test(rax, rax);
+  jz(done);
+  cmp(qword[rax], 0);
+  jz(done);
+  ForgetMxcsrMode();
+  CallNativeSafe(reinterpret_cast<void*>(PollSaveStateSafePoint));
+  L(done);
+  EmitSaveStateUnwindCheck();
+}
+
+void X64Emitter::EmitSaveStateUnwindCheck() {
+  cmp(dword[GetContextReg() +
+            offsetof(ppc::PPCContext, save_state_unwind_requested)],
+      0);
+  jne(epilog_label(), CodeGenerator::T_NEAR);
 }
 
 void X64Emitter::EmitGetCurrentThreadId() {
@@ -712,6 +772,16 @@ uint64_t ResolveFunction(void* raw_context, uint64_t target_address) {
   assert_not_null(fn);
   auto x64_fn = static_cast<X64Function*>(fn);
   uint64_t addr = reinterpret_cast<uint64_t>(x64_fn->machine_code());
+  // Self-heal indirection slots wiped by UserModule::Restore ->
+  // CommitExecutableRange when EntryTable still holds STATUS_READY entries.
+  const uint32_t guest_address = static_cast<uint32_t>(target_address);
+  if (addr && guest_address == x64_fn->address()) {
+    auto* code_cache = static_cast<X64CodeCache*>(
+        thread_state->processor()->backend()->code_cache());
+    if (code_cache && code_cache->has_indirection_table()) {
+      code_cache->AddIndirection(guest_address, static_cast<uint32_t>(addr));
+    }
+  }
 
   return addr;
 }
@@ -727,6 +797,7 @@ void X64Emitter::Call(const hir::Instr* instr, GuestFunction* function) {
       mov(rcx, qword[rsp + StackLayout::GUEST_CALL_RET_ADDR]);
 
       call((void*)fn->machine_code());
+      EmitSaveStateUnwindCheck();
       synchronize_stack_on_next_instruction_ = true;
     } else {
       // tail call
@@ -782,6 +853,7 @@ void X64Emitter::Call(const hir::Instr* instr, GuestFunction* function) {
     mov(rcx, qword[rsp + StackLayout::GUEST_CALL_RET_ADDR]);
 
     call(rax);
+    EmitSaveStateUnwindCheck();
     synchronize_stack_on_next_instruction_ = true;
   }
 }
@@ -840,6 +912,7 @@ void X64Emitter::CallIndirect(const hir::Instr* instr,
     mov(rcx, qword[rsp + StackLayout::GUEST_CALL_RET_ADDR]);
 
     call(rax);
+    EmitSaveStateUnwindCheck();
     synchronize_stack_on_next_instruction_ = true;
   }
 }

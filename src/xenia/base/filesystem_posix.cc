@@ -15,6 +15,7 @@
 
 #include <assert.h>
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <ftw.h>
 #include <pwd.h>
@@ -196,7 +197,10 @@ class PosixFileHandle : public FileHandle {
   }
   bool Read(size_t file_offset, void* buffer, size_t buffer_length,
             size_t* out_bytes_read) override {
-    ssize_t out = pread(handle_, buffer, buffer_length, file_offset);
+    ssize_t out;
+    do {
+      out = pread(handle_, buffer, buffer_length, file_offset);
+    } while (out < 0 && errno == EINTR);
     if (out >= 0) {
       *out_bytes_read = out;
       return true;

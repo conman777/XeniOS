@@ -13,11 +13,9 @@
 #include <cstddef>
 #include <cstring>
 
+#include "xenia/base/math.h"
 #include "xenia/cpu/backend/a64/a64_backend.h"
 #include "xenia/cpu/backend/a64/a64_op.h"
-
-// For OPCODE_PACK/OPCODE_UNPACK
-#include "third_party/half/include/half.hpp"
 
 namespace xe {
 namespace cpu {
@@ -25,18 +23,6 @@ namespace backend {
 namespace a64 {
 
 volatile int anchor_vector = 0;
-
-template <typename Fn>
-void EmitWithVmxFpcr(A64Emitter& e, Fn&& emit_op) {
-  // Altivec vector FP runs with non-IEEE flush-to-zero and round-to-nearest.
-  e.MRS(X13, SystemReg::FPCR);
-  e.MOV(X14, X13);
-  e.BFI(X14, XZR, 22, 2);
-  e.ORR(X14, X14, uint64_t(1) << 24);
-  e.MSR(SystemReg::FPCR, X14);
-  emit_op();
-  e.MSR(SystemReg::FPCR, X13);
-}
 
 inline void EmitPreferQNaNLanesF32x4(A64Emitter& e, QReg result, QReg src1,
                                      QReg src2) {
@@ -570,420 +556,156 @@ struct VECTOR_SUB
 EMITTER_OPCODE_TABLE(OPCODE_VECTOR_SUB, VECTOR_SUB);
 
 // ============================================================================
-// OPCODE_VECTOR_SHL
-// ============================================================================
-template <typename T, std::enable_if_t<std::is_integral<T>::value, int> = 0>
-static uint8x16_t EmulateVectorShl(void*, std::byte src1[16],
-                                   std::byte src2[16]) {
-  alignas(16) T value[16 / sizeof(T)];
-  alignas(16) T shamt[16 / sizeof(T)];
-
-  // Load NEON registers into a C array.
-  vst1q_u8(reinterpret_cast<uint8_t*>(value),
-           vld1q_u8(reinterpret_cast<const uint8_t*>(src1)));
-  vst1q_u8(reinterpret_cast<uint8_t*>(shamt),
-           vld1q_u8(reinterpret_cast<const uint8_t*>(src2)));
-
-  for (size_t i = 0; i < (16 / sizeof(T)); ++i) {
-    value[i] = value[i] << (shamt[i] & ((sizeof(T) * 8) - 1));
-  }
-
-  // Store result and return it.
-  return vld1q_u8(reinterpret_cast<const uint8_t*>(value));
-}
-struct VECTOR_SHL_V128
-    : Sequence<VECTOR_SHL_V128, I<OPCODE_VECTOR_SHL, V128Op, V128Op, V128Op>> {
-  static void Emit(A64Emitter& e, const EmitArgType& i) {
-    switch (i.instr->flags) {
-      case INT8_TYPE:
-        EmitInt8(e, i);
-        break;
-      case INT16_TYPE:
-        EmitInt16(e, i);
-        break;
-      case INT32_TYPE:
-        EmitInt32(e, i);
-        break;
-      default:
-        assert_always();
-        break;
-    }
-  }
-
-  static void EmitInt8(A64Emitter& e, const EmitArgType& i) {
-    QReg src1 = i.src1.is_constant ? Q1 : i.src1.reg();
-    if (i.src1.is_constant) {
-      e.LoadConstantV(src1, i.src1.constant());
-    }
-    if (i.src2.is_constant) {
-      const auto& shamt = i.src2.constant();
-      bool all_same = true;
-      for (size_t n = 0; n < 16 - n; ++n) {
-        if (shamt.u8[n] != shamt.u8[n + 1]) {
-          all_same = false;
-          break;
-        }
-      }
-      if (all_same) {
-        // Every count is the same, so we can use SHL
-        e.SHL(i.dest.reg().B16(), src1.B16(), shamt.u8[0] & 0x7);
-        return;
-      }
-      e.ADD(e.GetNativeParam(1), SP, e.StashConstantV(1, i.src2.constant()));
-    } else {
-      e.ADD(e.GetNativeParam(1), SP, e.StashV(1, i.src2));
-    }
-    e.ADD(e.GetNativeParam(0), SP, e.StashV(0, src1));
-    e.CallNativeSafe(reinterpret_cast<void*>(EmulateVectorShl<uint8_t>));
-    e.MOV(i.dest.reg().B16(), Q0.B16());
-  }
-
-  static void EmitInt16(A64Emitter& e, const EmitArgType& i) {
-    QReg src1 = i.src1.is_constant ? Q1 : i.src1.reg();
-    if (i.src1.is_constant) {
-      e.LoadConstantV(src1, i.src1.constant());
-    }
-    if (i.src2.is_constant) {
-      const auto& shamt = i.src2.constant();
-      bool all_same = true;
-      for (size_t n = 0; n < 16 - n; ++n) {
-        if (shamt.u8[n] != shamt.u8[n + 1]) {
-          all_same = false;
-          break;
-        }
-      }
-      if (all_same) {
-        // Every count is the same, so we can use SHL
-        e.SHL(i.dest.reg().H8(), src1.H8(), shamt.u8[0] & 0xF);
-        return;
-      }
-      e.ADD(e.GetNativeParam(1), SP, e.StashConstantV(1, i.src2.constant()));
-    } else {
-      e.ADD(e.GetNativeParam(1), SP, e.StashV(1, i.src2));
-    }
-    e.ADD(e.GetNativeParam(0), SP, e.StashV(0, src1));
-    e.CallNativeSafe(reinterpret_cast<void*>(EmulateVectorShl<uint16_t>));
-    e.MOV(i.dest.reg().B16(), Q0.B16());
-  }
-
-  static void EmitInt32(A64Emitter& e, const EmitArgType& i) {
-    QReg src1 = i.src1.is_constant ? Q1 : i.src1.reg();
-    if (i.src1.is_constant) {
-      e.LoadConstantV(src1, i.src1.constant());
-    }
-    if (i.src2.is_constant) {
-      const auto& shamt = i.src2.constant();
-      bool all_same = true;
-      for (size_t n = 0; n < 16 - n; ++n) {
-        if (shamt.u8[n] != shamt.u8[n + 1]) {
-          all_same = false;
-          break;
-        }
-      }
-      if (all_same) {
-        // Every count is the same, so we can use SHL
-        e.SHL(i.dest.reg().S4(), src1.S4(), shamt.u8[0] & 0x1F);
-        return;
-      }
-      e.ADD(e.GetNativeParam(1), SP, e.StashConstantV(1, i.src2.constant()));
-    } else {
-      e.ADD(e.GetNativeParam(1), SP, e.StashV(1, i.src2));
-    }
-    e.ADD(e.GetNativeParam(0), SP, e.StashV(0, src1));
-    e.CallNativeSafe(reinterpret_cast<void*>(EmulateVectorShl<uint32_t>));
-    e.MOV(i.dest.reg().B16(), Q0.B16());
-  }
-};
-EMITTER_OPCODE_TABLE(OPCODE_VECTOR_SHL, VECTOR_SHL_V128);
-
-// ============================================================================
-// OPCODE_VECTOR_SHR
-// ============================================================================
-template <typename T, std::enable_if_t<std::is_integral<T>::value, int> = 0>
-static uint8x16_t EmulateVectorShr(void*, std::byte src1[16],
-                                   std::byte src2[16]) {
-  alignas(16) T value[16 / sizeof(T)];
-  alignas(16) T shamt[16 / sizeof(T)];
-
-  // Load NEON registers into a C array by casting to uint8_t*
-  vst1q_u8(reinterpret_cast<uint8_t*>(value),
-           vld1q_u8(reinterpret_cast<const uint8_t*>(src1)));
-  vst1q_u8(reinterpret_cast<uint8_t*>(shamt),
-           vld1q_u8(reinterpret_cast<const uint8_t*>(src2)));
-
-  for (size_t i = 0; i < (16 / sizeof(T)); ++i) {
-    value[i] = value[i] >> (shamt[i] & ((sizeof(T) * 8) - 1));
-  }
-
-  // Store result and return it by casting to uint8_t*
-  return vld1q_u8(reinterpret_cast<const uint8_t*>(value));
-}
-struct VECTOR_SHR_V128
-    : Sequence<VECTOR_SHR_V128, I<OPCODE_VECTOR_SHR, V128Op, V128Op, V128Op>> {
-  static void Emit(A64Emitter& e, const EmitArgType& i) {
-    switch (i.instr->flags) {
-      case INT8_TYPE:
-        EmitInt8(e, i);
-        break;
-      case INT16_TYPE:
-        EmitInt16(e, i);
-        break;
-      case INT32_TYPE:
-        EmitInt32(e, i);
-        break;
-      default:
-        assert_always();
-        break;
-    }
-  }
-
-  static void EmitInt8(A64Emitter& e, const EmitArgType& i) {
-    QReg src1 = i.src1.is_constant ? Q1 : i.src1.reg();
-    if (i.src1.is_constant) {
-      e.LoadConstantV(src1, i.src1.constant());
-    }
-    if (i.src2.is_constant) {
-      const auto& shamt = i.src2.constant();
-      bool all_same = true;
-      for (size_t n = 0; n < 16 - n; ++n) {
-        if (shamt.u8[n] != shamt.u8[n + 1]) {
-          all_same = false;
-          break;
-        }
-      }
-      if (all_same) {
-        // Every count is the same, so we can use USHR
-        e.USHR(i.dest.reg().B16(), src1.B16(), shamt.u8[0] & 0x7);
-        return;
-      }
-      e.ADD(e.GetNativeParam(1), SP, e.StashConstantV(1, i.src2.constant()));
-    } else {
-      e.ADD(e.GetNativeParam(1), SP, e.StashV(1, i.src2));
-    }
-    e.ADD(e.GetNativeParam(0), SP, e.StashV(0, src1));
-    e.CallNativeSafe(reinterpret_cast<void*>(EmulateVectorShr<uint8_t>));
-    e.MOV(i.dest.reg().B16(), Q0.B16());
-  }
-
-  static void EmitInt16(A64Emitter& e, const EmitArgType& i) {
-    QReg src1 = i.src1.is_constant ? Q1 : i.src1.reg();
-    if (i.src1.is_constant) {
-      e.LoadConstantV(src1, i.src1.constant());
-    }
-    if (i.src2.is_constant) {
-      const auto& shamt = i.src2.constant();
-      bool all_same = true;
-      for (size_t n = 0; n < 8 - n; ++n) {
-        if (shamt.u16[n] != shamt.u16[n + 1]) {
-          all_same = false;
-          break;
-        }
-      }
-      if (all_same) {
-        // Every count is the same, so we can use USHR
-        e.USHR(i.dest.reg().H8(), src1.H8(), shamt.u16[0] & 0xF);
-        return;
-      }
-      e.ADD(e.GetNativeParam(1), SP, e.StashConstantV(1, i.src2.constant()));
-    } else {
-      e.ADD(e.GetNativeParam(1), SP, e.StashV(1, i.src2));
-    }
-    e.ADD(e.GetNativeParam(0), SP, e.StashV(0, src1));
-    e.CallNativeSafe(reinterpret_cast<void*>(EmulateVectorShr<uint16_t>));
-    e.MOV(i.dest.reg().B16(), Q0.B16());
-  }
-
-  static void EmitInt32(A64Emitter& e, const EmitArgType& i) {
-    QReg src1 = i.src1.is_constant ? Q1 : i.src1.reg();
-    if (i.src1.is_constant) {
-      e.LoadConstantV(src1, i.src1.constant());
-    }
-    if (i.src2.is_constant) {
-      const auto& shamt = i.src2.constant();
-      bool all_same = true;
-      for (size_t n = 0; n < 4 - n; ++n) {
-        if (shamt.u32[n] != shamt.u32[n + 1]) {
-          all_same = false;
-          break;
-        }
-      }
-      if (all_same) {
-        // Every count is the same, so we can use USHR
-        e.USHR(i.dest.reg().S4(), src1.S4(), shamt.u32[0] & 0x1F);
-        return;
-      }
-      e.ADD(e.GetNativeParam(1), SP, e.StashConstantV(1, i.src2.constant()));
-    } else {
-      e.ADD(e.GetNativeParam(1), SP, e.StashV(1, i.src2));
-    }
-    e.ADD(e.GetNativeParam(0), SP, e.StashV(0, src1));
-    e.CallNativeSafe(reinterpret_cast<void*>(EmulateVectorShr<uint32_t>));
-    e.MOV(i.dest.reg().B16(), Q0.B16());
-  }
-};
-EMITTER_OPCODE_TABLE(OPCODE_VECTOR_SHR, VECTOR_SHR_V128);
-
-// ============================================================================
-// OPCODE_VECTOR_SHA
-// ============================================================================
-struct VECTOR_SHA_V128
-    : Sequence<VECTOR_SHA_V128, I<OPCODE_VECTOR_SHA, V128Op, V128Op, V128Op>> {
-  static void Emit(A64Emitter& e, const EmitArgType& i) {
-    switch (i.instr->flags) {
-      case INT8_TYPE:
-        EmitInt8(e, i);
-        break;
-      case INT16_TYPE:
-        EmitInt16(e, i);
-        break;
-      case INT32_TYPE:
-        EmitInt32(e, i);
-        break;
-      default:
-        assert_always();
-        break;
-    }
-  }
-
-  static void EmitInt8(A64Emitter& e, const EmitArgType& i) {
-    QReg src1 = i.src1.is_constant ? Q1 : i.src1.reg();
-    if (i.src1.is_constant) {
-      e.LoadConstantV(src1, i.src1.constant());
-    }
-    if (i.src2.is_constant) {
-      const auto& shamt = i.src2.constant();
-      bool all_same = true;
-      for (size_t n = 0; n < 16 - n; ++n) {
-        if (shamt.u8[n] != shamt.u8[n + 1]) {
-          all_same = false;
-          break;
-        }
-      }
-      if (all_same) {
-        // Every count is the same, so we can use SSHR
-        e.SSHR(i.dest.reg().B16(), src1.B16(), shamt.u8[0] & 0x7);
-        return;
-      }
-      e.ADD(e.GetNativeParam(1), SP, e.StashConstantV(1, i.src2.constant()));
-    } else {
-      e.ADD(e.GetNativeParam(1), SP, e.StashV(1, i.src2));
-    }
-    e.ADD(e.GetNativeParam(0), SP, e.StashV(0, src1));
-    e.CallNativeSafe(reinterpret_cast<void*>(EmulateVectorShr<int8_t>));
-    e.MOV(i.dest.reg().B16(), Q0.B16());
-  }
-
-  static void EmitInt16(A64Emitter& e, const EmitArgType& i) {
-    QReg src1 = i.src1.is_constant ? Q1 : i.src1.reg();
-    if (i.src1.is_constant) {
-      e.LoadConstantV(src1, i.src1.constant());
-    }
-    if (i.src2.is_constant) {
-      const auto& shamt = i.src2.constant();
-      bool all_same = true;
-      for (size_t n = 0; n < 8 - n; ++n) {
-        if (shamt.u16[n] != shamt.u16[n + 1]) {
-          all_same = false;
-          break;
-        }
-      }
-      if (all_same) {
-        // Every count is the same, so we can use SSHR
-        e.SSHR(i.dest.reg().H8(), src1.H8(), shamt.u16[0] & 0xF);
-        return;
-      }
-      e.ADD(e.GetNativeParam(1), SP, e.StashConstantV(1, i.src2.constant()));
-    } else {
-      e.ADD(e.GetNativeParam(1), SP, e.StashV(1, i.src2));
-    }
-    e.ADD(e.GetNativeParam(0), SP, e.StashV(0, src1));
-    e.CallNativeSafe(reinterpret_cast<void*>(EmulateVectorShr<int16_t>));
-    e.MOV(i.dest.reg().B16(), Q0.B16());
-  }
-
-  static void EmitInt32(A64Emitter& e, const EmitArgType& i) {
-    QReg src1 = i.src1.is_constant ? Q1 : i.src1.reg();
-    if (i.src1.is_constant) {
-      e.LoadConstantV(src1, i.src1.constant());
-    }
-    if (i.src2.is_constant) {
-      const auto& shamt = i.src2.constant();
-      bool all_same = true;
-      for (size_t n = 0; n < 4 - n; ++n) {
-        if (shamt.u32[n] != shamt.u32[n + 1]) {
-          all_same = false;
-          break;
-        }
-      }
-      if (all_same) {
-        // Every count is the same, so we can use SSHR
-        e.SSHR(i.dest.reg().S4(), src1.S4(), shamt.u32[0] & 0x1F);
-        return;
-      }
-      e.ADD(e.GetNativeParam(1), SP, e.StashConstantV(1, i.src2.constant()));
-    } else {
-      e.ADD(e.GetNativeParam(1), SP, e.StashV(1, i.src2));
-    }
-    e.ADD(e.GetNativeParam(0), SP, e.StashV(0, src1));
-    e.CallNativeSafe(reinterpret_cast<void*>(EmulateVectorShr<int32_t>));
-    e.MOV(i.dest.reg().B16(), Q0.B16());
-  }
-};
-EMITTER_OPCODE_TABLE(OPCODE_VECTOR_SHA, VECTOR_SHA_V128);
-
-// ============================================================================
+// OPCODE_VECTOR_SHL, OPCODE_VECTOR_SHR, OPCODE_VECTOR_SHA,
 // OPCODE_VECTOR_ROTATE_LEFT
 // ============================================================================
-template <typename T, std::enable_if_t<std::is_integral<T>::value, int> = 0>
-static uint8x16_t EmulateVectorRotateLeft(void*, std::byte src1[16],
-                                          std::byte src2[16]) {
-  alignas(16) T value[16 / sizeof(T)];
-  alignas(16) T shamt[16 / sizeof(T)];
+template <typename T>
+static auto ShiftLanes(QReg reg) {
+  if constexpr (sizeof(T) == 1) {
+    return reg.B16();
+  } else if constexpr (sizeof(T) == 2) {
+    return reg.H8();
+  } else {
+    return reg.S4();
+  }
+}
 
-  // Load NEON registers into a C array by casting to uint8_t*
-  vst1q_u8(reinterpret_cast<uint8_t*>(value),
-           vld1q_u8(reinterpret_cast<const uint8_t*>(src1)));
-  vst1q_u8(reinterpret_cast<uint8_t*>(shamt),
-           vld1q_u8(reinterpret_cast<const uint8_t*>(src2)));
-
-  for (size_t i = 0; i < (16 / sizeof(T)); ++i) {
-    value[i] = xe::rotate_left<T>(value[i], shamt[i] & ((sizeof(T) * 8) - 1));
+template <auto Op, typename T, typename Args>
+static void EmitVectorShift(A64Emitter& e, const Args& i) {
+  constexpr unsigned kWidth = sizeof(T) * 8;
+  const QReg src = i.src1.is_constant ? Q1 : i.src1.reg();
+  if (i.src1.is_constant) {
+    e.LoadConstantV(src, i.src1.constant());
+  }
+  const auto data = ShiftLanes<T>(src);
+  const auto dest = ShiftLanes<T>(i.dest.reg());
+  const auto counts = ShiftLanes<T>(Q0);
+  if (i.src2.is_constant) {
+    T amounts[16 / sizeof(T)];
+    const vec128_t original = i.src2.constant();
+    std::memcpy(amounts, &original, sizeof(amounts));
+    bool uniform = true;
+    for (T& amount : amounts) {
+      amount &= kWidth - 1;
+      uniform &= amount == amounts[0];
+    }
+    if (uniform) {
+      const unsigned shift = amounts[0];
+      if (!shift) {
+        // Right shifts by immediate zero aren't encodable.
+        e.MOV(i.dest.reg().B16(), src.B16());
+      } else if constexpr (Op == OPCODE_VECTOR_SHL) {
+        e.SHL(dest, data, shift);
+      } else if constexpr (Op == OPCODE_VECTOR_SHR) {
+        e.USHR(dest, data, shift);
+      } else if constexpr (Op == OPCODE_VECTOR_SHA) {
+        e.SSHR(dest, data, shift);
+      } else {
+        e.SHL(counts, data, shift);
+        e.USHR(dest, data, kWidth - shift);
+        e.ORR(i.dest.reg().B16(), i.dest.reg().B16(), Q0.B16());
+      }
+      return;
+    }
+    vec128_t masked;
+    std::memcpy(&masked, amounts, sizeof(masked));
+    e.LoadConstantV(Q0, masked);
+  } else {
+    e.MOVI(counts, kWidth - 1);
+    e.AND(Q0.B16(), i.src2.reg().B16(), Q0.B16());
   }
 
-  // Store result and return it by casting to uint8_t*
-  return vld1q_u8(reinterpret_cast<const uint8_t*>(value));
-}
-struct VECTOR_ROTATE_LEFT_V128
-    : Sequence<VECTOR_ROTATE_LEFT_V128,
-               I<OPCODE_VECTOR_ROTATE_LEFT, V128Op, V128Op, V128Op>> {
-  static void Emit(A64Emitter& e, const EmitArgType& i) {
-    if (i.src2.is_constant) {
-      e.ADD(e.GetNativeParam(1), SP, e.StashConstantV(1, i.src2.constant()));
+  // NEON's variable shifts use signed counts. For a rotation, combine
+  // left n with logical right (width - n), which contributes zero at n=0.
+  if constexpr (Op == OPCODE_VECTOR_ROTATE_LEFT) {
+    e.USHL(ShiftLanes<T>(Q2), data, counts);
+    e.MOVI(ShiftLanes<T>(Q3), kWidth);
+    e.SUB(counts, counts, ShiftLanes<T>(Q3));
+    e.USHL(dest, data, counts);
+    e.ORR(i.dest.reg().B16(), i.dest.reg().B16(), Q2.B16());
+  } else if constexpr (Op == OPCODE_VECTOR_SHL) {
+    e.USHL(dest, data, counts);
+  } else {
+    e.NEG(counts, counts);
+    if constexpr (Op == OPCODE_VECTOR_SHA) {
+      e.SSHL(dest, data, counts);
     } else {
-      e.ADD(e.GetNativeParam(1), SP, e.StashV(1, i.src2));
+      e.USHL(dest, data, counts);
     }
-    e.ADD(e.GetNativeParam(0), SP, e.StashV(0, i.src1));
+  }
+}
+
+// vsl/vsr shift across byte boundaries. For each destination byte the
+// incoming carry uses that byte's count, including non-uniform counts.
+template <bool Left, typename Args>
+static void EmitVectorBitShift(A64Emitter& e, const Args& i) {
+  QReg data = i.src1.is_constant ? Q0 : i.src1.reg();
+  if (i.src1.is_constant) {
+    e.LoadConstantV(data, i.src1.constant());
+  }
+  if (i.src2.is_constant) {
+    vec128_t counts = i.src2.constant();
+    for (auto& count : counts.u8) {
+      count &= 7;
+    }
+    e.LoadConstantV(Q1, counts);
+  } else {
+    e.MOVI(Q1.B16(), 7);
+    e.AND(Q1.B16(), i.src2.reg().B16(), Q1.B16());
+  }
+  // Move the neighboring guest byte into each lane. The byte order within
+  // a word is reversed on the host.
+  e.REV32(Q2.B16(), data.B16());
+  e.MOVI(Q3.B16(), 0);
+  if constexpr (Left) {
+    e.EXT(Q2.B16(), Q2.B16(), Q3.B16(), 1);
+  } else {
+    e.EXT(Q2.B16(), Q3.B16(), Q2.B16(), 15);
+    e.NEG(Q1.B16(), Q1.B16());
+  }
+  e.REV32(Q2.B16(), Q2.B16());
+  e.MOVI(Q3.B16(), 8);
+  e.USHL(Q4.B16(), data.B16(), Q1.B16());
+  if constexpr (Left) {
+    e.SUB(Q1.B16(), Q1.B16(), Q3.B16());
+  } else {
+    e.ADD(Q1.B16(), Q1.B16(), Q3.B16());
+  }
+  e.USHL(Q2.B16(), Q2.B16(), Q1.B16());
+  e.ORR(i.dest.reg().B16(), Q4.B16(), Q2.B16());
+}
+
+template <auto Op>
+struct VectorShift : Sequence<VectorShift<Op>, I<Op, V128Op, V128Op, V128Op>> {
+  static void Emit(A64Emitter& e, const I<Op, V128Op, V128Op, V128Op>& i) {
     switch (i.instr->flags) {
+      case VEC128_TYPE:
+        if constexpr (Op == OPCODE_VECTOR_SHL || Op == OPCODE_VECTOR_SHR) {
+          EmitVectorBitShift<Op == OPCODE_VECTOR_SHL>(e, i);
+        } else {
+          assert_always();
+        }
+        break;
       case INT8_TYPE:
-        e.CallNativeSafe(
-            reinterpret_cast<void*>(EmulateVectorRotateLeft<uint8_t>));
+        EmitVectorShift<Op, uint8_t>(e, i);
         break;
       case INT16_TYPE:
-        e.CallNativeSafe(
-            reinterpret_cast<void*>(EmulateVectorRotateLeft<uint16_t>));
+        EmitVectorShift<Op, uint16_t>(e, i);
         break;
       case INT32_TYPE:
-        e.CallNativeSafe(
-            reinterpret_cast<void*>(EmulateVectorRotateLeft<uint32_t>));
+        EmitVectorShift<Op, uint32_t>(e, i);
         break;
       default:
         assert_always();
         break;
     }
-    e.MOV(i.dest.reg().B16(), Q0.B16());
   }
 };
-EMITTER_OPCODE_TABLE(OPCODE_VECTOR_ROTATE_LEFT, VECTOR_ROTATE_LEFT_V128);
+EMITTER_OPCODE_TABLE(OPCODE_VECTOR_SHL, VectorShift<OPCODE_VECTOR_SHL>);
+EMITTER_OPCODE_TABLE(OPCODE_VECTOR_SHR, VectorShift<OPCODE_VECTOR_SHR>);
+EMITTER_OPCODE_TABLE(OPCODE_VECTOR_SHA, VectorShift<OPCODE_VECTOR_SHA>);
+EMITTER_OPCODE_TABLE(OPCODE_VECTOR_ROTATE_LEFT,
+                     VectorShift<OPCODE_VECTOR_ROTATE_LEFT>);
 
 // ============================================================================
 // OPCODE_VECTOR_AVERAGE
@@ -1440,10 +1162,10 @@ struct PACK : Sequence<PACK, I<OPCODE_PACK, V128Op, V128Op, V128Op>> {
         EmitD3DCOLOR(e, i);
         break;
       case PACK_TYPE_FLOAT16_2:
-        EmitFLOAT16_2(e, i);
+        EmitFLOAT16<2>(e, i);
         break;
       case PACK_TYPE_FLOAT16_4:
-        EmitFLOAT16_4(e, i);
+        EmitFLOAT16<4>(e, i);
         break;
       case PACK_TYPE_SHORT_2:
         EmitSHORT_2(e, i);
@@ -1498,140 +1220,50 @@ struct PACK : Sequence<PACK, I<OPCODE_PACK, V128Op, V128Op, V128Op>> {
     e.LDR(Q0, VConstData, e.GetVConstOffset(VPackD3DCOLOR));
     e.TBL(i.dest.reg().B16(), List{i.dest.reg().B16()}, Q0.B16());
   }
-  static uint8x16_t EmulateFLOAT16_2(void*, std::byte src1[16]) {
-    alignas(16) float a[4];
-    alignas(16) uint16_t b[8];
-
-    // Load NEON registers into a C array by casting to uint8_t*
-    vst1q_u8(reinterpret_cast<uint8_t*>(a),
-             vld1q_u8(reinterpret_cast<const uint8_t*>(src1)));
-    std::memset(b, 0, sizeof(b));
-
-    for (int i = 0; i < 2; i++) {
-      float x = a[i];
-      uint16_t h;
-
-      // Xbox 360 saturation behavior
-      if (x >= 65504.0f) {
-        h = 0x7FFF;  // Positive saturation sentinel
-      } else if (x <= -65504.0f) {
-        h = 0xFFFF;  // Negative saturation sentinel
-      } else {
-        h = half_float::detail::float2half<std::round_toward_zero>(x);
+  template <unsigned Count>
+  static void EmitFLOAT16(A64Emitter& e, const EmitArgType& i) {
+    if (i.src1.is_constant) {
+      const vec128_t src = i.src1.constant();
+      vec128_t packed{};
+      for (unsigned n = 0; n < Count; ++n) {
+        packed.u16[VEC128_W(8 - Count + n)] =
+            float_to_xenos_half(src.f32[n], false, Count == 4);
       }
-
-      b[7 - i] = h;
-    }
-
-    // Store the uint16_t array into a uint8x16_t NEON register
-    return vld1q_u8(reinterpret_cast<const uint8_t*>(b));
-  }
-  static void EmitFLOAT16_2(A64Emitter& e, const EmitArgType& i) {
-    assert_true(i.src2.value->IsConstantZero());
-    // http://blogs.msdn.com/b/chuckw/archive/2012/09/11/directxmath-f16c-and-fma.aspx
-    // dest = [(src1.x | src1.y), 0, 0, 0]
-
-    if (e.IsFeatureEnabled(kA64EmitF16C)) {
-      const QReg src1 = i.src1.is_constant ? Q0 : i.src1;
-      if (i.src1.is_constant) {
-        e.LoadConstantV(src1, i.src1.constant());
-      }
-
-      // Perform IEEE conversion first
-      e.FCVTN(i.dest.reg().toD().H4(), src1.S4());
-
-      // Xbox 360 rule: infinity values should be replaced with 0x7FFF/0xFFFF
-      // After FCVTN, +inf becomes 0x7C00, -inf becomes 0xFC00
-      // We need to detect these and replace them
-
-      // Create masks for infinity detection
-      QReg abs_mask = Q1;
-      QReg inf_pattern = Q2;
-      QReg is_inf = Q3;
-      QReg sign_mask = Q4;
-      QReg sentinel = Q5;
-
-      // Get absolute value of halfwords (clear sign bit)
-      e.MOVI(abs_mask.B16(), 0xFF);             // 0xFFFF
-      e.USHR(abs_mask.H8(), abs_mask.H8(), 1);  // 0x7FFF
-      e.AND(is_inf.toD().B8(), i.dest.reg().toD().B8(), abs_mask.toD().B8());
-
-      // Check if abs value == 0x7C00 (infinity)
-      e.MOVI(inf_pattern.H8(), 0x7C, oaknut::LslSymbol{}, 8);  // 0x7C00
-      e.CMEQ(is_inf.toD().H4(), is_inf.toD().H4(), inf_pattern.toD().H4());
-
-      // Get sign bits
-      e.MOVI(sign_mask.H8(), 0x80, oaknut::LslSymbol{}, 8);  // 0x8000
-      e.AND(sign_mask.toD().B8(), i.dest.reg().toD().B8(),
-            sign_mask.toD().B8());
-
-      // Create sentinel value: sign | 0x7FFF
-      e.MOVI(sentinel.B16(), 0xFF);             // 0xFFFF
-      e.USHR(sentinel.H8(), sentinel.H8(), 1);  // 0x7FFF
-      e.ORR(sentinel.toD().B8(), sentinel.toD().B8(), sign_mask.toD().B8());
-
-      // Apply replacement where infinity was detected
-      // Use BSL to replace infinities with sentinels
-      // BSL: result = (mask & src1) | (~mask & src2)
-      // We want: where is_inf is true, use sentinel; else use original
-      e.BSL(is_inf.toD().B8(), sentinel.toD().B8(), i.dest.reg().toD().B8());
-      e.MOV(i.dest.reg().toD().B8(), is_inf.toD().B8());
-
-      // Keep existing layout adjustments
-      e.MOVI(Q0.B16(), 0);
-      e.EXT(i.dest.reg().B16(), Q0.B16(), i.dest.reg().B16(), 4);
-      e.REV32(i.dest.reg().H8(), i.dest.reg().H8());
+      e.LoadConstantV(i.dest.reg(), packed);
       return;
     }
 
-    if (i.src1.is_constant) {
-      e.ADD(e.GetNativeParam(0), SP, e.StashConstantV(0, i.src1.constant()));
-    } else {
-      e.ADD(e.GetNativeParam(0), SP, e.StashV(0, i.src1));
-    }
-    e.CallNativeSafe(reinterpret_cast<void*>(EmulateFLOAT16_2));
-    e.MOV(i.dest.reg().B16(), Q0.B16());
-  }
-  static uint8x16_t EmulateFLOAT16_4(void*, std::byte src1[16]) {
-    alignas(16) float a[4];
-    alignas(16) uint16_t b[8];
+    // Match float_to_xenos_half with integer operations. Exponent 31 is
+    // finite, so IEEE half conversion would lose the top of the Xenos range.
+    const QReg src = i.src1.reg();
+    e.SHL(Q0.S4(), src.S4(), 1);
+    e.USHR(Q0.S4(), Q0.S4(), 1);
+    e.LoadConstantV(Q1, vec128i(0x47FFE000));
+    e.UMIN(Q0.S4(), Q0.S4(), Q1.S4());
+    e.LoadConstantV(Q1, vec128i(0x38800000));
+    e.CMHS(Q1.S4(), Q0.S4(), Q1.S4());
+    e.MOVI(Q2.S4(), 0x38, oaknut::LslSymbol{}, 24);
+    e.SUB(Q0.S4(), Q0.S4(), Q2.S4());
+    e.AND(Q0.B16(), Q0.B16(), Q1.B16());
 
-    // Load NEON registers into a C array by casting to uint8_t*
-    vst1q_u8(reinterpret_cast<uint8_t*>(a),
-             vld1q_u8(reinterpret_cast<const uint8_t*>(src1)));
-    std::memset(b, 0, sizeof(b));
-
-    for (int i = 0; i < 4; i++) {
-      b[7 - (i ^ 2)] =
-          half_float::detail::float2half<std::round_toward_zero>(a[i]);
-    }
-
-    // Store the uint16_t array into a uint8x16_t NEON register
-    return vld1q_u8(reinterpret_cast<const uint8_t*>(b));
-  }
-  static void EmitFLOAT16_4(A64Emitter& e, const EmitArgType& i) {
-    assert_true(i.src2.value->IsConstantZero());
-    // http://blogs.msdn.com/b/chuckw/archive/2012/09/11/directxmath-f16c-and-fma.aspx
-    // dest = [(src1.z | src1.w), (src1.x | src1.y), 0, 0]
-
-    if (e.IsFeatureEnabled(kA64EmitF16C)) {
-      const QReg src1 = i.src1.is_constant ? Q0 : i.src1;
-      if (i.src1.is_constant) {
-        e.LoadConstantV(src1, i.src1.constant());
-      }
-      e.FCVTN(i.dest.reg().toD().H4(), src1.S4());
-      e.EXT(i.dest.reg().B16(), i.dest.reg().B16(), i.dest.reg().B16(), 8);
-      e.REV32(i.dest.reg().H8(), i.dest.reg().H8());
-      return;
+    if constexpr (Count == 4) {
+      // Round ties to even for FLOAT16_4. FLOAT16_2 truncates.
+      e.USHR(Q1.S4(), Q0.S4(), 13);
+      e.MOVI(Q2.S4(), 1);
+      e.AND(Q1.B16(), Q1.B16(), Q2.B16());
+      e.ADD(Q0.S4(), Q0.S4(), Q1.S4());
+      e.MOVI(Q2.S4(), 0x0F, oaknut::MslSymbol{}, 8);
+      e.ADD(Q0.S4(), Q0.S4(), Q2.S4());
     }
 
-    if (i.src1.is_constant) {
-      e.ADD(e.GetNativeParam(0), SP, e.StashConstantV(0, i.src1.constant()));
-    } else {
-      e.ADD(e.GetNativeParam(0), SP, e.StashV(0, i.src1));
-    }
-    e.CallNativeSafe(reinterpret_cast<void*>(EmulateFLOAT16_4));
-    e.MOV(i.dest.reg().B16(), Q0.B16());
+    // Retain the sign even when flushing subnormals to zero.
+    e.USHR(Q1.S4(), src.S4(), 31);
+    e.SHL(Q1.S4(), Q1.S4(), 15);
+    e.USRA(Q1.S4(), Q0.S4(), 13);
+    e.XTN(Q1.toD().H4(), Q1.S4());
+    e.REV32(Q1.H8(), Q1.H8());
+    e.MOVI(Q0.B16(), 0);
+    e.EXT(i.dest.reg().B16(), Q0.B16(), Q1.B16(), Count * 2);
   }
   static void EmitSHORT_2(A64Emitter& e, const EmitArgType& i) {
     assert_true(i.src2.value->IsConstantZero());
@@ -2019,10 +1651,10 @@ struct UNPACK : Sequence<UNPACK, I<OPCODE_UNPACK, V128Op, V128Op>> {
         EmitD3DCOLOR(e, i);
         break;
       case PACK_TYPE_FLOAT16_2:
-        EmitFLOAT16_2(e, i);
+        EmitFLOAT16<2>(e, i);
         break;
       case PACK_TYPE_FLOAT16_4:
-        EmitFLOAT16_4(e, i);
+        EmitFLOAT16<4>(e, i);
         break;
       case PACK_TYPE_SHORT_2:
         EmitSHORT_2(e, i);
@@ -2075,170 +1707,41 @@ struct UNPACK : Sequence<UNPACK, I<OPCODE_UNPACK, V128Op, V128Op>> {
     e.EOR(i.dest.reg().B16(), i.dest.reg().B16(), Q1.B16());
     // To convert to 0 to 1, games multiply by 0x47008081 and add 0xC7008081.
   }
-  static uint8x16_t EmulateFLOAT16_2(void*, std::byte src1[16]) {
-    alignas(16) uint16_t a[4];
-    alignas(16) float b[8];
-
-    // Load NEON registers into a C array by casting to uint8_t*
-    vst1q_u8(reinterpret_cast<uint8_t*>(a),
-             vld1q_u8(reinterpret_cast<const uint8_t*>(src1)));
-    std::memset(b, 0, sizeof(b));
-
-    for (int i = 0; i < 2; i++) {
-      uint16_t h = a[VEC128_W(6 + i)];
-
-      // Xbox 360 sentinel value handling
-      if (h == 0x7FFF) {
-        b[i] = 131008.0f;  // Special positive sentinel (0x47FFE000)
-      } else if (h == 0xFFFF) {
-        b[i] = -131008.0f;  // Special negative sentinel (0xC7FFE000)
-      } else {
-        b[i] = half_float::detail::half2float<float>(h);
+  template <unsigned Count>
+  static void EmitFLOAT16(A64Emitter& e, const EmitArgType& i) {
+    if (i.src1.is_constant) {
+      const vec128_t src = i.src1.constant();
+      vec128_t result = vec128f(0, 0, 0, 1);
+      for (unsigned n = 0; n < Count; ++n) {
+        result.f32[n] = xenos_half_to_float(src.u16[VEC128_W(8 - Count + n)]);
       }
-    }
-
-    // Constants, or something
-    b[2] = 0.f;
-    b[3] = 1.f;
-
-    // Store the float array into a uint8x16_t NEON register
-    return vld1q_u8(reinterpret_cast<const uint8_t*>(b));
-  }
-  static void EmitFLOAT16_2(A64Emitter& e, const EmitArgType& i) {
-    // 1 bit sign, 5 bit exponent, 10 bit mantissa
-    // D3D10 half float format
-
-    if (e.IsFeatureEnabled(kA64EmitF16C)) {
-      // Load source properly
-      const QReg src = i.src1.is_constant ? Q0 : i.src1;
-      if (i.src1.is_constant) {
-        e.LoadConstantV(src, i.src1.constant());
-      }
-
-      // 1) Put src bytes [12..15] into bytes [0..3] of a temp
-      // EXT(..., #12) copies exactly those 4 bytes; the rest are zero
-      QReg halves = Q1;
-      e.EOR(Q0.B16(), Q0.B16(), Q0.B16());  // Q0 = 0
-      e.EXT(halves.B16(), src.B16(), Q0.B16(),
-            12);  // halves[0..3] = src[12..15]
-
-      // Keep copy for sentinel detection (before conversion)
-      QReg halves_copy = Q2;
-      e.MOV(halves_copy.B16(), halves.B16());
-
-      // 2) Convert low 4 halfwords -> 4 floats. FCVTL reads H0..H3 (low 64
-      // bits) After the EXT, H0 = low halfword of element 3, H1 = high
-      // halfword, H2 = H3 = 0
-      e.FCVTL(i.dest.reg().S4(), halves.toD().H4());
-
-      // Note: We do NOT swap the order - the natural order from EXT is correct
-
-      // 3) Xbox 360 rule: 0x7FFF → +131008.0f, 0xFFFF → -131008.0f
-
-      // Create sentinel patterns for halfword comparison
-      QReg h_7FFF = Q3;
-      QReg h_FFFF = Q4;
-
-      // Create 0xFFFF - all bytes 0xFF
-      e.MOVI(h_FFFF.B16(), 0xFF);  // All bytes 0xFF = 0xFFFF per halfword
-      // Create 0x7FFF by shifting 0xFFFF right by 1
-      e.USHR(h_7FFF.H8(), h_FFFF.H8(), 1);  // 0xFFFF >> 1 = 0x7FFF
-
-      // Compare only the low 64 bits (H0-H3) with sentinels
-      // After EXT, only H0 and H1 have data, H2 and H3 are zero
-      QReg mask_7FFF_H = Q5;
-      QReg mask_FFFF_H = Q6;
-      // Initialize masks to zero first
-      e.EOR(mask_7FFF_H.B16(), mask_7FFF_H.B16(), mask_7FFF_H.B16());
-      e.EOR(mask_FFFF_H.B16(), mask_FFFF_H.B16(), mask_FFFF_H.B16());
-      // Compare only the low 64 bits
-      e.CMEQ(mask_7FFF_H.toD().H4(), halves_copy.toD().H4(), h_7FFF.toD().H4());
-      e.CMEQ(mask_FFFF_H.toD().H4(), halves_copy.toD().H4(), h_FFFF.toD().H4());
-
-      // Widen halfword masks to word masks for blending with float32 values
-      // Use high-numbered registers to avoid any aliasing
-      QReg mask_7FFF_S = Q13;
-      QReg mask_FFFF_S = Q14;
-      e.SXTL(mask_7FFF_S.S4(), mask_7FFF_H.toD().H4());
-      e.SXTL(mask_FFFF_S.S4(), mask_FFFF_H.toD().H4());
-
-      // Prepare replacement values: ±131008.0f (broadcast to all lanes)
-      QReg f_pos_131008 = Q9;
-      QReg f_neg_131008 = Q10;
-      // Load immediate into S[0] then duplicate
-      e.MOV(W0, 0x47FFE000);
-      e.MOV(f_pos_131008.Selem()[0], W0);
-      e.DUP(f_pos_131008.S4(), f_pos_131008.Selem()[0]);  // +131008.0f
-
-      e.MOV(W0, 0xC7FFE000);
-      e.MOV(f_neg_131008.Selem()[0], W0);
-      e.DUP(f_neg_131008.S4(), f_neg_131008.Selem()[0]);  // -131008.0f
-
-      // 5) Blend using BIT which has clearer semantics
-      // BIT Vd, Vn, Vm => Vd = (Vn & Vm) | (Vd & ~Vm)
-      // When mask==0: result = (replacement & 0) | (original & 0xFFFF) =
-      // original When mask==0xFFFF: result = (replacement & 0xFFFF) | (original
-      // & 0) = replacement This is what we want!
-
-      // Apply sentinel replacements using BIT
-      // BIT Vd, Vn, Vm => Vd = (Vn & Vm) | (Vd & ~Vm)
-      // When mask is 0: keep original, when mask is 0xFFFFFFFF: use replacement
-      e.BIT(i.dest.reg().B16(), f_pos_131008.B16(), mask_7FFF_S.B16());
-      e.BIT(i.dest.reg().B16(), f_neg_131008.B16(), mask_FFFF_S.B16());
-
-      // 6) Swap S0 and S1 to match Xbox 360 halfword read order
-      // The software reads halfword 7 first, then 6, but EXT gives us 6 then 7
-      e.REV64(i.dest.reg().S4(), i.dest.reg().S4());
-
-      // Write 1.0 to element 3
-      e.FMOV(S0, oaknut::FImm8(0, 7, 0));
-      e.MOV(i.dest.reg().Selem()[3], Q0.Selem()[0]);
+      e.LoadConstantV(i.dest.reg(), result);
       return;
     }
 
-    if (i.src1.is_constant) {
-      e.ADD(e.GetNativeParam(0), SP, e.StashConstantV(0, i.src1.constant()));
+    // The packed high half holds two pairs of guest-ordered halfwords.
+    e.REV32(Q0.H8(), i.src1.reg().H8());
+    e.USHLL2(Q0.S4(), Q0.H8(), 0);
+    e.SHL(Q1.S4(), Q0.S4(), 16);
+    e.MOVI(Q2.S4(), 0x80, oaknut::LslSymbol{}, 24);
+    e.AND(Q1.B16(), Q1.B16(), Q2.B16());
+
+    // Remove the sign, rebias all exponents including 31, and flush
+    // exponent-zero lanes before restoring the sign.
+    e.SHL(Q0.S4(), Q0.S4(), 17);
+    e.USHR(Q0.S4(), Q0.S4(), 4);
+    e.MOVI(Q2.S4(), 0x38, oaknut::LslSymbol{}, 24);
+    e.ADD(Q0.S4(), Q0.S4(), Q2.S4());
+    e.LoadConstantV(Q2, vec128i(0x38800000));
+    e.CMHS(Q2.S4(), Q0.S4(), Q2.S4());
+    e.AND(Q0.B16(), Q0.B16(), Q2.B16());
+    if constexpr (Count == 4) {
+      e.ORR(i.dest.reg().B16(), Q0.B16(), Q1.B16());
     } else {
-      e.ADD(e.GetNativeParam(0), SP, e.StashV(0, i.src1));
+      e.ORR(Q0.B16(), Q0.B16(), Q1.B16());
+      e.LoadConstantV(Q1, vec128f(0, 1, 0, 0));
+      e.EXT(i.dest.reg().B16(), Q0.B16(), Q1.B16(), 8);
     }
-    e.CallNativeSafe(reinterpret_cast<void*>(EmulateFLOAT16_2));
-    e.MOV(i.dest.reg().B16(), Q0.B16());
-  }
-  static uint8x16_t EmulateFLOAT16_4(void*, std::byte src1[16]) {
-    alignas(16) uint16_t a[4];
-    alignas(16) float b[8];
-
-    // Load NEON registers into a C array by casting to uint8_t*
-    vst1q_u8(reinterpret_cast<uint8_t*>(a),
-             vld1q_u8(reinterpret_cast<const uint8_t*>(src1)));
-
-    for (int i = 0; i < 4; i++) {
-      b[i] = half_float::detail::half2float<float>(a[VEC128_W(4 + i)]);
-    }
-
-    // Store the float array into a uint8x16_t NEON register
-    return vld1q_u8(reinterpret_cast<const uint8_t*>(b));
-  }
-  static void EmitFLOAT16_4(A64Emitter& e, const EmitArgType& i) {
-    // src = [(dest.x | dest.y), (dest.z | dest.w), 0, 0]
-    if (e.IsFeatureEnabled(kA64EmitF16C)) {
-      const QReg src1 = i.src1.is_constant ? Q0 : i.src1;
-      if (i.src1.is_constant) {
-        e.LoadConstantV(src1, i.src1.constant());
-      }
-      e.EXT(i.dest.reg().B16(), i.dest.reg().B16(), i.src1.reg().B16(), 8);
-      e.REV32(i.dest.reg().H8(), i.dest.reg().H8());
-      e.FCVTL(i.dest.reg().S4(), i.dest.reg().toD().H4());
-      return;
-    }
-
-    if (i.src1.is_constant) {
-      e.ADD(e.GetNativeParam(0), SP, e.StashConstantV(0, i.src1.constant()));
-    } else {
-      e.ADD(e.GetNativeParam(0), SP, e.StashV(0, i.src1));
-    }
-    e.CallNativeSafe(reinterpret_cast<void*>(EmulateFLOAT16_4));
-    e.MOV(i.dest.reg().B16(), Q0.B16());
   }
   static void EmitSHORT_2(A64Emitter& e, const EmitArgType& i) {
     // (VD.x) = 3.0 + (VB.x>>16)*2^-22

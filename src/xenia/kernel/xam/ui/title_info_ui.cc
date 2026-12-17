@@ -10,7 +10,7 @@
 #include "xenia/kernel/xam/ui/title_info_ui.h"
 #include "xenia/kernel/xam/ui/game_achievements_ui.h"
 
-#include "xenia/app/emulator_window.h"
+#include "xenia/emulator.h"
 #include "xenia/base/system.h"
 
 namespace xe {

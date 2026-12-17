@@ -92,6 +92,11 @@ class TraceReader {
   TraceReader() = default;
   virtual ~TraceReader() = default;
 
+#if XE_PLATFORM_ANDROID
+  // Choose the same title-specific renderer as the app before GPU setup.
+  static void PrepareAndroidTitle(std::string_view path);
+#endif
+
   const TraceHeader* header() const {
     return reinterpret_cast<const TraceHeader*>(trace_data_);
   }

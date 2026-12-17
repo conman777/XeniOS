@@ -1,6 +1,24 @@
 <resources>
     <string name="app_name">Xenia</string>
-    <string name="activity_label_emulator">Play Detected Game</string>
+    <string name="activity_label_emulator">Play selected game</string>
+    <string name="launcher_choose_game">Choose installed game</string>
+    <string name="launcher_frame_limit">Frame limit · %1$s</string>
+    <string name="launcher_limit_dialog">Frame limit for this game</string>
+    <string-array name="launcher_frame_limits">
+        <item>Use profile</item>
+        <item>30 FPS</item>
+        <item>60 FPS</item>
+        <item>Unlimited</item>
+    </string-array>
+    <string name="launcher_shading">3D shading &#183; %1$s</string>
+    <string name="launcher_shading_dialog">3D shading on supported GPUs</string>
+    <string-array name="launcher_shading_modes">
+        <item>Use profile</item>
+        <item>Full detail</item>
+        <item>Faster, softer detail</item>
+        <item>Balanced 3D (HUD-safe)</item>
+        <item>Max FPS 3D (HUD-safe)</item>
+    </string-array>
     <string name="activity_label_gpu_trace_viewer">GPU Trace Viewer</string>
     <string name="activity_label_window_demo">Window Demo</string>
     <string name="launcher_button_rescan">Rescan Game Storage</string>
@@ -9,9 +27,10 @@
     <string name="launcher_import_failed">Could not import the selected game file.</string>
     <string name="launcher_import_failed_with_reason">Could not import game: %1$s</string>
     <string name="launcher_status_emulator_warning">Android Emulator is still experimental for this port. A real Vulkan Android device is more likely to work.</string>
+    <string name="game_file_unavailable">Cannot read this game. Check its storage location and rescan or pick the file again.</string>
     <string name="launcher_status_missing_game">No Xbox 360 image was found yet.</string>
-    <string name="launcher_status_ready">A launchable Xbox 360 image was detected.</string>
-    <string name="launcher_game_path_hint">Copy a .iso, .xex, or .zar into %1$s</string>
+    <string name="launcher_status_ready">Selected Xbox 360 game</string>
+    <string name="launcher_game_path_hint">Copy a disc image, ZAR archive, extracted XEX folder or Xbox 360 game package into %1$s. Include any companion .data folder.</string>
     <string name="debug_diagnostics_banner">DEBUG DIAGNOSTICS — NOT GAMEPLAY UI</string>
     <string name="debug_report_diagnostics_button">Capture diagnostic report</string>
     <string name="debug_capture_diagnostics_button">Capture + save state</string>

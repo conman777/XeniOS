@@ -11,6 +11,7 @@
 #define XENIA_GPU_SHARED_MEMORY_H_
 
 #include <atomic>
+#include <memory>
 
 #include "xenia/memory.h"
 
@@ -18,8 +19,8 @@ namespace xe {
 namespace gpu {
 
 // Manages memory for unconverted textures, resolve targets, vertex and index
-// buffers that can be accessed from shaders with Xenon physical addresses, with
-// system page size granularity.
+// buffers that can be accessed from shaders with Xenon physical addresses.
+// Android uses 4 KiB guest pages even on hosts with larger pages.
 class SharedMemory {
  public:
   static constexpr uint32_t kBufferSizeLog2 = 29;
@@ -31,6 +32,9 @@ class SharedMemory {
   virtual void SetSystemPageBlocksValidWithGpuDataWritten();
 
   void InvalidateAllPages();
+
+  uint64_t verified_uploads() const { return verified_uploads_; }
+  uint64_t verified_upload_bytes() const { return verified_upload_bytes_; }
 
   uint32_t host_gpu_memory_sparse_used_bytes() const {
     return host_gpu_memory_sparse_used_bytes_;
@@ -76,8 +80,9 @@ class SharedMemory {
   WatchHandle WatchMemoryRange(uint32_t start, uint32_t length,
                                WatchCallback callback, void* callback_context,
                                void* callback_data, uint64_t callback_argument);
-  // Unregisters previously registered watched memory range.
-  void UnwatchMemoryRange(WatchHandle handle);
+  // Pass the same storage that the callback clears. Check and cancel the
+  // handle under the lock, even if the caller expects it to be null.
+  void UnwatchMemoryRange(WatchHandle& handle);
 
   // Checks if the range has been updated, uploads new data if needed and
   // ensures the host GPU memory backing the range are resident. Returns true if
@@ -116,7 +121,7 @@ class SharedMemory {
  protected:
   SharedMemory(Memory& memory);
   // Call in implementation-specific initialization.
-  bool InitializeCommon();
+  bool InitializeCommon(bool cache_cpu_uploads = false);
   void InitializeSparseHostGpuMemory(uint32_t granularity_log2);
   // Call last in implementation-specific shutdown, also callable from the
   // destructor.
@@ -147,7 +152,11 @@ class SharedMemory {
   // Mark the memory range as updated and protect it.
   void MakeRangeValid(uint32_t start, uint32_t length, bool written_by_gpu);
 
-  // Uploads a range of host pages - only called if host GPU sparse memory
+  // Get the bytes to stage after marking the range valid. An optional bounded
+  // copy lets subsequent frames verify small uploads against actual contents.
+  uint8_t* GetUploadSource(uint32_t start, uint32_t length);
+
+  // Uploads a range of tracked pages - only called if host GPU sparse memory
   // allocation succeeded if needed. While uploading, MakeRangeValid must be
   // called for each successfully uploaded range as early as possible, before
   // the memcpy, to make sure invalidation that happened during the CPU -> GPU
@@ -211,36 +220,19 @@ class SharedMemory {
   // Things below should be fully protected by global_critical_region.
   // ***************************************************************************
 
-  struct SystemPageFlagsBlock {
-    // Whether each page is up to date in the GPU buffer.
-    uint64_t valid;
-    // Subset of valid pages - whether each page in the GPU buffer contains data
-    // that was written on the GPU, thus should not be invalidated spuriously.
-    uint64_t valid_and_gpu_written;
-  };
+  // Readers check validity atomically without taking the page lock. All
+  // mutations, including frame resets, are serialized by that lock.
+  uint64_t* valid_flags_ = nullptr;
+  // Each bit covers 64 validity words (16 MiB with 4 KiB pages). Only CPU
+  // uploads can add valid data that isn't also GPU-written.
+  uint32_t cpu_upload_blocks_ = 0;
 
-  // chrispy: todo, systempageflagsblock should be 3 different arrays
-  //  Flags for each 64 system pages, interleaved as blocks, so bit scan can be
-  //  used to quickly extract ranges.
-  // std::vector<SystemPageFlagsBlock> system_page_flags_;
-
-  // Double-buffered valid flags for lock-free reads during frame-end clears.
-  // Writers still use the lock for read-modify-write operations, but readers
-  // can access the active buffer without blocking.
-  uint64_t* valid_buffer_a_ = nullptr;
-  uint64_t* valid_buffer_b_ = nullptr;
-  std::atomic<uint64_t*> active_valid_flags_{nullptr};
-  std::atomic<uint64_t*> staging_valid_flags_{nullptr};
-
-  // Dirty flag to track if GPU-written data has changed since last copy.
-  // Avoids unnecessary 16KB copies when no GPU writes occurred.
-  std::atomic<bool> gpu_written_data_dirty_{false};
-
-  // Dirty blocks bitmap for partial copying optimization.
-  // Each bit tracks a 64-entry chunk (512 bytes) of the 2048-entry array.
-  // Total: 32 chunks requiring 32 bits. When GPU writes are localized,
-  // this reduces copy overhead by 80-95%.
-  std::atomic<uint32_t> dirty_blocks_{0};
+  struct CpuUploadCache;
+  std::unique_ptr<CpuUploadCache> cpu_upload_cache_;
+  void MarkPagesValid(uint32_t first, uint32_t last, bool written_by_gpu);
+  bool TryReuseUpload(uint32_t page_first, uint32_t page_count);
+  uint64_t verified_uploads_ = 0;
+  uint64_t verified_upload_bytes_ = 0;
 
   uint64_t* system_page_flags_valid_and_gpu_written_ = nullptr;
   unsigned num_system_page_flags_ = 0;

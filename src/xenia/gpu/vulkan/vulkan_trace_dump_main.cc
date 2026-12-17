@@ -38,6 +38,12 @@ class VulkanTraceDump : public TraceDump {
   }
 
   void EndHostCapture() override {
+    const auto& work = DeferredCommandBuffer::work_stats();
+    XELOGI(
+        "Vulkan trace work: draws={} indexed_draws={} index_binds={} "
+        "texture_writes={} texture_revisits={}",
+        work.draws, work.indexed_draws, work.index_buffer_binds,
+        work.texture_sets_written, work.texture_sets_revisited);
     const ui::RenderDocAPI* const renderdoc_api =
         static_cast<const ui::vulkan::VulkanProvider*>(
             graphics_system_->provider())

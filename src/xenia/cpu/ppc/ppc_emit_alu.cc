@@ -47,57 +47,101 @@ Value* AddWithCarryDidCarry(PPCHIRBuilder& f, Value* v1, Value* v2, Value* v3) {
               f.CompareULT(f.Add(v1, v2), v1));
 }
 
-int InstrEmit_addx(PPCHIRBuilder& f, const InstrData& i) {
-  // RD <- (RA) + (RB)
-  Value* v = f.Add(f.LoadGPR(i.XO.RA), f.LoadGPR(i.XO.RB));
-  f.StoreGPR(i.XO.RT, v);
+namespace {
+
+// The guest uses 32-bit mode for fixed-point carry, overflow and CR0.
+// Multiplication and division explicitly select a word or doubleword.
+void StoreOverflow(PPCHIRBuilder& f, Value* overflow) {
+  f.StoreContext(offsetof(PPCContext, xer_ov), overflow);
+  auto* summary = f.LoadContext(offsetof(PPCContext, xer_so), INT8_TYPE);
+  f.StoreContext(offsetof(PPCContext, xer_so), f.Or(summary, overflow));
+}
+
+void RecordSum(PPCHIRBuilder& f, const InstrData& i, Value* a, Value* b,
+               Value* result) {
   if (i.XO.OE) {
-    XEINSTRNOTIMPLEMENTED();
-    // e.update_xer_with_overflow(EFLAGS OF?);
+    // The sign changed relative to both inputs. This includes carry-in
+    // and subtraction represented as ~a + b + carry.
+    auto* changed = f.And(f.Xor(a, result), f.Xor(b, result));
+    StoreOverflow(
+        f, f.CompareSLT(f.Truncate(changed, INT32_TYPE), f.LoadZeroInt32()));
   }
+  f.StoreGPR(i.XO.RT, result);
   if (i.XO.Rc) {
-    f.UpdateCR(0, v);
+    f.UpdateCR(0, result);
   }
+}
+
+int EmitExtended(PPCHIRBuilder& f, const InstrData& i, Value* a, Value* b) {
+  auto* carry = f.LoadCA();
+  auto* result = f.AddWithCarry(a, b, carry);
+  f.StoreCA(AddWithCarryDidCarry(f, a, b, carry));
+  RecordSum(f, i, a, b, result);
+  return 0;
+}
+
+int EmitSubtract(PPCHIRBuilder& f, const InstrData& i, bool set_carry) {
+  auto* a = f.LoadGPR(i.XO.RA);
+  auto* b = f.LoadGPR(i.XO.RB);
+  auto* result = f.Sub(b, a);
+  if (set_carry) {
+    f.StoreCA(SubDidCarry(f, b, a));
+  }
+  RecordSum(f, i, i.XO.OE ? f.Not(a) : a, b, result);
+  return 0;
+}
+
+int EmitDivide(PPCHIRBuilder& f, const InstrData& i, bool word,
+               bool is_unsigned) {
+  auto* dividend = f.LoadGPR(i.XO.RA);
+  auto* divisor = f.LoadGPR(i.XO.RB);
+  if (word) {
+    dividend = f.Truncate(dividend, INT32_TYPE);
+    divisor = f.Truncate(divisor, INT32_TYPE);
+  }
+  if (i.XO.OE) {
+    auto* overflow = f.IsFalse(divisor);
+    if (!is_unsigned) {
+      auto* minimum = word ? f.LoadConstantInt32(INT32_MIN)
+                           : f.LoadConstantInt64(INT64_MIN);
+      auto* minus_one =
+          word ? f.LoadConstantInt32(-1) : f.LoadConstantInt64(-1);
+      overflow = f.Or(overflow, f.And(f.CompareEQ(dividend, minimum),
+                                      f.CompareEQ(divisor, minus_one)));
+    }
+    StoreOverflow(f, overflow);
+  }
+  auto* result =
+      f.Div(dividend, divisor, is_unsigned ? ARITHMETIC_UNSIGNED : 0);
+  if (word) {
+    result = f.ZeroExtend(result, INT64_TYPE);
+  }
+  f.StoreGPR(i.XO.RT, result);
+  if (i.XO.Rc) {
+    f.UpdateCR(0, result);
+  }
+  return 0;
+}
+
+}  // namespace
+
+int InstrEmit_addx(PPCHIRBuilder& f, const InstrData& i) {
+  auto* a = f.LoadGPR(i.XO.RA);
+  auto* b = f.LoadGPR(i.XO.RB);
+  RecordSum(f, i, a, b, f.Add(a, b));
   return 0;
 }
 
 int InstrEmit_addcx(PPCHIRBuilder& f, const InstrData& i) {
-  // RD <- (RA) + (RB)
-  // CA <- carry bit
-  Value* ra = f.LoadGPR(i.XO.RA);
-  Value* rb = f.LoadGPR(i.XO.RB);
-  Value* v = f.Add(ra, rb);
-  f.StoreGPR(i.XO.RT, v);
-  if (i.XO.OE) {
-    XEINSTRNOTIMPLEMENTED();
-    // e.update_xer_with_overflow(EFLAGS OF?);
-  } else {
-    f.StoreCA(AddDidCarry(f, ra, rb));
-  }
-  if (i.XO.Rc) {
-    f.UpdateCR(0, v);
-  }
+  auto* a = f.LoadGPR(i.XO.RA);
+  auto* b = f.LoadGPR(i.XO.RB);
+  f.StoreCA(AddDidCarry(f, a, b));
+  RecordSum(f, i, a, b, f.Add(a, b));
   return 0;
 }
 
 int InstrEmit_addex(PPCHIRBuilder& f, const InstrData& i) {
-  // RD <- (RA) + (RB) + XER[CA]
-  // CA <- carry bit
-  Value* ra = f.LoadGPR(i.XO.RA);
-  Value* rb = f.LoadGPR(i.XO.RB);
-  Value* v = f.AddWithCarry(ra, rb, f.LoadCA());
-  f.StoreGPR(i.XO.RT, v);
-  f.StoreCA(AddWithCarryDidCarry(f, ra, rb, f.LoadCA()));
-  if (i.XO.Rc) {
-    f.UpdateCR(0, v);
-  }
-  if (i.XO.OE) {
-    // Stub implementation.
-    // TODO: Handle overflow flag.
-    // NOTE: 535507D4 (Raiden Fighters Aces) never seems to rely on this
-    //   behavior either, despite OE being set.
-  }
-  return 0;
+  return EmitExtended(f, i, f.LoadGPR(i.XO.RA), f.LoadGPR(i.XO.RB));
 }
 
 int InstrEmit_addi(PPCHIRBuilder& f, const InstrData& i) {
@@ -150,148 +194,27 @@ int InstrEmit_addis(PPCHIRBuilder& f, const InstrData& i) {
 }
 
 int InstrEmit_addmex(PPCHIRBuilder& f, const InstrData& i) {
-  // RT <- (RA) + CA - 1
-  // CA <- carry bit
-  Value* ra = f.LoadGPR(i.XO.RA);
-  Value* v = f.AddWithCarry(ra, f.LoadConstantInt64(-1), f.LoadCA());
-  f.StoreGPR(i.XO.RT, v);
-  if (i.XO.OE) {
-    // With XER[SO] update too.
-    // e.update_xer_with_overflow_and_carry(b.CreateExtractValue(v, 1));
-    XEINSTRNOTIMPLEMENTED();
-  } else {
-    // Just CA update.
-    f.StoreCA(AddWithCarryDidCarry(f, ra, f.LoadConstantInt64(-1), f.LoadCA()));
-  }
-  if (i.XO.Rc) {
-    f.UpdateCR(0, v);
-  }
-  return 0;
+  return EmitExtended(f, i, f.LoadGPR(i.XO.RA), f.LoadConstantInt64(-1));
 }
 
 int InstrEmit_addzex(PPCHIRBuilder& f, const InstrData& i) {
-  // RT <- (RA) + CA
-  // CA <- carry bit
-  Value* ra = f.LoadGPR(i.XO.RA);
-  Value* v = f.AddWithCarry(ra, f.LoadZeroInt64(), f.LoadCA());
-  f.StoreGPR(i.XO.RT, v);
-  if (i.XO.OE) {
-    // With XER[SO] update too.
-    // e.update_xer_with_overflow_and_carry(b.CreateExtractValue(v, 1));
-    XEINSTRNOTIMPLEMENTED();
-  } else {
-    // Just CA update.
-    f.StoreCA(AddWithCarryDidCarry(f, ra, f.LoadZeroInt64(), f.LoadCA()));
-  }
-  if (i.XO.Rc) {
-    f.UpdateCR(0, v);
-  }
-  return 0;
+  return EmitExtended(f, i, f.LoadGPR(i.XO.RA), f.LoadZeroInt64());
 }
 
 int InstrEmit_divdx(PPCHIRBuilder& f, const InstrData& i) {
-  // dividend <- (RA)
-  // divisor <- (RB)
-  // if divisor = 0 then
-  //   if OE = 1 then
-  //     XER[OV] <- 1
-  //   return
-  // RT <- dividend ÷ divisor
-  Value* divisor = f.LoadGPR(i.XO.RB);
-  // TODO(benvanik): check if zero
-  //                 if OE=1, set XER[OV] = 1
-  //                 else skip the divide
-  Value* v = f.Div(f.LoadGPR(i.XO.RA), divisor);
-  f.StoreGPR(i.XO.RT, v);
-  if (i.XO.OE) {
-    // If we are OE=1 we need to clear the overflow bit.
-    // e.update_xer_with_overflow(e.get_uint64(0));
-    XEINSTRNOTIMPLEMENTED();
-  }
-  if (i.XO.Rc) {
-    f.UpdateCR(0, v);
-  }
-  return 0;
+  return EmitDivide(f, i, false, false);
 }
 
 int InstrEmit_divdux(PPCHIRBuilder& f, const InstrData& i) {
-  // dividend <- (RA)
-  // divisor <- (RB)
-  // if divisor = 0 then
-  //   if OE = 1 then
-  //     XER[OV] <- 1
-  //   return
-  // RT <- dividend ÷ divisor
-  Value* divisor = f.LoadGPR(i.XO.RB);
-  // TODO(benvanik): check if zero
-  //                 if OE=1, set XER[OV] = 1
-  //                 else skip the divide
-  Value* v = f.Div(f.LoadGPR(i.XO.RA), divisor, ARITHMETIC_UNSIGNED);
-  f.StoreGPR(i.XO.RT, v);
-  if (i.XO.OE) {
-    // If we are OE=1 we need to clear the overflow bit.
-    // e.update_xer_with_overflow(e.get_uint64(0));
-    XEINSTRNOTIMPLEMENTED();
-  }
-  if (i.XO.Rc) {
-    f.UpdateCR(0, v);
-  }
-  return 0;
+  return EmitDivide(f, i, false, true);
 }
 
 int InstrEmit_divwx(PPCHIRBuilder& f, const InstrData& i) {
-  // dividend[0:31] <- (RA)[32:63]
-  // divisor[0:31] <- (RB)[32:63]
-  // if divisor = 0 then
-  //   if OE = 1 then
-  //     XER[OV] <- 1
-  //   return
-  // RT[32:63] <- dividend ÷ divisor
-  // RT[0:31] <- undefined
-  Value* divisor = f.Truncate(f.LoadGPR(i.XO.RB), INT32_TYPE);
-  // TODO(benvanik): check if zero
-  //                 if OE=1, set XER[OV] = 1
-  //                 else skip the divide
-  Value* v = f.Div(f.Truncate(f.LoadGPR(i.XO.RA), INT32_TYPE), divisor);
-  v = f.ZeroExtend(v, INT64_TYPE);
-  f.StoreGPR(i.XO.RT, v);
-  if (i.XO.OE) {
-    // If we are OE=1 we need to clear the overflow bit.
-    // e.update_xer_with_overflow(e.get_uint64(0));
-    XEINSTRNOTIMPLEMENTED();
-  }
-  if (i.XO.Rc) {
-    f.UpdateCR(0, v);
-  }
-  return 0;
+  return EmitDivide(f, i, true, false);
 }
 
 int InstrEmit_divwux(PPCHIRBuilder& f, const InstrData& i) {
-  // dividend[0:31] <- (RA)[32:63]
-  // divisor[0:31] <- (RB)[32:63]
-  // if divisor = 0 then
-  //   if OE = 1 then
-  //     XER[OV] <- 1
-  //   return
-  // RT[32:63] <- dividend ÷ divisor
-  // RT[0:31] <- undefined
-  Value* divisor = f.Truncate(f.LoadGPR(i.XO.RB), INT32_TYPE);
-  // TODO(benvanik): check if zero
-  //                 if OE=1, set XER[OV] = 1
-  //                 else skip the divide
-  Value* v = f.Div(f.Truncate(f.LoadGPR(i.XO.RA), INT32_TYPE), divisor,
-                   ARITHMETIC_UNSIGNED);
-  v = f.ZeroExtend(v, INT64_TYPE);
-  f.StoreGPR(i.XO.RT, v);
-  if (i.XO.OE) {
-    // If we are OE=1 we need to clear the overflow bit.
-    // e.update_xer_with_overflow(e.get_uint64(0));
-    XEINSTRNOTIMPLEMENTED();
-  }
-  if (i.XO.Rc) {
-    f.UpdateCR(0, v);
-  }
-  return 0;
+  return EmitDivide(f, i, true, true);
 }
 
 int InstrEmit_mulhdx(PPCHIRBuilder& f, const InstrData& i) {
@@ -366,12 +289,12 @@ int InstrEmit_mulhwux(PPCHIRBuilder& f, const InstrData& i) {
 }
 
 int InstrEmit_mulldx(PPCHIRBuilder& f, const InstrData& i) {
-  // RT <- ((RA) × (RB))[64:127]
+  auto* a = f.LoadGPR(i.XO.RA);
+  auto* b = f.LoadGPR(i.XO.RB);
+  auto* v = f.Mul(a, b);
   if (i.XO.OE) {
-    // With XER update.
-    XEINSTRNOTIMPLEMENTED();
+    StoreOverflow(f, f.CompareNE(f.MulHi(a, b), f.Sha(v, 63)));
   }
-  Value* v = f.Mul(f.LoadGPR(i.XO.RA), f.LoadGPR(i.XO.RB));
   f.StoreGPR(i.XO.RT, v);
   if (i.XO.Rc) {
     f.UpdateCR(0, v);
@@ -388,14 +311,13 @@ int InstrEmit_mulli(PPCHIRBuilder& f, const InstrData& i) {
 }
 
 int InstrEmit_mullwx(PPCHIRBuilder& f, const InstrData& i) {
-  // RT <- (RA)[32:63] × (RB)[32:63]
-  if (i.XO.OE) {
-    // With XER update.
-    XEINSTRNOTIMPLEMENTED();
-  }
   Value* v = f.Mul(
       f.SignExtend(f.Truncate(f.LoadGPR(i.XO.RA), INT32_TYPE), INT64_TYPE),
       f.SignExtend(f.Truncate(f.LoadGPR(i.XO.RB), INT32_TYPE), INT64_TYPE));
+  if (i.XO.OE) {
+    auto* signed_word = f.SignExtend(f.Truncate(v, INT32_TYPE), INT64_TYPE);
+    StoreOverflow(f, f.CompareNE(v, signed_word));
+  }
   f.StoreGPR(i.XO.RT, v);
   if (i.XO.Rc) {
     f.UpdateCR(0, v);
@@ -404,19 +326,12 @@ int InstrEmit_mullwx(PPCHIRBuilder& f, const InstrData& i) {
 }
 
 int InstrEmit_negx(PPCHIRBuilder& f, const InstrData& i) {
-  // RT <- ¬(RA) + 1
+  auto* a = f.LoadGPR(i.XO.RA);
   if (i.XO.OE) {
-    // Stub implementation.
-    // TODO: Handle overflow flag for XER.
-    // NOTE: 535507D4 (Raiden Fighters Aces) never seems to rely on this
-    //   behavior, despite having OE set.
-    Value* v = f.LoadGPR(i.XO.RA);
-    if (v->AsUint64() == 0x8000000000000000) {
-      f.StoreGPR(i.XO.RT, v);
-      return 0;
-    }
+    StoreOverflow(f, f.CompareEQ(f.Truncate(a, INT32_TYPE),
+                                 f.LoadConstantInt32(INT32_MIN)));
   }
-  Value* v = f.Neg(f.LoadGPR(i.XO.RA));
+  auto* v = f.Neg(a);
   f.StoreGPR(i.XO.RT, v);
   if (i.XO.Rc) {
     f.UpdateCR(0, v);
@@ -425,35 +340,11 @@ int InstrEmit_negx(PPCHIRBuilder& f, const InstrData& i) {
 }
 
 int InstrEmit_subfx(PPCHIRBuilder& f, const InstrData& i) {
-  // RT <- ¬(RA) + (RB) + 1
-  Value* v = f.Sub(f.LoadGPR(i.XO.RB), f.LoadGPR(i.XO.RA));
-  f.StoreGPR(i.XO.RT, v);
-  if (i.XO.OE) {
-    XEINSTRNOTIMPLEMENTED();
-    // e.update_xer_with_overflow(EFLAGS??);
-  }
-  if (i.XO.Rc) {
-    f.UpdateCR(0, v);
-  }
-  return 0;
+  return EmitSubtract(f, i, false);
 }
 
 int InstrEmit_subfcx(PPCHIRBuilder& f, const InstrData& i) {
-  // RT <- ¬(RA) + (RB) + 1
-  Value* ra = f.LoadGPR(i.XO.RA);
-  Value* rb = f.LoadGPR(i.XO.RB);
-  Value* v = f.Sub(rb, ra);
-  f.StoreGPR(i.XO.RT, v);
-  if (i.XO.OE) {
-    XEINSTRNOTIMPLEMENTED();
-    // e.update_xer_with_overflow(EFLAGS??);
-  } else {
-    f.StoreCA(SubDidCarry(f, rb, ra));
-  }
-  if (i.XO.Rc) {
-    f.UpdateCR(0, v);
-  }
-  return 0;
+  return EmitSubtract(f, i, true);
 }
 
 int InstrEmit_subficx(PPCHIRBuilder& f, const InstrData& i) {
@@ -466,56 +357,15 @@ int InstrEmit_subficx(PPCHIRBuilder& f, const InstrData& i) {
 }
 
 int InstrEmit_subfex(PPCHIRBuilder& f, const InstrData& i) {
-  // RT <- ¬(RA) + (RB) + CA
-  Value* not_ra = f.Not(f.LoadGPR(i.XO.RA));
-  Value* rb = f.LoadGPR(i.XO.RB);
-  Value* v = f.AddWithCarry(not_ra, rb, f.LoadCA());
-  f.StoreGPR(i.XO.RT, v);
-  if (i.XO.OE) {
-    XEINSTRNOTIMPLEMENTED();
-    // e.update_xer_with_overflow_and_carry(b.CreateExtractValue(v, 1));
-  } else {
-    f.StoreCA(AddWithCarryDidCarry(f, not_ra, rb, f.LoadCA()));
-  }
-  if (i.XO.Rc) {
-    f.UpdateCR(0, v);
-  }
-  return 0;
+  return EmitExtended(f, i, f.Not(f.LoadGPR(i.XO.RA)), f.LoadGPR(i.XO.RB));
 }
 
 int InstrEmit_subfmex(PPCHIRBuilder& f, const InstrData& i) {
-  // RT <- ¬(RA) + CA - 1
-  Value* not_ra = f.Not(f.LoadGPR(i.XO.RA));
-  Value* v = f.AddWithCarry(not_ra, f.LoadConstantInt64(-1), f.LoadCA());
-  f.StoreGPR(i.XO.RT, v);
-  if (i.XO.OE) {
-    XEINSTRNOTIMPLEMENTED();
-    // e.update_xer_with_overflow_and_carry(b.CreateExtractValue(v, 1));
-  } else {
-    f.StoreCA(
-        AddWithCarryDidCarry(f, not_ra, f.LoadConstantInt64(-1), f.LoadCA()));
-  }
-  if (i.XO.Rc) {
-    f.UpdateCR(0, v);
-  }
-  return 0;
+  return EmitExtended(f, i, f.Not(f.LoadGPR(i.XO.RA)), f.LoadConstantInt64(-1));
 }
 
 int InstrEmit_subfzex(PPCHIRBuilder& f, const InstrData& i) {
-  // RT <- ¬(RA) + CA
-  Value* not_ra = f.Not(f.LoadGPR(i.XO.RA));
-  Value* v = f.AddWithCarry(not_ra, f.LoadZeroInt64(), f.LoadCA());
-  f.StoreGPR(i.XO.RT, v);
-  if (i.XO.OE) {
-    XEINSTRNOTIMPLEMENTED();
-    // e.update_xer_with_overflow_and_carry(b.CreateExtractValue(v, 1));
-  } else {
-    f.StoreCA(AddWithCarryDidCarry(f, not_ra, f.LoadZeroInt64(), f.LoadCA()));
-  }
-  if (i.XO.Rc) {
-    f.UpdateCR(0, v);
-  }
-  return 0;
+  return EmitExtended(f, i, f.Not(f.LoadGPR(i.XO.RA)), f.LoadZeroInt64());
 }
 
 // Integer compare (A-4)

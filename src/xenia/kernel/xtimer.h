@@ -10,6 +10,8 @@
 #ifndef XENIA_KERNEL_XTIMER_H_
 #define XENIA_KERNEL_XTIMER_H_
 
+#include <atomic>
+#include <memory>
 #include <mutex>
 
 #include "xenia/base/threading.h"
@@ -48,7 +50,9 @@ class XTimer : public XObject {
   std::unique_ptr<xe::threading::Timer> timer_;
   std::mutex timer_lock_;
 
-  XThread* callback_thread_ = nullptr;
+  uint32_t callback_thread_handle_ = 0;
+  // A new arm owns a new token. Discard queued work on cancel or rearm.
+  std::shared_ptr<std::atomic<bool>> callback_queued_;
   uint32_t callback_routine_ = 0;
   uint32_t callback_routine_arg_ = 0;
   uint32_t timer_type_ = 0;

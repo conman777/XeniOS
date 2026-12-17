@@ -20,6 +20,7 @@ namespace xe {
 namespace vfs {
 
 constexpr size_t kGdfxSectorSize = 2048;
+constexpr size_t kGdfxMaxDirectorySize = 32 * 1024 * 1024;
 constexpr char kGdfxMagic[] = "MICROSOFT*XBOX*MEDIA";
 constexpr size_t kGdfxMagicSize = 20;
 constexpr uint8_t kGdfxFileAttributeDirectory = 0x10;
@@ -56,7 +57,9 @@ inline std::optional<GdfxPartitionInfo> GdfxFindPartition(const uint8_t* data,
       uint32_t root_sector = xe::load<uint32_t>(fs_ptr + 20);
       uint32_t root_size = xe::load<uint32_t>(fs_ptr + 24);
 
-      if (root_size < 13 || root_size > 32 * 1024 * 1024) {
+      const size_t root_offset = offset + size_t(root_sector) * kGdfxSectorSize;
+      if (root_size < 15 || root_size > kGdfxMaxDirectorySize ||
+          root_offset > size || root_size > size - root_offset) {
         continue;
       }
 
@@ -127,6 +130,9 @@ inline std::optional<GdfxFileLocation> GdfxFindFileInDirectory(
       GdfxEqualsIgnoreCase(name, name_length, target_name, target_len)) {
     size_t file_offset =
         game_offset + (static_cast<size_t>(sector) * kGdfxSectorSize);
+    if (file_offset > image_size || length > image_size - file_offset) {
+      return std::nullopt;
+    }
     return GdfxFileLocation{file_offset, length};
   }
 

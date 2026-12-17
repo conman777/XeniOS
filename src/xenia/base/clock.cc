@@ -255,10 +255,22 @@ bool Clock::RestoreFrozenGuestTime(const GuestClockState& state) {
   last_guest_tick_count_ = state.guest_tick_count;
   last_host_tick_count_ = Clock::QueryHostTickCount();
   guest_tick_frequency_ = state.guest_tick_frequency;
-  guest_tick_ratio_ = {state.tick_ratio_numerator,
-                       state.tick_ratio_denominator};
   guest_system_time_base_ = state.guest_system_time_base;
   guest_time_scalar_ = state.guest_time_scalar;
+  // Recompute host->guest tick ratio for the current host's tick frequency
+  // (e.g., Android 1 GHz monotonic clock vs Windows 10 MHz QPC) so cross-OS
+  // save-state restores run at true 1.0x guest speed instead of 100x slow/fast.
+  auto frac =
+      std::make_pair(guest_tick_frequency_, Clock::QueryHostTickFrequency());
+  if (guest_time_scalar_ > 1.0) {
+    frac.first *= static_cast<uint64_t>(guest_time_scalar_ * 10.0);
+    frac.second *= 10;
+  } else {
+    frac.first *= 10;
+    frac.second *= static_cast<uint64_t>(10.0 / guest_time_scalar_);
+  }
+  reduce_fraction(frac);
+  guest_tick_ratio_ = frac;
   guest_interrupt_clock_ = restored_interrupt_clock;
   return true;
 }

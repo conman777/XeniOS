@@ -64,6 +64,7 @@ class VulkanDevice {
     uint32_t maxPerStageDescriptorSamplers = 16;
     uint32_t maxPerStageDescriptorStorageBuffers = 4;
     uint32_t maxPerStageDescriptorSampledImages = 16;
+    uint32_t maxDescriptorSetUniformBuffersDynamic = 8;
     uint32_t maxPerStageResources = 128;
     uint32_t maxVertexOutputComponents = 64;
     uint32_t maxTessellationEvaluationOutputComponents = 64;
@@ -246,6 +247,14 @@ class VulkanDevice {
 
   const Functions& functions() const { return functions_; }
 
+  // VK_KHR_fragment_shading_rate with pipelineFragmentShadingRate, enabled
+  // only for vulkan_coarse_shading. Null when not enabled.
+  PFN_vkCmdSetFragmentShadingRateKHR cmd_set_fragment_shading_rate() const {
+    return cmd_set_fragment_shading_rate_;
+  }
+  bool supports_coarse_4x4() const { return supports_coarse_4x4_; }
+  bool supports_coarse_msaa_2x2() const { return supports_coarse_msaa_2x2_; }
+
   template <typename Object>
   void SetObjectName(const VkObjectType object_type, const Object object_handle,
                      const char* const object_name) const {
@@ -350,6 +359,9 @@ class VulkanDevice {
   VkDevice device_ = nullptr;
 
   Functions functions_;
+  PFN_vkCmdSetFragmentShadingRateKHR cmd_set_fragment_shading_rate_ = nullptr;
+  bool supports_coarse_4x4_ = false;
+  bool supports_coarse_msaa_2x2_ = false;
 
   std::vector<QueueFamily> queue_families_;
   uint32_t queue_family_graphics_compute_ = UINT32_MAX;

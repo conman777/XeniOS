@@ -39,6 +39,10 @@ DEFINE_bool(vulkan_hoist_shared_memory_uploads, kVulkanTiledGpuDefault,
             "in the pass read the uploaded range. Avoids splitting render "
             "passes, which is expensive on mobile GPUs.",
             "Vulkan");
+DEFINE_bool(vulkan_cache_verified_uploads, kVulkanTiledGpuDefault,
+            "Compare CPU uploads against the last staged bytes before "
+            "sending them again. Caches up to 16 MiB of data.",
+            "Vulkan");
 DEFINE_bool(vulkan_shared_memory_skip_waw_barriers, kVulkanTiledGpuDefault,
             "With vulkan_shared_memory_hazard_barriers, don't order guest draws "
             "whose memexport streams overlap each other (unless something reads "
@@ -75,7 +79,7 @@ VulkanSharedMemory::VulkanSharedMemory(
 VulkanSharedMemory::~VulkanSharedMemory() { Shutdown(true); }
 
 bool VulkanSharedMemory::Initialize() {
-  if (!InitializeCommon()) {
+  if (!InitializeCommon(cvars::vulkan_cache_verified_uploads)) {
     return false;
   }
 
@@ -804,23 +808,22 @@ bool VulkanSharedMemory::UploadRanges(
       }
       MakeRangeValid(upload_range_start << page_size_log2(),
                      uint32_t(upload_buffer_size), false);
-      // Guest memory may have deferred (resolve readback) data not copied in
-      // yet.
-      memory().ProvideDeferredPhysicalMemoryWrites(
-          upload_range_start << page_size_log2(),
-          uint32_t(upload_buffer_size));
+      uint8_t* source = GetUploadSource(upload_range_start << page_size_log2(),
+                                        uint32_t(upload_buffer_size));
+
+      auto& work = DeferredCommandBuffer::work_stats();
+      ++work.upload_regions;
+      work.upload_bytes += upload_buffer_size;
+      if (upload_buffer_size > 64 * 1024) {
+        work.large_upload_bytes += upload_buffer_size;
+      }
 
       if (upload_buffer_size < (1ULL << 32) && upload_buffer_size > 8192) {
-        memory::vastcpy(
-            upload_buffer_mapping,
-            memory().TranslatePhysical(upload_range_start << page_size_log2()),
-            static_cast<uint32_t>(upload_buffer_size));
+        memory::vastcpy(upload_buffer_mapping, source,
+                        static_cast<uint32_t>(upload_buffer_size));
         swcache::WriteFence();
       } else {
-        std::memcpy(
-            upload_buffer_mapping,
-            memory().TranslatePhysical(upload_range_start << page_size_log2()),
-            upload_buffer_size);
+        std::memcpy(upload_buffer_mapping, source, upload_buffer_size);
       }
       if (hoist) {
         VkBufferCopy hoisted_region;

@@ -59,6 +59,12 @@ enum : uint32_t {
   kA64BackendHasReserveBit = 0,
 };
 
+// ARM FPCR[24:22] is FZ followed by RMode. The PPC FPSCR control
+// values select nearest, toward zero, +infinity and -infinity, with or
+// without non-IEEE mode. Bit 25 (default NaN) must remain untouched.
+inline constexpr unsigned kFpcrRoundingShift = 22;
+inline constexpr uint8_t kPpcToFpcr[] = {0, 3, 1, 2, 4, 7, 5, 6};
+
 struct A64BackendContext {
   A64BackendStackpoint* stackpoints = nullptr;
   ReserveHelper* reserve_helper = nullptr;

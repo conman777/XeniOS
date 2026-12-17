@@ -390,6 +390,8 @@ class X64Emitter : public Xbyak::CodeGenerator {
   void* Emplace(const EmitFunctionInfo& func_info,
                 GuestFunction* function = nullptr);
   bool Emit(hir::HIRBuilder* builder, EmitFunctionInfo& func_info);
+  void EmitSaveStateSafePointPoll();
+  void EmitSaveStateUnwindCheck();
   void EmitGetCurrentThreadId();
   void EmitTraceUserCallReturn();
   static void HandleStackpointOverflowError(ppc::PPCContext* context);
@@ -401,6 +403,7 @@ class X64Emitter : public Xbyak::CodeGenerator {
   XbyakAllocator* allocator_ = nullptr;
   XexModule* guest_module_ = nullptr;
   bool synchronize_stack_on_next_instruction_ = false;
+  bool save_state_poll_emitted_for_block_ = false;
   int locals_page_delta_ = 0;
   Xbyak::util::Cpu cpu_;
   uint64_t feature_flags_ = 0;

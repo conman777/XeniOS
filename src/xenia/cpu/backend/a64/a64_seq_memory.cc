@@ -28,6 +28,10 @@
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/memory.h"
 
+#if XE_PLATFORM_ANDROID
+#include <sys/system_properties.h>
+#endif
+
 DECLARE_bool(emit_mmio_aware_stores_for_recorded_exception_addresses);
 DEFINE_bool(a64_force_mmio_aware_byteswap_loads, false,
             "Force MMIO-aware helper loads for byte-swapped I32 loads.", "CPU");
@@ -74,17 +78,11 @@ static void MMIOAwareStore(void* _ctx, unsigned int guestaddr, T value) {
   if (swap) {
     value = xe::byte_swap(value);
   }
-  // 4 KB hosts map the physical alias with its offset already applied.
-  // Match ComputeMemoryAddress on hosts that cannot map a 4 KB offset.
-  if (guestaddr >= 0xE0000000 &&
-      xe::memory::allocation_granularity() > 0x1000) {
-    guestaddr += 0x1000;
-  }
-
   auto ctx = reinterpret_cast<ppc::PPCContext*>(_ctx);
-  auto gaddr = ctx->processor->memory()->LookupVirtualMappedRange(guestaddr);
+  auto* memory = ctx->processor->memory();
+  auto gaddr = memory->LookupVirtualMappedRange(guestaddr);
   if (!gaddr) {
-    *reinterpret_cast<T*>(ctx->virtual_membase + guestaddr) = value;
+    *memory->TranslateVirtual<T*>(guestaddr) = value;
   } else {
     value = xe::byte_swap(value);
     gaddr->write(nullptr, gaddr->callback_context, guestaddr, value);
@@ -95,20 +93,20 @@ template <typename T, bool swap>
 static T MMIOAwareLoad(void* _ctx, unsigned int guestaddr) {
   T value;
 
-  if (guestaddr >= 0xE0000000 &&
-      xe::memory::allocation_granularity() > 0x1000) {
-    guestaddr += 0x1000;
-  }
-
   auto ctx = reinterpret_cast<ppc::PPCContext*>(_ctx);
-  auto gaddr = ctx->processor->memory()->LookupVirtualMappedRange(guestaddr);
+  auto* memory = ctx->processor->memory();
+  auto gaddr = memory->LookupVirtualMappedRange(guestaddr);
   if (!gaddr) {
-    value = *reinterpret_cast<T*>(ctx->virtual_membase + guestaddr);
+    value = *memory->TranslateVirtual<T*>(guestaddr);
     if (swap) {
       value = xe::byte_swap(value);
     }
   } else {
     value = gaddr->read(nullptr, gaddr->callback_context, guestaddr);
+    // Match a plain LDR or a combined LDR + REV, respectively.
+    if (!swap) {
+      value = xe::byte_swap(value);
+    }
   }
   return value;
 }
@@ -615,90 +613,97 @@ static const vec128_t kStvlShuffle =
     vec128b(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
 static const vec128_t kStvrSwapMask = vec128b(static_cast<uint8_t>(0x83));
 
+// The x86-64 Android native bridge fails to deliver faults for translated
+// SIMD/FP loads and stores. Such faults are expected for write watches and
+// deferred readbacks. Choose the workaround when generating the code, so
+// native ARM devices still use single instructions without a runtime check.
+static bool NeedsIntegerGuestMemoryAccess() {
+#if XE_PLATFORM_ANDROID
+  static const bool translated = [] {
+    char abi[PROP_VALUE_MAX] = {};
+    __system_property_get("ro.product.cpu.abi", abi);
+    return std::strcmp(abi, "x86_64") == 0;
+  }();
+  return translated;
+#else
+  return false;
+#endif
+}
+
+static void LoadGuestVector(A64Emitter& e, QReg dest, XReg address) {
+  if (NeedsIntegerGuestMemoryAccess()) {
+    e.LDP(X9, X10, address, 0);
+    e.FMOV(dest.toD(), X9);
+    e.FMOV(dest.Delem()[1], X10);
+  } else {
+    e.LDR(dest, address);
+  }
+}
+
+static void StoreGuestVector(A64Emitter& e, QReg src, XReg address) {
+  if (NeedsIntegerGuestMemoryAccess()) {
+    e.FMOV(X9, src.toD());
+    e.FMOV(X10, src.Delem()[1]);
+    e.STP(X9, X10, address, 0);
+  } else {
+    e.STR(src, address);
+  }
+}
+
+template <typename T>
+XReg ComputeMemoryAddress(A64Emitter& e, const T& guest,
+                          WReg address_register = W3, uint32_t offset = 0) {
+  const XReg result = address_register.toX();
+  const bool emulate_alias = xe::memory::allocation_granularity() > 0x1000;
+  if (guest.is_constant) {
+    uint32_t address = static_cast<uint32_t>(guest.constant()) + offset;
+    if (emulate_alias && address >= 0xE0000000 && address < 0xFFD00000) {
+      address += 0x1000;
+    }
+    if (oaknut::AddSubImm::is_valid(address)) {
+      e.ADD(result, e.GetMembaseReg(), address);
+    } else {
+      e.MOV(address_register, address);
+      e.ADD(result, e.GetMembaseReg(), result);
+    }
+    return result;
+  }
+
+  // Wrap the guest addition at 32 bits before testing the physical alias.
+  // Use ADD/SUB immediates for common positive and negative displacements.
+  WReg address = guest.reg().toW();
+  if (offset) {
+    if (oaknut::AddSubImm::is_valid(offset)) {
+      e.ADD(W0, address, offset);
+    } else if (oaknut::AddSubImm::is_valid(0u - offset)) {
+      e.SUB(W0, address, 0u - offset);
+    } else {
+      e.MOV(W0, offset);
+      e.ADD(W0, address, W0);
+    }
+    address = W0;
+  }
+  if (emulate_alias) {
+    // Match Memory::LookupHeap. Only the 4 KB physical heap gets this
+    // offset. The reserved top 3 MB must never wrap into low guest memory.
+    e.LSR(W1, address, 20);
+    e.SUB(W1, W1, 0xE00);
+    e.CMP(W1, 0x1FD);
+    e.CSET(W1, Cond::LO);
+    e.ADD(W0, address, W1, LSL, 12);
+    address = W0;
+  }
+  // Ignore the undefined upper half of a guest register without a MOV.
+  e.ADD(result, e.GetMembaseReg(), address, UXTW);
+  return result;
+}
+
 template <typename T>
 XReg ComputeMemoryAddressOffset(A64Emitter& e, const T& guest, const T& offset,
                                 WReg address_register = W3) {
   assert_true(offset.is_constant);
-  const int32_t offset_const = static_cast<int32_t>(offset.constant());
-
-  if (guest.is_constant) {
-    uint32_t address = static_cast<uint32_t>(guest.constant());
-    address += offset_const;
-    if (address < 0x80000000) {
-      e.MOV(address_register.toX(), address);
-      e.ADD(address_register.toX(), e.GetMembaseReg(), address_register.toX());
-      return address_register.toX();
-    } else {
-      if (address >= 0xE0000000 &&
-          xe::memory::allocation_granularity() > 0x1000) {
-        e.MOV(W0, address + 0x1000);
-      } else {
-        e.MOV(W0, address);
-      }
-      e.ADD(address_register.toX(), e.GetMembaseReg(), X0);
-      return address_register.toX();
-    }
-  } else {
-    if (xe::memory::allocation_granularity() > 0x1000) {
-      // Emulate the 4 KB physical address offset in 0xE0000000+ when can't do
-      // it via memory mapping.
-      e.MOV(W0, 0xE0000000 - offset_const);
-      e.CMP(guest.reg().toW(), W0);
-      e.CSET(W0, Cond::HS);
-      e.ADD(W0, guest.reg().toW(), W0, LSL, 12);
-    } else {
-      // Clear the top 32 bits, as they are likely garbage.
-      // TODO(benvanik): find a way to avoid doing this.
-      e.MOV(W0, guest.reg().toW());
-    }
-    // Guest addresses are 32-bit and wrap on addition.
-    e.MOV(W1, offset_const);
-    e.ADD(W0, W0, W1);
-
-    e.ADD(address_register.toX(), e.GetMembaseReg(), X0);
-    return address_register.toX();
-  }
-}
-
-// Note: most *should* be aligned, but needs to be checked!
-template <typename T>
-XReg ComputeMemoryAddress(A64Emitter& e, const T& guest,
-                          WReg address_register = W3) {
-  if (guest.is_constant) {
-    // TODO(benvanik): figure out how to do this without a temp.
-    // Since the constant is often 0x8... if we tried to use that as a
-    // displacement it would be sign extended and mess things up.
-    const uint32_t address = static_cast<uint32_t>(guest.constant());
-    if (address < 0x80000000) {
-      e.MOV(W0, address);
-      e.ADD(address_register.toX(), e.GetMembaseReg(), X0);
-      return address_register.toX();
-    } else {
-      if (address >= 0xE0000000 &&
-          xe::memory::allocation_granularity() > 0x1000) {
-        e.MOV(W0, address + 0x1000u);
-      } else {
-        e.MOV(W0, address);
-      }
-      e.ADD(address_register.toX(), e.GetMembaseReg(), X0);
-      return address_register.toX();
-    }
-  } else {
-    if (xe::memory::allocation_granularity() > 0x1000) {
-      // Emulate the 4 KB physical address offset in 0xE0000000+ when can't do
-      // it via memory mapping.
-      e.MOV(W0, 0xE0000000);
-      e.CMP(guest.reg().toW(), W0);
-      e.CSET(W0, Cond::HS);
-      e.ADD(W0, guest.reg().toW(), W0, LSL, 12);
-    } else {
-      // Clear the top 32 bits, as they are likely garbage.
-      // TODO(benvanik): find a way to avoid doing this.
-      e.MOV(W0, guest.reg().toW());
-    }
-    e.ADD(address_register.toX(), e.GetMembaseReg(), X0);
-    return address_register.toX();
-  }
+  return ComputeMemoryAddress(e, guest, address_register,
+                              static_cast<uint32_t>(offset.constant()));
 }
 
 // ============================================================================
@@ -841,7 +846,7 @@ struct LVL_V128 : Sequence<LVL_V128, I<OPCODE_LVL, V128Op, I64Op>> {
     e.AND(W0, address.toW(), 0xF);
     e.SUB(X1, address, X0);
 
-    e.LDR(Q2, X1);
+    LoadGuestVector(e, Q2, X1);
 
     e.MOV(X2, e.GetVConstPtr());
     e.LDR(Q0, X2, e.GetVConstOffset(VByteSwapMask));
@@ -862,7 +867,7 @@ struct LVR_V128 : Sequence<LVR_V128, I<OPCODE_LVR, V128Op, I64Op>> {
     e.CBZ(W0, done);
 
     e.SUB(X1, address, X0);
-    e.LDR(Q2, X1);
+    LoadGuestVector(e, Q2, X1);
 
     e.MOV(X2, e.GetVConstPtr());
     e.LDR(Q0, X2, e.GetVConstOffset(VByteSwapMask));
@@ -887,7 +892,7 @@ struct STVL_V128 : Sequence<STVL_V128, I<OPCODE_STVL, VoidOp, I64Op, V128Op>> {
     e.AND(W0, address.toW(), 0xF);
     e.SUB(X1, address, X0);
 
-    e.LDR(Q2, X1);
+    LoadGuestVector(e, Q2, X1);
 
     e.MOV(X2, reinterpret_cast<uintptr_t>(&kStvlShuffle));
     e.LDR(Q0, X2);
@@ -909,7 +914,7 @@ struct STVL_V128 : Sequence<STVL_V128, I<OPCODE_STVL, VoidOp, I64Op, V128Op>> {
     e.MOVI(Q1.B16(), 0x80);
     e.CMHS(Q1.B16(), Q0.B16(), Q1.B16());
     e.BSL(Q1.B16(), Q2.B16(), shuffled.B16());
-    e.STR(Q1, X1);
+    StoreGuestVector(e, Q1, X1);
   }
 };
 EMITTER_OPCODE_TABLE(OPCODE_STVL, STVL_V128);
@@ -923,7 +928,7 @@ struct STVR_V128 : Sequence<STVR_V128, I<OPCODE_STVR, VoidOp, I64Op, V128Op>> {
     e.CBZ(W0, done);
 
     e.SUB(X1, address, X0);
-    e.LDR(Q2, X1);
+    LoadGuestVector(e, Q2, X1);
 
     e.MOV(X2, reinterpret_cast<uintptr_t>(&kStvlShuffle));
     e.LDR(Q0, X2);
@@ -951,7 +956,7 @@ struct STVR_V128 : Sequence<STVR_V128, I<OPCODE_STVR, VoidOp, I64Op, V128Op>> {
     e.MOVI(Q1.B16(), 0x80);
     e.CMHS(Q1.B16(), Q0.B16(), Q1.B16());
     e.BSL(Q1.B16(), Q2.B16(), shuffled.B16());
-    e.STR(Q1, X1);
+    StoreGuestVector(e, Q1, X1);
 
     e.l(done);
   }
@@ -965,19 +970,7 @@ struct ATOMIC_COMPARE_EXCHANGE_I32
     : Sequence<ATOMIC_COMPARE_EXCHANGE_I32,
                I<OPCODE_ATOMIC_COMPARE_EXCHANGE, I8Op, I64Op, I32Op, I32Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    if (xe::memory::allocation_granularity() > 0x1000) {
-      // Emulate the 4 KB physical address offset in 0xE0000000+ when can't do
-      // it via memory mapping.
-      e.MOV(W3, 0xE0000000);
-      e.CMP(i.src1.reg().toW(), W3);
-      e.CSET(W1, Cond::HS);
-      e.ADD(W1, i.src1.reg().toW(), W1, LSL, 12);
-    } else {
-      e.MOV(W1, i.src1.reg().toW());
-    }
-    e.ADD(X1, e.GetMembaseReg(), X1);
-
-    const XReg address = X1;
+    const XReg address = ComputeMemoryAddress(e, i.src1, W1);
     const WReg expected = i.src2;
     const WReg desired = i.src3;
     const WReg status = W0;
@@ -1015,19 +1008,7 @@ struct ATOMIC_COMPARE_EXCHANGE_I64
     : Sequence<ATOMIC_COMPARE_EXCHANGE_I64,
                I<OPCODE_ATOMIC_COMPARE_EXCHANGE, I8Op, I64Op, I64Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    if (xe::memory::allocation_granularity() > 0x1000) {
-      // Emulate the 4 KB physical address offset in 0xE0000000+ when can't do
-      // it via memory mapping.
-      e.MOV(W3, 0xE0000000);
-      e.CMP(i.src1.reg(), X3);
-      e.CSET(W1, Cond::HS);
-      e.ADD(W1, i.src1.reg().toW(), W1, LSL, 12);
-    } else {
-      e.MOV(W1, i.src1.reg().toW());
-    }
-    e.ADD(X1, e.GetMembaseReg(), X1);
-
-    const XReg address = X1;
+    const XReg address = ComputeMemoryAddress(e, i.src1, W1);
     const XReg expected = i.src2;
     const XReg desired = i.src3;
     const XReg status = X0;
@@ -2059,7 +2040,12 @@ struct LOAD_I64 : Sequence<LOAD_I64, I<OPCODE_LOAD, I64Op, I64Op>> {
 struct LOAD_F32 : Sequence<LOAD_F32, I<OPCODE_LOAD, F32Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
     auto addr_reg = ComputeMemoryAddress(e, i.src1);
-    e.LDR(i.dest, addr_reg);
+    if (NeedsIntegerGuestMemoryAccess()) {
+      e.LDR(W9, addr_reg);
+      e.FMOV(i.dest.reg(), W9);
+    } else {
+      e.LDR(i.dest, addr_reg);
+    }
     if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
       assert_always("not implemented yet");
     }
@@ -2073,7 +2059,12 @@ struct LOAD_F32 : Sequence<LOAD_F32, I<OPCODE_LOAD, F32Op, I64Op>> {
 struct LOAD_F64 : Sequence<LOAD_F64, I<OPCODE_LOAD, F64Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
     auto addr_reg = ComputeMemoryAddress(e, i.src1);
-    e.LDR(i.dest, addr_reg);
+    if (NeedsIntegerGuestMemoryAccess()) {
+      e.LDR(X9, addr_reg);
+      e.FMOV(i.dest.reg(), X9);
+    } else {
+      e.LDR(i.dest, addr_reg);
+    }
     if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
       assert_always("not implemented yet");
     }
@@ -2087,7 +2078,7 @@ struct LOAD_F64 : Sequence<LOAD_F64, I<OPCODE_LOAD, F64Op, I64Op>> {
 struct LOAD_V128 : Sequence<LOAD_V128, I<OPCODE_LOAD, V128Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
     auto addr_reg = ComputeMemoryAddress(e, i.src1);
-    e.LDR(i.dest, addr_reg);
+    LoadGuestVector(e, i.dest.reg(), addr_reg);
     if (i.instr->flags & LoadStoreFlags::LOAD_STORE_BYTE_SWAP) {
       // Reverse upper and lower 64-bit halfs
       e.REV64(i.dest.reg().B16(), i.dest.reg().B16());
@@ -2351,6 +2342,9 @@ struct STORE_F32 : Sequence<STORE_F32, I<OPCODE_STORE, VoidOp, I64Op, F32Op>> {
       if (i.src2.is_constant) {
         e.MOV(W0, i.src2.value->constant.i32);
         e.STR(W0, addr_reg);
+      } else if (NeedsIntegerGuestMemoryAccess()) {
+        e.FMOV(W9, i.src2.reg());
+        e.STR(W9, addr_reg);
       } else {
         e.STR(i.src2, addr_reg);
       }
@@ -2373,6 +2367,9 @@ struct STORE_F64 : Sequence<STORE_F64, I<OPCODE_STORE, VoidOp, I64Op, F64Op>> {
       if (i.src2.is_constant) {
         e.MOV(X0, i.src2.value->constant.i64);
         e.STR(X0, addr_reg);
+      } else if (NeedsIntegerGuestMemoryAccess()) {
+        e.FMOV(X9, i.src2.reg());
+        e.STR(X9, addr_reg);
       } else {
         e.STR(i.src2, addr_reg);
       }
@@ -2395,13 +2392,13 @@ struct STORE_V128
       e.REV64(Q0.B16(), i.src2.reg().B16());
       // Reverse the 64-bit halfs themselves
       e.EXT(Q0.B16(), Q0.B16(), Q0.B16(), 8);
-      e.STR(Q0, addr_reg);
+      StoreGuestVector(e, Q0, addr_reg);
     } else {
       if (i.src2.is_constant) {
         e.LoadConstantV(Q0, i.src2.constant());
-        e.STR(Q0, addr_reg);
+        StoreGuestVector(e, Q0, addr_reg);
       } else {
-        e.STR(i.src2, addr_reg);
+        StoreGuestVector(e, i.src2.reg(), addr_reg);
       }
     }
     if (IsTracingData()) {
@@ -2422,88 +2419,28 @@ struct CACHE_CONTROL
     : Sequence<CACHE_CONTROL,
                I<OPCODE_CACHE_CONTROL, VoidOp, I64Op, OffsetOp>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    bool is_clflush = false, is_prefetch = false;
     switch (CacheControlType(i.instr->flags)) {
       case CacheControlType::CACHE_CONTROL_TYPE_DATA_TOUCH:
-      case CacheControlType::CACHE_CONTROL_TYPE_DATA_TOUCH_FOR_STORE:
-        is_prefetch = true;
+      case CacheControlType::CACHE_CONTROL_TYPE_DATA_TOUCH_FOR_STORE: {
+        const XReg address = ComputeMemoryAddress(e, i.src1, W0);
+        e.PRFM(PrfOp::PLDL1KEEP, address);
+        if (i.src2.value >= 128) {
+          assert_true(i.src2.value == 128);
+          // Prefetch the other 64-byte half of the guest cache line too.
+          e.EOR(address, address, 64);
+          e.PRFM(PrfOp::PLDL1KEEP, address);
+        }
         break;
+      }
       case CacheControlType::CACHE_CONTROL_TYPE_DATA_STORE:
       case CacheControlType::CACHE_CONTROL_TYPE_DATA_STORE_AND_FLUSH:
-        is_clflush = true;
+        // Host cache maintenance is unavailable on some platforms. A data
+        // synchronization barrier applies to the whole domain in one go.
+        e.DSB(BarrierOp::ISH);
         break;
       default:
         assert_unhandled_case(CacheControlType(i.instr->flags));
-        return;
-    }
-    size_t cache_line_size = i.src2.value;
-
-    XReg addr = X0;
-    uint32_t address_constant;
-    if (i.src1.is_constant) {
-      // TODO(benvanik): figure out how to do this without a temp.
-      // Since the constant is often 0x8... if we tried to use that as a
-      // displacement it would be sign extended and mess things up.
-      address_constant = static_cast<uint32_t>(i.src1.constant());
-      if (address_constant < 0x80000000) {
-        e.ADD(addr, e.GetMembaseReg(), address_constant);
-      } else {
-        if (address_constant >= 0xE0000000 &&
-            xe::memory::allocation_granularity() > 0x1000) {
-          e.MOV(X1, address_constant + 0x1000);
-        } else {
-          e.MOV(X1, address_constant);
-        }
-        e.ADD(addr, e.GetMembaseReg(), X1);
-      }
-    } else {
-      if (xe::memory::allocation_granularity() > 0x1000) {
-        // Emulate the 4 KB physical address offset in 0xE0000000+ when can't do
-        // it via memory mapping.
-        e.MOV(X1, 0xE0000000);
-        e.CMP(i.src1.reg(), X1);
-        e.CSET(X1, Cond::HS);
-        e.ADD(X1, i.src1.reg(), X1, LSL, 12);
-      } else {
-        // Clear the top 32 bits, as they are likely garbage.
-        e.MOV(W1, i.src1.reg().toW());
-      }
-      e.ADD(addr, e.GetMembaseReg(), X1);
-    }
-
-    if (is_clflush) {
-      // TODO(wunkolo): These kind of cache-maintenance instructions cause an
-      // illegal-instruction on windows, but is trapped to proper EL1 code on
-      // Linux. Need a way to do cache-maintenance on Windows-Arm
-      // e.DC(DcOp::CIVAC, addr);
-
-      // Full data sync
-      e.DSB(BarrierOp::ISH);
-    }
-    if (is_prefetch) {
-      e.PRFM(PrfOp::PLDL1KEEP, addr);
-    }
-
-    if (cache_line_size >= 128) {
-      // Prefetch the other 64 bytes of the 128-byte cache line.
-      if (i.src1.is_constant && address_constant < 0x80000000) {
-        e.ADD(addr, e.GetMembaseReg(), address_constant ^ 64);
-      } else {
-        e.EOR(X1, X1, 64);
-      }
-      if (is_clflush) {
-        // TODO(wunkolo): These kind of cache-maintenance instructions cause an
-        // illegal-instruction on windows, but is trapped to proper EL1 code on
-        // Linux. Need a way to do cache-maintenance on Windows-Arm
-        // e.DC(DcOp::CIVAC, addr);
-
-        // Full data sync
-        e.DSB(BarrierOp::ISH);
-      }
-      if (is_prefetch) {
-        e.PRFM(PrfOp::PLDL1KEEP, addr);
-      }
-      assert_true(cache_line_size == 128);
+        break;
     }
   }
 };

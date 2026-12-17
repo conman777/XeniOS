@@ -18,6 +18,7 @@
 
     <application
         android:allowBackup="false"
+        android:extractNativeLibs="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"
@@ -38,6 +39,7 @@
 
         <activity
             android:name="jp.xenios.emulator.GpuTraceViewerActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density"
             android:exported="false"
             android:label="@string/activity_label_gpu_trace_viewer"
             android:screenOrientation="sensorLandscape"
@@ -45,6 +47,7 @@
 
         <activity
             android:name="jp.xenios.emulator.EmulatorActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density"
             android:exported="false"
             android:label="@string/activity_label_emulator"
             android:screenOrientation="sensorLandscape"

@@ -422,11 +422,13 @@ int InstrEmit_crxor(PPCHIRBuilder& f, const InstrData& i) {
 }
 
 int InstrEmit_mcrf(PPCHIRBuilder& f, const InstrData& i) {
-  uint32_t crfd = i.XL.BO >> 2;
-  Value* bi = f.LoadCR(i.XL.BI >> 2);
-
-  f.StoreCR(crfd, bi);
-  f.UpdateCR(crfd, bi);
+  const uint32_t dest = i.XL.BO >> 2;
+  const uint32_t source = i.XL.BI >> 2;
+  if (dest != source) {
+    for (uint32_t bit = 0; bit < 4; ++bit) {
+      f.StoreCRField(dest, bit, f.LoadCRField(source, bit));
+    }
+  }
   return 0;
 }
 

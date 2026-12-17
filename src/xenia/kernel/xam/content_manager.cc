@@ -583,7 +583,8 @@ void ContentManager::CloseOpenedFilesFromContent(
                                                  resolved_path);
 
   for (const object_ref<XFile>& file : all_files_handles) {
-    std::string file_path = file->entry()->absolute_path();
+    const auto& file_path =
+        file->file() ? file->entry()->absolute_path() : file->absolute_path();
     bool is_file_inside_content = utf8::starts_with(file_path, resolved_path);
 
     if (is_file_inside_content) {

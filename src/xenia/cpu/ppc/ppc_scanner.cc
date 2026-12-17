@@ -39,6 +39,7 @@ bool PPCScanner::IsRestGprLr(uint32_t address) {
 }
 
 bool PPCScanner::Scan(GuestFunction* function, FunctionDebugInfo* debug_info) {
+  reads_fpscr_ = false;
   // This is a simple basic block analyizer. It walks the start address to the
   // end address looking for branches. Each span of instructions between
   // branches is considered a basic block. When the last blr (that has no
@@ -75,6 +76,13 @@ bool PPCScanner::Scan(GuestFunction* function, FunctionDebugInfo* debug_info) {
     }
 
     auto opcode = LookupOpcode(code);
+    // Scalar record forms copy FPSCR status into CR1. mffs and mcrfs
+    // can consume status from earlier, non-recording arithmetic too.
+    const uint32_t primary = code >> 26;
+    if (((primary == 59 || primary == 63) && (code & 1)) ||
+        opcode == PPCOpcode::mffsx || opcode == PPCOpcode::mcrfs) {
+      reads_fpscr_ = true;
+    }
 
     PPCDecodeData d;
     d.address = address;

@@ -13,7 +13,10 @@
 #include <array>
 #include <atomic>
 #include <bitset>
+#include <fstream>
 #include <memory>
+#include <mutex>
+#include <string>
 #include <vector>
 #include "xenia/base/mutex.h"
 #include "xenia/base/reversible_admission_gate.h"
@@ -41,6 +44,14 @@ class InputSystem {
   X_STATUS Setup();
 
   void AddDriver(std::unique_ptr<InputDriver> driver);
+
+  // Called when a diagnostic savestate restore completes so timedemo replay or
+  // recording aligns frame 0 with the restored scene.
+  void OnSaveStateRestored();
+  // Called on each presented guest frame (Swap) from any backend.
+  static void NotifyGuestFramePresented();
+  // Current replay-relative guest frame, or -1 if input replay is inactive.
+  static int64_t GetActiveReplayFrame();
 
   X_RESULT GetCapabilities(uint32_t user_index, uint32_t flags,
                            X_INPUT_CAPABILITIES* out_caps);
@@ -125,6 +136,46 @@ class InputSystem {
   // complete input save-state participant because driver-internal background
   // state has not yet joined this boundary.
   ReversibleAdmissionGate save_state_admission_gate_;
+
+  // Predefined timedemo replay & live input recording (slot 0).
+  struct ReplaySegment {
+    uint64_t start_frame = 0;
+    uint64_t end_frame = 0;
+    int16_t lx0 = 0, ly0 = 0, rx0 = 0, ry0 = 0;
+    int16_t lx1 = 0, ly1 = 0, rx1 = 0, ry1 = 0;
+    uint8_t lt = 0, rt = 0;
+    uint16_t buttons = 0;
+    bool ramp = false;
+    std::string label;
+  };
+  bool LoadReplayFile(const std::string& path);
+  bool OpenRecordFile(const std::string& path);
+  bool SampleReplayGamepad(uint64_t path_frame, X_INPUT_GAMEPAD* out_gamepad,
+                           size_t* segment_index_out);
+  void OnGuestFramePresentedInternal(uint64_t global_frame);
+
+  std::mutex timedemo_mutex_;
+  bool replay_loaded_ = false;
+  bool replay_wait_for_restore_ = false;
+  bool replay_armed_ = false;
+  bool replay_started_logged_ = false;
+  bool replay_completed_logged_ = false;
+  uint64_t replay_origin_frame_ = 0;
+  uint64_t replay_warmup_frames_ = 0;
+  uint64_t replay_total_frames_ = 0;
+  uint64_t replay_start_host_ms_ = 0;
+  uint32_t replay_packet_number_ = 1;
+  size_t replay_last_logged_segment_ = SIZE_MAX;
+  X_INPUT_GAMEPAD replay_last_gamepad_ = {};
+  std::vector<ReplaySegment> replay_segments_;
+
+  bool record_active_ = false;
+  bool record_has_last_ = false;
+  uint64_t record_origin_frame_ = 0;
+  uint64_t record_last_frame_ = 0;
+  X_INPUT_GAMEPAD record_last_gamepad_ = {};
+  std::string record_path_;
+  std::ofstream record_file_;
 };
 
 }  // namespace hid

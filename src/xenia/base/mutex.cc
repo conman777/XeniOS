@@ -88,7 +88,11 @@ inline int futex_wake(std::atomic<uint32_t>* addr, int count) {
                  0);
 }
 
+// Bionic already caches the thread ID in TLS. Issuing a syscall for each
+// recursive or uncontended lock defeats the fast path on Android.
+#if !XE_PLATFORM_ANDROID
 inline pid_t gettid() { return static_cast<pid_t>(syscall(SYS_gettid)); }
+#endif
 
 }  // namespace
 
@@ -117,11 +121,17 @@ void xe_global_mutex::lock() {
 void xe_global_mutex::lock_slow() {
   pid_t self = gettid();
 
-  // Spin phase
+  // Spin phase (test-and-test-and-set to avoid exclusive cache-line thrashing
+  // across contended ARM64/x64 cores).
   for (int i = 0; i < XE_LINUX_MUTEX_SPINCOUNT; ++i) {
+    if (state_.load(std::memory_order_relaxed) != 0) {
 #if XE_ARCH_AMD64 == 1
-    _mm_pause();
+      _mm_pause();
+#elif XE_ARCH_ARM64 == 1
+      __asm__ __volatile__("yield" ::: "memory");
 #endif
+      continue;
+    }
     uint32_t expected = 0;
     if (state_.compare_exchange_strong(expected, 1, std::memory_order_acquire,
                                        std::memory_order_relaxed)) {
@@ -201,11 +211,16 @@ void xe_fast_mutex::lock() {
 }
 
 void xe_fast_mutex::lock_slow() {
-  // Spin phase
+  // Spin phase (test-and-test-and-set).
   for (int i = 0; i < XE_LINUX_MUTEX_SPINCOUNT; ++i) {
+    if (state_.load(std::memory_order_relaxed) != 0) {
 #if XE_ARCH_AMD64 == 1
-    _mm_pause();
+      _mm_pause();
+#elif XE_ARCH_ARM64 == 1
+      __asm__ __volatile__("yield" ::: "memory");
 #endif
+      continue;
+    }
     uint32_t expected = 0;
     if (state_.compare_exchange_strong(expected, 1, std::memory_order_acquire,
                                        std::memory_order_relaxed)) {

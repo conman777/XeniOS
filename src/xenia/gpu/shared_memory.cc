@@ -9,6 +9,11 @@
 
 #include "xenia/gpu/shared_memory.h"
 
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <new>
+
 #include "xenia/base/assert.h"
 #include "xenia/base/bit_range.h"
 #include "xenia/base/logging.h"
@@ -53,45 +58,106 @@ XE_FORCEINLINE void AndValidFlag(uint64_t* ptr, uint64_t value) {
 namespace xe {
 namespace gpu {
 
+// Keep the exact bytes sent to the GPU, never just a hash. Assign slots in
+// upload order so buffers at regular guest address intervals don't evict
+// each other. Large streaming uploads bypass the bounded working set.
+struct SharedMemory::CpuUploadCache {
+  static constexpr uint32_t kPageSize = 4096;
+  static constexpr uint32_t kSlots = 4096;
+  static constexpr uint32_t kMaxPages = 512;
+  static_assert(kSlots < UINT16_MAX);
+  std::array<uint16_t, kBufferSize / kPageSize> slots;
+  std::array<uint32_t, kSlots> owners;
+  uint32_t next;
+  alignas(XE_HOST_CACHE_LINE_SIZE) uint8_t bytes[kSlots * kPageSize];
+
+  CpuUploadCache() { Clear(); }
+  void Clear() {
+    slots.fill(UINT16_MAX);
+    owners.fill(UINT32_MAX);
+    next = 0;
+  }
+  void Invalidate(uint32_t first, uint32_t last) {
+    std::fill_n(slots.data() + first, last - first + 1, UINT16_MAX);
+  }
+
+  uint8_t* Find(uint32_t first, uint32_t count) {
+    const uint32_t slot = slots[first];
+    if (count > kMaxPages || slot + count > kSlots) {
+      return nullptr;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+      // A range may have been split, replaced or invalidated in the middle.
+      if (slots[first + i] != slot + i || owners[slot + i] != first + i) {
+        return nullptr;
+      }
+    }
+    return bytes + slot * kPageSize;
+  }
+
+  uint8_t* Store(uint32_t first, uint32_t count, uint8_t* src) {
+    if (count > kMaxPages) {
+      Invalidate(first, first + count - 1);
+      return src;
+    }
+    uint8_t* dest = Find(first, count);
+    if (!dest) {
+      if (next + count > kSlots) {
+        next = 0;
+      }
+      dest = bytes + next * kPageSize;
+      for (uint32_t i = 0; i < count; ++i) {
+        slots[first + i] = uint16_t(next + i);
+        owners[next + i] = first + i;
+      }
+      next += count;
+    }
+    std::memcpy(dest, src, count * kPageSize);
+    return dest;
+  }
+};
+
 SharedMemory::SharedMemory(Memory& memory) : memory_(memory) {
+#if XE_PLATFORM_ANDROID
+  // Uploads must start on a guest page. Rounding an index buffer down to
+  // 16 KiB can point at an entirely unrelated, uncommitted allocation.
+  // PhysicalHeap already expands write watches to the host page size.
+  page_size_log2_ = 12;
+#else
   page_size_log2_ = xe::log2_ceil(uint32_t(xe::memory::page_size()));
+#endif
 }
 
 SharedMemory::~SharedMemory() { ShutdownCommon(); }
 
-bool SharedMemory::InitializeCommon() {
+bool SharedMemory::InitializeCommon(bool cache_cpu_uploads) {
+  // Alternating valid and invalid pages give at most one range per pair.
+  if (!upload_ranges_.data() ||
+      (kBufferSize >> page_size_log2_) > MAX_UPLOAD_RANGES * 2) {
+    XELOGE("SharedMemory: Unable to allocate sufficient upload ranges");
+    return false;
+  }
   size_t num_system_page_flags_entries =
       ((kBufferSize >> page_size_log2_) + 63) / 64;
   num_system_page_flags_ = static_cast<uint32_t>(num_system_page_flags_entries);
 
-  // Allocate double-buffered valid flags (2x) plus gpu_written (1x) = 3 total
-  // arrays. With 2048 entries per array and 8 bytes per entry, that's 49152
-  // bytes total.
-
-  uint64_t* system_page_flags_base = (uint64_t*)memory::AllocFixed(
-      nullptr, num_system_page_flags_ * 3 * sizeof(uint64_t),
-      memory::AllocationType::kReserveCommit, memory::PageAccess::kReadWrite);
-
-  if (!system_page_flags_base) {
+  assert_true(num_system_page_flags_ <= 32 * 64);
+  const size_t flags_size =
+      2 * num_system_page_flags_entries * sizeof(uint64_t);
+  valid_flags_ = static_cast<uint64_t*>(memory::AllocFixed(
+      nullptr, flags_size, memory::AllocationType::kReserveCommit,
+      memory::PageAccess::kReadWrite));
+  if (!valid_flags_) {
     XELOGE("SharedMemory: Failed to allocate system page flags");
     return false;
   }
-
-  // Set up double buffer for valid flags
-  valid_buffer_a_ = system_page_flags_base;
-  valid_buffer_b_ = system_page_flags_base + num_system_page_flags_;
   system_page_flags_valid_and_gpu_written_ =
-      system_page_flags_base + (num_system_page_flags_ * 2);
-
-  // Initialize all buffers to zero
-  memset(valid_buffer_a_, 0, 8 * num_system_page_flags_entries);
-  memset(valid_buffer_b_, 0, 8 * num_system_page_flags_entries);
-  memset(system_page_flags_valid_and_gpu_written_, 0,
-         8 * num_system_page_flags_entries);
-
-  // Initialize atomics - buffer_a is active, buffer_b is staging
-  active_valid_flags_.store(valid_buffer_a_, std::memory_order_relaxed);
-  staging_valid_flags_.store(valid_buffer_b_, std::memory_order_relaxed);
+      valid_flags_ + num_system_page_flags_;
+  std::memset(valid_flags_, 0, flags_size);
+  cpu_upload_blocks_ = 0;
+  if (cache_cpu_uploads && page_size_log2_ == 12) {
+    cpu_upload_cache_.reset(new (std::nothrow) CpuUploadCache);
+  }
 
   memory_invalidation_callback_handle_ =
       memory_.RegisterPhysicalMemoryInvalidationCallback(
@@ -147,39 +213,35 @@ void SharedMemory::ShutdownCommon() {
   host_gpu_memory_sparse_allocated_.shrink_to_fit();
   host_gpu_memory_sparse_granularity_log2_ = UINT32_MAX;
 
-  // Free the double-buffered allocation (valid_buffer_a_ is the base pointer)
-  if (valid_buffer_a_) {
-    memory::DeallocFixed(valid_buffer_a_, 0,
+  if (valid_flags_) {
+    memory::DeallocFixed(valid_flags_,
+                         2 * num_system_page_flags_ * sizeof(uint64_t),
                          memory::DeallocationType::kRelease);
-    valid_buffer_a_ = nullptr;
-    valid_buffer_b_ = nullptr;
-    active_valid_flags_.store(nullptr, std::memory_order_relaxed);
-    staging_valid_flags_.store(nullptr, std::memory_order_relaxed);
+    valid_flags_ = nullptr;
   }
-
   system_page_flags_valid_and_gpu_written_ = nullptr;
+  cpu_upload_cache_.reset();
   num_system_page_flags_ = 0;
+  cpu_upload_blocks_ = 0;
 }
 
 void SharedMemory::InvalidateAllPages() {
   auto global_lock = global_critical_region_.Acquire();
-
-  // Clear all valid flags in both active and staging buffers
-  uint64_t* active = active_valid_flags_.load(std::memory_order_relaxed);
-  uint64_t* staging = staging_valid_flags_.load(std::memory_order_relaxed);
-
+  if (cpu_upload_cache_) {
+    cpu_upload_cache_->Clear();
+  }
   for (uint32_t i = 0; i < num_system_page_flags_; ++i) {
-    StoreValidFlag(&active[i], 0);
-    StoreValidFlag(&staging[i], 0);
+    StoreValidFlag(&valid_flags_[i], 0);
     StoreValidFlag(&system_page_flags_valid_and_gpu_written_[i], 0);
   }
-
-  // Mark all blocks as dirty and set dirty flag
-  dirty_blocks_.store(0xFFFFFFFF, std::memory_order_relaxed);
-  gpu_written_data_dirty_.store(true, std::memory_order_relaxed);
+  cpu_upload_blocks_ = 0;
 }
 
 void SharedMemory::ClearCache() {
+  if (cpu_upload_cache_) {
+    auto global_lock = global_critical_region_.Acquire();
+    cpu_upload_cache_->Clear();
+  }
   // Keeping GPU-written data, so "invalidated by GPU".
   FireWatches(0, (kBufferSize - 1) >> page_size_log2_, true);
   // No watches now, so no references to the pools accessible by guest threads -
@@ -200,59 +262,22 @@ void SharedMemory::ClearCache() {
 }
 
 void SharedMemory::SetSystemPageBlocksValidWithGpuDataWritten() {
-  // Early exit if no GPU writes occurred since last copy.
-  // This optimization avoids unnecessary 16KB copies every frame.
-  if (!gpu_written_data_dirty_.load(std::memory_order_relaxed)) {
-    return;
-  }
-
-  // Lock-free implementation using double buffering.
-  // Get the staging buffer (not currently being read)
-  uint64_t* staging = staging_valid_flags_.load(std::memory_order_acquire);
-
-  // Partial copying optimization: only copy dirty blocks.
-  // Load and reset the dirty blocks bitmap atomically.
-  uint32_t dirty_mask = dirty_blocks_.exchange(0, std::memory_order_relaxed);
-
-  // Count dirty blocks to decide between partial and full copy.
-  uint32_t dirty_count = xe::bit_count(dirty_mask);
-
-  // Threshold: if >50% of blocks are dirty, full copy is more efficient.
-  if (dirty_count == 0 || dirty_count > 16) {
-    // Full copy: either no blocks marked (race/init) or many blocks dirty.
-    for (uint32_t i = 0; i < num_system_page_flags_; ++i) {
+  // Reusing a partially refreshed staging buffer can resurrect CPU pages
+  // from two frames ago. Clear CPU-only validity in place under the same lock
+  // as MakeRangeValid and MemoryInvalidationCallback. GPU writes and CPU
+  // invalidations already update both bitsets and don't need a separate copy.
+  auto global_lock = global_critical_region_.Acquire();
+  while (cpu_upload_blocks_) {
+    uint32_t block;
+    xe::bit_scan_forward(cpu_upload_blocks_, &block);
+    cpu_upload_blocks_ &= cpu_upload_blocks_ - 1;
+    const uint32_t end = std::min((block + 1) * 64, num_system_page_flags_);
+    for (uint32_t i = block * 64; i < end; ++i) {
       StoreValidFlag(
-          &staging[i],
+          &valid_flags_[i],
           LoadValidFlag(&system_page_flags_valid_and_gpu_written_[i]));
     }
-  } else {
-    // Partial copy: only copy dirty blocks (64 entries per block).
-    while (dirty_mask) {
-      uint32_t block_index;
-      xe::bit_scan_forward(dirty_mask, &block_index);
-      dirty_mask &= ~(1u << block_index);  // Clear this bit
-
-      // Each block is 64 entries.
-      uint32_t entry_offset = block_index * 64;
-      for (uint32_t i = 0; i < 64; ++i) {
-        uint32_t entry = entry_offset + i;
-        StoreValidFlag(
-            &staging[entry],
-            LoadValidFlag(&system_page_flags_valid_and_gpu_written_[entry]));
-      }
-    }
   }
-
-  // Atomically swap buffers - readers will instantly see the new data
-  // Use acq_rel ordering: acquire the old value, release the new one
-  uint64_t* old_active =
-      active_valid_flags_.exchange(staging, std::memory_order_acq_rel);
-
-  // The old active buffer becomes the new staging buffer
-  staging_valid_flags_.store(old_active, std::memory_order_release);
-
-  // Clear dirty flag after successful copy.
-  gpu_written_data_dirty_.store(false, std::memory_order_relaxed);
 }
 
 SharedMemory::GlobalWatchHandle SharedMemory::RegisterGlobalWatch(
@@ -350,9 +375,14 @@ SharedMemory::WatchHandle SharedMemory::WatchMemoryRange(
   return reinterpret_cast<WatchHandle>(range);
 }
 
-void SharedMemory::UnwatchMemoryRange(WatchHandle handle) {
+void SharedMemory::UnwatchMemoryRange(WatchHandle& handle) {
   auto global_lock = global_critical_region_.Acquire();
-  UnlinkWatchRange(reinterpret_cast<WatchRange*>(handle));
+  // FireWatches may have retired this range while we waited for the lock.
+  // A stale copy would insert it into the free list a second time.
+  if (handle) {
+    UnlinkWatchRange(reinterpret_cast<WatchRange*>(handle));
+    handle = nullptr;
+  }
 }
 
 void SharedMemory::FireWatches(uint32_t page_first, uint32_t page_last,
@@ -436,37 +466,9 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length,
   uint32_t last = start + length - 1;
   uint32_t valid_page_first = start >> page_size_log2_;
   uint32_t valid_page_last = last >> page_size_log2_;
-  uint32_t valid_block_first = valid_page_first >> 6;
-  uint32_t valid_block_last = valid_page_last >> 6;
-
   {
     auto global_lock = global_critical_region_.Acquire();
-
-    for (uint32_t i = valid_block_first; i <= valid_block_last; ++i) {
-      uint64_t valid_bits = UINT64_MAX;
-      if (i == valid_block_first) {
-        valid_bits &= ~((uint64_t(1) << (valid_page_first & 63)) - 1);
-      }
-      if (i == valid_block_last && (valid_page_last & 63) != 63) {
-        valid_bits &= (uint64_t(1) << ((valid_page_last & 63) + 1)) - 1;
-      }
-      // SystemPageFlagsBlock& block = system_page_flags_[i];
-      uint64_t* valid_flags =
-          active_valid_flags_.load(std::memory_order_relaxed);
-      OrValidFlag(&valid_flags[i], valid_bits);
-      if (written_by_gpu) {
-        OrValidFlag(&system_page_flags_valid_and_gpu_written_[i], valid_bits);
-        // Mark as dirty to trigger copy in
-        // SetSystemPageBlocksValidWithGpuDataWritten.
-        gpu_written_data_dirty_.store(true, std::memory_order_relaxed);
-        // Mark the specific 64-entry block as dirty for partial copying.
-        // Each bit in dirty_blocks_ represents 64 entries (i >> 6).
-        uint32_t dirty_block_bit = 1u << (i >> 6);
-        dirty_blocks_.fetch_or(dirty_block_bit, std::memory_order_relaxed);
-      } else {
-        AndValidFlag(&system_page_flags_valid_and_gpu_written_[i], ~valid_bits);
-      }
-    }
+    MarkPagesValid(valid_page_first, valid_page_last, written_by_gpu);
   }
 
   if (memory_invalidation_callback_handle_) {
@@ -475,6 +477,75 @@ void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length,
         (valid_page_last - valid_page_first + 1) << page_size_log2_, true,
         false);
   }
+}
+
+// Caller holds the global critical region.
+void SharedMemory::MarkPagesValid(uint32_t valid_page_first,
+                                  uint32_t valid_page_last,
+                                  bool written_by_gpu) {
+  const uint32_t valid_block_first = valid_page_first >> 6;
+  const uint32_t valid_block_last = valid_page_last >> 6;
+  if (written_by_gpu && cpu_upload_cache_) {
+    cpu_upload_cache_->Invalidate(valid_page_first, valid_page_last);
+  }
+  for (uint32_t i = valid_block_first; i <= valid_block_last; ++i) {
+    uint64_t valid_bits = UINT64_MAX;
+    if (i == valid_block_first) {
+      valid_bits &= ~((uint64_t(1) << (valid_page_first & 63)) - 1);
+    }
+    if (i == valid_block_last && (valid_page_last & 63) != 63) {
+      valid_bits &= (uint64_t(1) << ((valid_page_last & 63) + 1)) - 1;
+    }
+    OrValidFlag(&valid_flags_[i], valid_bits);
+    if (written_by_gpu) {
+      OrValidFlag(&system_page_flags_valid_and_gpu_written_[i], valid_bits);
+    } else {
+      AndValidFlag(&system_page_flags_valid_and_gpu_written_[i], ~valid_bits);
+      cpu_upload_blocks_ |= 1u << (i >> 6);
+    }
+  }
+}
+
+uint8_t* SharedMemory::GetUploadSource(uint32_t start, uint32_t length) {
+  memory().ProvideDeferredPhysicalMemoryWrites(start, length);
+  uint8_t* src = memory().TranslatePhysical(start);
+  if (!cpu_upload_cache_) {
+    return src;
+  }
+  assert_zero(start & (CpuUploadCache::kPageSize - 1));
+  assert_zero(length & (CpuUploadCache::kPageSize - 1));
+  auto global_lock = global_critical_region_.Acquire();
+  return cpu_upload_cache_->Store(start >> page_size_log2_,
+                                  length >> page_size_log2_, src);
+}
+
+bool SharedMemory::TryReuseUpload(uint32_t page_first, uint32_t page_count) {
+  if (page_count > CpuUploadCache::kMaxPages) {
+    return false;
+  }
+  auto global_lock = global_critical_region_.Acquire();
+  const uint8_t* cached = cpu_upload_cache_->Find(page_first, page_count);
+  if (!cached) {
+    return false;
+  }
+  const uint32_t start = page_first << page_size_log2_;
+  const uint32_t length = page_count << page_size_log2_;
+  if (memory().GetPhysicalHeap()->QueryRangeAccess(start, start + length - 1) ==
+      memory::PageAccess::kNoAccess) {
+    return false;
+  }
+  // Cover any newly mapped aliases before comparing. Keep the lock through
+  // publication so an intervening write fault will invalidate the result.
+  memory().EnablePhysicalMemoryAccessCallbacks(start, length, true, false);
+  // Also catch host writes bypassing virtual page protection.
+  memory().ProvideDeferredPhysicalMemoryWrites(start, length);
+  if (std::memcmp(cached, memory().TranslatePhysical(start), length)) {
+    return false;
+  }
+  MarkPagesValid(page_first, page_first + page_count - 1, false);
+  ++verified_uploads_;
+  verified_upload_bytes_ += length;
+  return true;
 }
 
 void SharedMemory::UnlinkWatchRange(WatchRange* range) {
@@ -533,7 +604,7 @@ bool SharedMemory::RequestRangeImpl(uint32_t start, uint32_t length) {
 
   // Lockless fast-path: check if all pages are already valid.
   // This avoids lock acquisition for the common case where pages are resident.
-  uint64_t* valid_flags = active_valid_flags_.load(std::memory_order_acquire);
+  uint64_t* valid_flags = valid_flags_;
   if (valid_flags) {
     bool all_valid = true;
     for (uint32_t i = block_first; i <= block_last && all_valid; ++i) {
@@ -579,17 +650,26 @@ bool SharedMemory::RequestRangeImpl(uint32_t start, uint32_t length) {
     return true;
   }
 
+  if (cpu_upload_cache_) {
+    // GPU-written or already-valid pages split one request into disjoint
+    // spans. Only submit changed spans, preserving their address order.
+    unsigned int pending = 0;
+    for (unsigned int i = 0; i < current_upload_range; ++i) {
+      if (!TryReuseUpload(uploads[i].first, uploads[i].second)) {
+        uploads[pending++] = uploads[i];
+      }
+    }
+    if (!pending) {
+      return true;
+    }
+    current_upload_range = pending;
+  }
   return UploadRanges(uploads, current_upload_range);
 }
 
 template <typename T>
 XE_FORCEINLINE XE_NOALIAS static T mod_shift_left(T value, uint32_t by) {
-#if XE_ARCH_AMD64 == 1
-  // arch has modular shifts
-  return value << by;
-#else
   return value << (by % (sizeof(T) * CHAR_BIT));
-#endif
 }
 void SharedMemory::TryFindUploadRange(const uint32_t& block_first,
                                       const uint32_t& block_last,
@@ -598,12 +678,8 @@ void SharedMemory::TryFindUploadRange(const uint32_t& block_first,
                                       uint32_t& range_start,
                                       unsigned int& current_upload_range,
                                       std::pair<uint32_t, uint32_t>* uploads) {
-  // Load the active valid flags buffer - using relaxed ordering since we're
-  // already under the global lock when called from RequestRange
-  uint64_t* valid_flags = active_valid_flags_.load(std::memory_order_relaxed);
-
   for (uint32_t i = block_first; i <= block_last; ++i) {
-    uint64_t block_valid = LoadValidFlag(&valid_flags[i]);
+    uint64_t block_valid = LoadValidFlag(&valid_flags_[i]);
     if (i == block_first) {
       uint64_t block_before = mod_shift_left(uint64_t(1), page_first) - 1;
       block_valid |= block_before;
@@ -658,18 +734,13 @@ void SharedMemory::TryGetNextUploadRange(
       if (!UploadRange_DoBestScanForward(block_valid_from_start, &block_page)) {
         break;
       }
-      if (current_upload_range + 1 < MAX_UPLOAD_RANGES) {
-        uploads[current_upload_range++] =
-            std::make_pair(range_start, (i << 6) + block_page - range_start);
-        // In the next iteration within this block, consider this range valid
-        // since it has been queued for upload.
-        block_valid |= (uint64_t(1) << block_page) - 1;
-        range_start = UINT32_MAX;
-      } else {
-        xe::FatalError(
-            "Hit max upload ranges in shared_memory.cc, tell a dev to "
-            "raise the limit!");
-      }
+      assert_true(current_upload_range < MAX_UPLOAD_RANGES);
+      uploads[current_upload_range++] =
+          std::make_pair(range_start, (i << 6) + block_page - range_start);
+      // In the next iteration within this block, consider this range valid
+      // since it has been queued for upload.
+      block_valid |= (uint64_t(1) << block_page) - 1;
+      range_start = UINT32_MAX;
     }
   }
 }
@@ -721,7 +792,6 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
     }
   }
 
-  uint32_t dirty_blocks_mask = 0;
   for (uint32_t i = block_first; i <= block_last; ++i) {
     uint64_t invalidate_bits = UINT64_MAX;
     if (i == block_first) {
@@ -730,18 +800,14 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
     if (i == block_last && (page_last & 63) != 63) {
       invalidate_bits &= (uint64_t(1) << ((page_last & 63) + 1)) - 1;
     }
-    uint64_t* valid_flags = active_valid_flags_.load(std::memory_order_relaxed);
-    AndValidFlag(&valid_flags[i], ~invalidate_bits);
+    AndValidFlag(&valid_flags_[i], ~invalidate_bits);
     AndValidFlag(&system_page_flags_valid_and_gpu_written_[i],
                  ~invalidate_bits);
-    // Track which 64-entry blocks are dirty for partial copying.
-    dirty_blocks_mask |= (1u << (i >> 6));
   }
 
-  // Mark as dirty since GPU-written flags changed due to CPU invalidation.
-  gpu_written_data_dirty_.store(true, std::memory_order_relaxed);
-  dirty_blocks_.fetch_or(dirty_blocks_mask, std::memory_order_relaxed);
-
+  // This is a CPU invalidation. It removes residency and fires watches, but
+  // does not modify the GPU buffer. Keep the last upload for an exact byte
+  // comparison on the next request. GPU writes discard it in MarkPagesValid.
   FireWatches(page_first, page_last, false);
 
   return std::make_pair(page_first << page_size_log2_,
@@ -761,21 +827,15 @@ bool SharedMemory::PrepareForTraceDownload() {
   uint32_t gpu_written_range_start = UINT32_MAX;
   bool allocation_success = true;
   auto global_lock = global_critical_region_.Acquire();
-  uint64_t* valid_flags = active_valid_flags_.load(std::memory_order_relaxed);
-  // The staging copy of the valid flags is swapped in later with only dirty
-  // blocks refreshed, so it must be invalidated too - otherwise CPU-written
-  // pages become valid again without an upload and never reach the trace.
-  uint64_t* staging_valid_flags =
-      staging_valid_flags_.load(std::memory_order_relaxed);
+  if (cpu_upload_cache_) {
+    cpu_upload_cache_->Clear();
+  }
+  cpu_upload_blocks_ = 0;
   for (uint32_t i = 0; i < num_system_page_flags_; ++i) {
-    // SystemPageFlagsBlock& page_flags_block = system_page_flags_[i];
-    uint64_t previously_valid_block = LoadValidFlag(&valid_flags[i]);
+    uint64_t previously_valid_block = LoadValidFlag(&valid_flags_[i]);
     uint64_t gpu_written_block =
         LoadValidFlag(&system_page_flags_valid_and_gpu_written_[i]);
-    StoreValidFlag(&valid_flags[i], gpu_written_block);
-    if (staging_valid_flags) {
-      StoreValidFlag(&staging_valid_flags[i], gpu_written_block);
-    }
+    StoreValidFlag(&valid_flags_[i], gpu_written_block);
 
     // Fire watches on the invalidated pages.
     uint64_t fire_watches_block = previously_valid_block & ~gpu_written_block;

@@ -193,8 +193,13 @@ X_STATUS AndroidAudioSystem::CreateDriver(size_t,
 }
 AudioDriver* AndroidAudioSystem::CreateDriver(xe::threading::Semaphore* semaphore,
     uint32_t frequency, uint32_t channels, bool need_format_conversion) {
-  return new AndroidAudioDriver(engine_, output_mix_, semaphore, frequency,
-                                 channels, need_format_conversion);
+  auto driver = std::make_unique<AndroidAudioDriver>(
+      engine_, output_mix_, semaphore, frequency, channels,
+      need_format_conversion);
+  if (!driver->Initialize()) {
+    return nullptr;
+  }
+  return driver.release();
 }
 void AndroidAudioSystem::DestroyDriver(AudioDriver* driver) {
   delete driver;

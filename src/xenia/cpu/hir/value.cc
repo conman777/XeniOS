@@ -1222,9 +1222,31 @@ void Value::VectorConvertF2I(Value* other, bool is_unsigned) {
   }
 }
 
+static vec128_t ShiftAcrossBytes(const vec128_t& data, const vec128_t& counts,
+                                 bool left) {
+  vec128_t result;
+  for (int i = 0; i < 16; ++i) {
+    // Bytes within a guest word are in reverse order on the host.
+    const int index = i ^ 3;
+    const unsigned amount = counts.u8[index] & 7;
+    const int neighbor = left ? i + 1 : i - 1;
+    const uint32_t carry =
+        neighbor >= 0 && neighbor < 16 ? data.u8[neighbor ^ 3] : 0;
+    const uint32_t byte = data.u8[index];
+    result.u8[index] =
+        uint8_t(left ? (byte << amount) | (carry >> (8 - amount))
+                     : (byte >> amount) | (carry << (8 - amount)));
+  }
+  return result;
+}
+
 void Value::VectorShl(Value* other, TypeName type) {
   assert_true(this->type == VEC128_TYPE && other->type == VEC128_TYPE);
   switch (type) {
+    case VEC128_TYPE:
+      constant.v128 =
+          ShiftAcrossBytes(constant.v128, other->constant.v128, true);
+      break;
     case INT8_TYPE:
       for (int i = 0; i < 16; i++) {
         constant.v128.u8[i] <<= other->constant.v128.u8[i] & 0x7;
@@ -1249,6 +1271,10 @@ void Value::VectorShl(Value* other, TypeName type) {
 void Value::VectorShr(Value* other, TypeName type) {
   assert_true(this->type == VEC128_TYPE && other->type == VEC128_TYPE);
   switch (type) {
+    case VEC128_TYPE:
+      constant.v128 =
+          ShiftAcrossBytes(constant.v128, other->constant.v128, false);
+      break;
     case INT8_TYPE:
       for (int i = 0; i < 16; i++) {
         constant.v128.u8[i] >>= other->constant.v128.u8[i] & 0x7;

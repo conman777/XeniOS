@@ -29,6 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include "xenia/base/assert.h"
 #include "xenia/base/clock.h"
@@ -41,6 +42,7 @@
 #include "xenia/cpu/backend/a64/a64_tracers.h"
 #include "xenia/cpu/backend/a64/a64_util.h"
 #include "xenia/cpu/hir/hir_builder.h"
+#include "xenia/cpu/ppc/ppc_vmx_estimates.h"
 #include "xenia/cpu/processor.h"
 
 namespace xe {
@@ -58,147 +60,117 @@ using xe::cpu::hir::Instr;
 
 typedef bool (*SequenceSelectFn)(A64Emitter&, const Instr*);
 
-template <typename Fn>
-void EmitWithVmxFpcr(A64Emitter& e, Fn&& emit_op) {
-  // Altivec vector FP runs with non-IEEE flush-to-zero and round-to-nearest.
-  e.MRS(X13, SystemReg::FPCR);
-  e.MOV(X14, X13);
-  e.BFI(X14, XZR, 22, 2);
-  e.ORR(X14, X14, uint64_t(1) << 24);
-  e.MSR(SystemReg::FPCR, X14);
-  emit_op();
-  e.MSR(SystemReg::FPCR, X13);
-}
-
-inline bool IsMulAddOrMulSubDef(const Value* value) {
-  if (!value || !value->def || !value->def->opcode) {
-    return false;
+// Inputs are in PPC precedence order, which differs from the argument
+// order of a multiply-add. Leave the fast path as a single result check.
+// Keep the result in D0 until all aliased inputs have been read.
+inline void EmitFloatResult(A64Emitter& e, DReg dest,
+                            std::initializer_list<DReg> inputs) {
+  oaknut::Label done;
+  e.FCMP(D0, D0);
+  e.B(Cond::VC, done);
+  // Invalid operations without NaN inputs produce a positive quiet NaN.
+  e.FABS(D0, D0);
+  for (auto p = inputs.end(); p != inputs.begin();) {
+    DReg src = *--p;
+    e.FCMP(src, src);
+    e.FCSEL(D0, src, D0, Cond::VS);
   }
-  const auto opcode = value->def->opcode->num;
-  return opcode == OPCODE_MUL_ADD || opcode == OPCODE_MUL_SUB;
+  e.FMOV(X0, D0);
+  e.ORR(X0, X0, uint64_t(1) << 51);
+  e.FMOV(D0, X0);
+  e.l(done);
+  e.FMOV(dest, D0);
 }
 
-inline void EmitPropagateInputNanF64Binary(A64Emitter& e, DReg dest, DReg src1,
-                                           DReg src2, oaknut::Label& no_nan,
-                                           oaknut::Label& done) {
-  constexpr uint64_t kF64QuietBit = uint64_t(1) << 51;
-  oaknut::Label check_src2;
-  oaknut::Label src1_qnan;
-  oaknut::Label src2_qnan;
-
-  e.FCMP(src1, src1);
-  e.B(Cond::VC, check_src2);
-  e.FMOV(X0, src1);
-  e.TST(X0, kF64QuietBit);
-  e.B(Cond::NE, src1_qnan);
-  e.ORR(X0, X0, kF64QuietBit);
-  e.FMOV(dest, X0);
-  e.B(done);
-  e.l(src1_qnan);
-  e.FMOV(dest, src1);
-  e.B(done);
-
-  e.l(check_src2);
-  e.FCMP(src2, src2);
-  e.B(Cond::VC, no_nan);
-  e.FMOV(X0, src2);
-  e.TST(X0, kF64QuietBit);
-  e.B(Cond::NE, src2_qnan);
-  e.ORR(X0, X0, kF64QuietBit);
-  e.FMOV(dest, X0);
-  e.B(done);
-  e.l(src2_qnan);
-  e.FMOV(dest, src2);
-  e.B(done);
+inline DReg FloatInput(A64Emitter& e, const F64Op& input, DReg scratch) {
+  if (!input.is_constant) {
+    return input.reg();
+  }
+  e.LoadConstantV(scratch.toQ(), input.constant());
+  return scratch;
 }
 
-inline void EmitPropagateInputNanF64Ternary(A64Emitter& e, DReg dest, DReg src1,
-                                            DReg src2, DReg src3,
-                                            oaknut::Label& no_nan,
-                                            oaknut::Label& done) {
-  constexpr uint64_t kF64QuietBit = uint64_t(1) << 51;
-
-  oaknut::Label check_src2;
-  oaknut::Label check_src3;
-  oaknut::Label src1_qnan;
-  oaknut::Label src2_qnan;
-  oaknut::Label src3_qnan;
-
-  e.FCMP(src1, src1);
-  e.B(Cond::VC, check_src2);
-  e.FMOV(X0, src1);
-  e.TST(X0, kF64QuietBit);
-  e.B(Cond::NE, src1_qnan);
-  e.ORR(X0, X0, kF64QuietBit);
-  e.FMOV(dest, X0);
-  e.B(done);
-  e.l(src1_qnan);
-  e.FMOV(dest, src1);
-  e.B(done);
-
-  e.l(check_src2);
-  e.FCMP(src2, src2);
-  e.B(Cond::VC, check_src3);
-  e.FMOV(X0, src2);
-  e.TST(X0, kF64QuietBit);
-  e.B(Cond::NE, src2_qnan);
-  e.ORR(X0, X0, kF64QuietBit);
-  e.FMOV(dest, X0);
-  e.B(done);
-  e.l(src2_qnan);
-  e.FMOV(dest, src2);
-  e.B(done);
-
-  e.l(check_src3);
-  e.FCMP(src3, src3);
-  e.B(Cond::VC, no_nan);
-  e.FMOV(X0, src3);
-  e.TST(X0, kF64QuietBit);
-  e.B(Cond::NE, src3_qnan);
-  e.ORR(X0, X0, kF64QuietBit);
-  e.FMOV(dest, X0);
-  e.B(done);
-  e.l(src3_qnan);
-  e.FMOV(dest, src3);
-  e.B(done);
+inline QReg VectorInput(A64Emitter& e, const V128Op& input, QReg scratch) {
+  if (!input.is_constant) {
+    return input.reg();
+  }
+  e.LoadConstantV(scratch, input.constant());
+  return scratch;
 }
 
-inline void EmitSelectFirstNanLanesF32x4(A64Emitter& e, QReg result, QReg src1,
-                                         QReg src2) {
-  // mask1 = isnan(src1)
-  e.FCMEQ(Q3.S4(), src1.S4(), src1.S4());
-  e.MVN(Q3.B16(), Q3.B16());
-  e.BIT(result.B16(), src1.B16(), Q3.B16());
-
-  // mask2 = !mask1 & isnan(src2)
-  e.FCMEQ(Q0.S4(), src2.S4(), src2.S4());
-  e.MVN(Q0.B16(), Q0.B16());
-  e.BIC(Q0.B16(), Q0.B16(), Q3.B16());
-  e.BIT(result.B16(), src2.B16(), Q0.B16());
+template <typename T>
+void EmitFloatMultiplyAdd(A64Emitter& e, const T& i, bool subtract) {
+  DReg a = FloatInput(e, i.src1, D1);
+  DReg c = FloatInput(e, i.src2, D2);
+  DReg b = FloatInput(e, i.src3, D3);
+  if (subtract) {
+    // AArch64 FNMSUB computes a*c-b, with a single rounding.
+    e.FNMSUB(D0, a, c, b);
+  } else {
+    e.FMADD(D0, a, c, b);
+  }
+  if (i.instr->flags & ARITHMETIC_NEGATE_RESULT) {
+    e.FNEG(D0, D0);
+  }
+  EmitFloatResult(e, i.dest.reg(), {a, b, c});
 }
 
-inline void EmitSelectFirstQNanLanesF32x4(A64Emitter& e, QReg result, QReg src1,
-                                          QReg src2, QReg src3) {
-  // Prefer first NaN source lane and quiet signaling NaNs.
-  e.LoadConstantV(Q6, vec128i(0x00400000u));
+// Q3 holds the result. Preserve the first guest NaN payload and set its
+// quiet bit. Blend in reverse priority so later writes win. No source is
+// overwritten even if the destination register aliases an input.
+inline void EmitVectorResult(A64Emitter& e, QReg dest,
+                             std::initializer_list<QReg> inputs) {
+  e.FCMEQ(Q4.S4(), Q3.S4(), Q3.S4());
+  e.MOVI(Q5.S4(), 0x40, LslSymbol::LSL, 16);
+  e.BIC(Q5.B16(), Q5.B16(), Q4.B16());
+  if (inputs.size() == 3) {
+    // Invalid FMA with no NaN input. Clear the sign even for vnmsubfp.
+    e.FABS(Q6.S4(), Q3.S4());
+    e.BIF(Q3.B16(), Q6.B16(), Q4.B16());
+  }
+  for (auto p = inputs.end(); p != inputs.begin();) {
+    QReg src = *--p;
+    e.FCMEQ(Q4.S4(), src.S4(), src.S4());
+    e.BIF(Q3.B16(), src.B16(), Q4.B16());
+  }
+  e.ORR(dest.B16(), Q3.B16(), Q5.B16());
+}
 
-  e.FCMEQ(Q7.S4(), src1.S4(), src1.S4());
-  e.MVN(Q7.B16(), Q7.B16());
-  e.ORR(Q4.B16(), src1.B16(), Q6.B16());
-  e.BIT(result.B16(), Q4.B16(), Q7.B16());
+template <typename T>
+void EmitVectorMultiplyAdd(A64Emitter& e, const T& i, bool subtract) {
+  EmitWithVmxFpcr(e, [&] {
+    QReg a = VectorInput(e, i.src1, Q0);
+    QReg c = VectorInput(e, i.src2, Q1);
+    QReg b = VectorInput(e, i.src3, Q2);
+    if (subtract) {
+      e.FNEG(Q3.S4(), b.S4());
+    } else {
+      e.MOV(Q3.B16(), b.B16());
+    }
+    e.FMLA(Q3.S4(), a.S4(), c.S4());
+    if (i.instr->flags & ARITHMETIC_NEGATE_RESULT) {
+      e.FNEG(Q3.S4(), Q3.S4());
+    }
+    EmitVectorResult(e, i.dest.reg(), {a, b, c});
+  });
+}
 
-  e.FCMEQ(Q0.S4(), src2.S4(), src2.S4());
-  e.MVN(Q0.B16(), Q0.B16());
-  e.BIC(Q0.B16(), Q0.B16(), Q7.B16());
-  e.ORR(Q4.B16(), src2.B16(), Q6.B16());
-  e.BIT(result.B16(), Q4.B16(), Q0.B16());
-
-  e.FCMEQ(Q3.S4(), src3.S4(), src3.S4());
-  e.MVN(Q3.B16(), Q3.B16());
-  e.ORR(Q4.B16(), src3.B16(), Q6.B16());
-  e.BIC(Q3.B16(), Q3.B16(), Q7.B16());
-  e.BIC(Q3.B16(), Q3.B16(), Q0.B16());
-  e.BIT(result.B16(), Q4.B16(), Q3.B16());
+template <typename T>
+void EmitVectorMinMax(A64Emitter& e, const T& i, bool minimum) {
+  EmitWithVmxFpcr(e, [&] {
+    QReg a = VectorInput(e, i.src1, Q0);
+    QReg b = VectorInput(e, i.src2, Q1);
+    if (minimum) {
+      e.FMIN(Q3.S4(), a.S4(), b.S4());
+    } else {
+      e.FMAX(Q3.S4(), a.S4(), b.S4());
+    }
+    // A native bridge may return an unflushed operand on equal inputs.
+    // Adding -0 under VMX FPCR flushes it without changing a zero's sign.
+    e.MOVI(Q4.S4(), 0x80, LslSymbol::LSL, 24);
+    e.FADD(Q3.S4(), Q3.S4(), Q4.S4());
+    EmitVectorResult(e, i.dest.reg(), {a, b});
+  });
 }
 
 // ============================================================================
@@ -467,7 +439,10 @@ struct CONVERT_I32_F64
     if (i.instr->flags == ROUND_TO_ZERO) {
       e.FCVTZS(i.dest, src);
     } else {
-      e.FCVTNS(i.dest, src);
+      // FCVTNS always rounds to nearest. Use the guest FPCR rounding mode
+      // and preserve the inexact exception for record-form conversions.
+      e.FRINTX(D1, src);
+      e.FCVTZS(i.dest, D1);
     }
   }
 };
@@ -481,7 +456,10 @@ struct CONVERT_I64_F64
     if (i.instr->flags == ROUND_TO_ZERO) {
       e.FCVTZS(i.dest, src);
     } else {
-      e.FCVTNS(i.dest, src);
+      // FCVTNS always rounds to nearest. Use the guest FPCR rounding mode
+      // and preserve the inexact exception for record-form conversions.
+      e.FRINTX(D1, src);
+      e.FCVTZS(i.dest, D1);
     }
   }
 };
@@ -674,24 +652,7 @@ struct MAX_F64 : Sequence<MAX_F64, I<OPCODE_MAX, F64Op, F64Op, F64Op>> {
 };
 struct MAX_V128 : Sequence<MAX_V128, I<OPCODE_MAX, V128Op, V128Op, V128Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    EmitWithVmxFpcr(e, [&] {
-      QReg src1 = Q0;
-      QReg src2 = Q1;
-      if (i.src1.is_constant) {
-        e.LoadConstantV(src1, i.src1.constant());
-      } else {
-        e.MOV(src1.B16(), i.src1.reg().B16());
-      }
-      if (i.src2.is_constant) {
-        e.LoadConstantV(src2, i.src2.constant());
-      } else {
-        e.MOV(src2.B16(), i.src2.reg().B16());
-      }
-
-      e.FMAX(Q2.S4(), src1.S4(), src2.S4());
-      EmitSelectFirstNanLanesF32x4(e, Q2, src1, src2);
-      e.MOV(i.dest.reg().B16(), Q2.B16());
-    });
+    EmitVectorMinMax(e, i, false);
   }
 };
 EMITTER_OPCODE_TABLE(OPCODE_MAX, MAX_F32, MAX_F64, MAX_V128);
@@ -777,24 +738,7 @@ struct MIN_F64 : Sequence<MIN_F64, I<OPCODE_MIN, F64Op, F64Op, F64Op>> {
 };
 struct MIN_V128 : Sequence<MIN_V128, I<OPCODE_MIN, V128Op, V128Op, V128Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    EmitWithVmxFpcr(e, [&] {
-      QReg src1 = Q0;
-      QReg src2 = Q1;
-      if (i.src1.is_constant) {
-        e.LoadConstantV(src1, i.src1.constant());
-      } else {
-        e.MOV(src1.B16(), i.src1.reg().B16());
-      }
-      if (i.src2.is_constant) {
-        e.LoadConstantV(src2, i.src2.constant());
-      } else {
-        e.MOV(src2.B16(), i.src2.reg().B16());
-      }
-
-      e.FMIN(Q2.S4(), src1.S4(), src2.S4());
-      EmitSelectFirstNanLanesF32x4(e, Q2, src1, src2);
-      e.MOV(i.dest.reg().B16(), Q2.B16());
-    });
+    EmitVectorMinMax(e, i, true);
   }
 };
 EMITTER_OPCODE_TABLE(OPCODE_MIN, MIN_I8, MIN_I16, MIN_I32, MIN_I64, MIN_F32,
@@ -806,60 +750,45 @@ EMITTER_OPCODE_TABLE(OPCODE_MIN, MIN_I8, MIN_I16, MIN_I32, MIN_I64, MIN_F32,
 // dest = src1 ? src2 : src3
 // TODO(benvanik): match compare + select sequences, as often it's something
 //     like SELECT(VECTOR_COMPARE_SGE(a, b), a, b)
+template <typename I, typename R>
+static void EmitIntegerSelect(A64Emitter& e, const I& i, R yes, R no) {
+  // Both arms may be constants after constant propagation.
+  if (i.src2.is_constant) {
+    e.MOV(yes, i.src2.constant());
+  } else {
+    yes = i.src2.reg();
+  }
+  if (i.src3.is_constant) {
+    e.MOV(no, i.src3.constant());
+  } else {
+    no = i.src3.reg();
+  }
+  e.TST(i.src1.reg(), 0xFF);
+  e.CSEL(i.dest, yes, no, Cond::NE);
+}
+
 struct SELECT_I8
     : Sequence<SELECT_I8, I<OPCODE_SELECT, I8Op, I8Op, I8Op, I8Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    WReg src2(0);
-    if (i.src2.is_constant) {
-      src2 = W0;
-      e.MOV(src2, i.src2.constant());
-    } else {
-      src2 = i.src2;
-    }
-    e.CMP(i.src1.reg().toX(), 0);
-    e.CSEL(i.dest, src2, i.src3, Cond::NE);
+    EmitIntegerSelect(e, i, W0, W1);
   }
 };
 struct SELECT_I16
     : Sequence<SELECT_I16, I<OPCODE_SELECT, I16Op, I8Op, I16Op, I16Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    WReg src2(0);
-    if (i.src2.is_constant) {
-      src2 = W0;
-      e.MOV(src2, i.src2.constant());
-    } else {
-      src2 = i.src2;
-    }
-    e.CMP(i.src1.reg().toX(), 0);
-    e.CSEL(i.dest, src2, i.src3, Cond::NE);
+    EmitIntegerSelect(e, i, W0, W1);
   }
 };
 struct SELECT_I32
     : Sequence<SELECT_I32, I<OPCODE_SELECT, I32Op, I8Op, I32Op, I32Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    WReg src2(0);
-    if (i.src2.is_constant) {
-      src2 = W0;
-      e.MOV(src2, i.src2.constant());
-    } else {
-      src2 = i.src2;
-    }
-    e.CMP(i.src1.reg().toX(), 0);
-    e.CSEL(i.dest, src2, i.src3, Cond::NE);
+    EmitIntegerSelect(e, i, W0, W1);
   }
 };
 struct SELECT_I64
     : Sequence<SELECT_I64, I<OPCODE_SELECT, I64Op, I8Op, I64Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    XReg src2(0);
-    if (i.src2.is_constant) {
-      src2 = X0;
-      e.MOV(src2, i.src2.constant());
-    } else {
-      src2 = i.src2;
-    }
-    e.CMP(i.src1.reg().toX(), 0);
-    e.CSEL(i.dest, src2, i.src3, Cond::NE);
+    EmitIntegerSelect(e, i, X0, X1);
   }
 };
 struct SELECT_F32
@@ -1259,21 +1188,10 @@ struct ADD_F32 : Sequence<ADD_F32, I<OPCODE_ADD, F32Op, F32Op, F32Op>> {
 };
 struct ADD_F64 : Sequence<ADD_F64, I<OPCODE_ADD, F64Op, F64Op, F64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    DReg src1 = i.src1.is_constant ? D1 : i.src1.reg();
-    DReg src2 = i.src2.is_constant ? D2 : i.src2.reg();
-    if (i.src1.is_constant) {
-      e.LoadConstantV(src1.toQ(), i.src1.constant());
-    }
-    if (i.src2.is_constant) {
-      e.LoadConstantV(src2.toQ(), i.src2.constant());
-    }
-
-    oaknut::Label do_op;
-    oaknut::Label done;
-    EmitPropagateInputNanF64Binary(e, i.dest.reg(), src1, src2, do_op, done);
-    e.l(do_op);
-    e.FADD(i.dest.reg(), src1, src2);
-    e.l(done);
+    DReg a = FloatInput(e, i.src1, D1);
+    DReg b = FloatInput(e, i.src2, D2);
+    e.FADD(D0, a, b);
+    EmitFloatResult(e, i.dest.reg(), {a, b});
   }
 };
 struct ADD_V128 : Sequence<ADD_V128, I<OPCODE_ADD, V128Op, V128Op, V128Op>> {
@@ -1401,22 +1319,10 @@ struct SUB_F32 : Sequence<SUB_F32, I<OPCODE_SUB, F32Op, F32Op, F32Op>> {
 };
 struct SUB_F64 : Sequence<SUB_F64, I<OPCODE_SUB, F64Op, F64Op, F64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    assert_true(!i.instr->flags);
-    DReg src1 = i.src1.is_constant ? D1 : i.src1.reg();
-    DReg src2 = i.src2.is_constant ? D2 : i.src2.reg();
-    if (i.src1.is_constant) {
-      e.LoadConstantV(src1.toQ(), i.src1.constant());
-    }
-    if (i.src2.is_constant) {
-      e.LoadConstantV(src2.toQ(), i.src2.constant());
-    }
-
-    oaknut::Label do_op;
-    oaknut::Label done;
-    EmitPropagateInputNanF64Binary(e, i.dest.reg(), src1, src2, do_op, done);
-    e.l(do_op);
-    e.FSUB(i.dest.reg(), src1, src2);
-    e.l(done);
+    DReg a = FloatInput(e, i.src1, D1);
+    DReg b = FloatInput(e, i.src2, D2);
+    e.FSUB(D0, a, b);
+    EmitFloatResult(e, i.dest.reg(), {a, b});
   }
 };
 struct SUB_V128 : Sequence<SUB_V128, I<OPCODE_SUB, V128Op, V128Op, V128Op>> {
@@ -1509,22 +1415,10 @@ struct MUL_F32 : Sequence<MUL_F32, I<OPCODE_MUL, F32Op, F32Op, F32Op>> {
 };
 struct MUL_F64 : Sequence<MUL_F64, I<OPCODE_MUL, F64Op, F64Op, F64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    assert_true(!i.instr->flags);
-    DReg src1 = i.src1.is_constant ? D1 : i.src1.reg();
-    DReg src2 = i.src2.is_constant ? D2 : i.src2.reg();
-    if (i.src1.is_constant) {
-      e.LoadConstantV(src1.toQ(), i.src1.constant());
-    }
-    if (i.src2.is_constant) {
-      e.LoadConstantV(src2.toQ(), i.src2.constant());
-    }
-
-    oaknut::Label do_op;
-    oaknut::Label done;
-    EmitPropagateInputNanF64Binary(e, i.dest.reg(), src1, src2, do_op, done);
-    e.l(do_op);
-    e.FMUL(i.dest.reg(), src1, src2);
-    e.l(done);
+    DReg a = FloatInput(e, i.src1, D1);
+    DReg b = FloatInput(e, i.src2, D2);
+    e.FMUL(D0, a, b);
+    EmitFloatResult(e, i.dest.reg(), {a, b});
   }
 };
 struct MUL_V128 : Sequence<MUL_V128, I<OPCODE_MUL, V128Op, V128Op, V128Op>> {
@@ -1747,162 +1641,55 @@ struct DIV_I16 : Sequence<DIV_I16, I<OPCODE_DIV, I16Op, I16Op, I16Op>> {
     }
   }
 };
+template <typename T, typename Reg, typename ZeroReg>
+void EmitIntegerDivision(A64Emitter& e, const T& i, Reg temp_a, Reg temp_b,
+                         ZeroReg zero) {
+  const bool is_unsigned = (i.instr->flags & ARITHMETIC_UNSIGNED) != 0;
+  if (i.src2.is_constant && i.src2.constant() == 0) {
+    e.MOV(i.dest, zero);
+    return;
+  }
+  Reg numerator = i.src1.is_constant ? temp_a : i.src1.reg();
+  if (i.src1.is_constant) {
+    e.MOV(numerator, i.src1.constant());
+  }
+  if (i.src2.is_constant) {
+    if (i.src2.constant() == 1) {
+      e.MOV(i.dest, numerator);
+      return;
+    }
+    if (!is_unsigned && i.src2.constant() == -1) {
+      e.NEGS(i.dest, numerator);
+      e.CSEL(i.dest, zero, i.dest, Cond::VS);
+      return;
+    }
+    e.MOV(temp_b, i.src2.constant());
+  }
+  Reg divisor = i.src2.is_constant ? temp_b : i.src2.reg();
+  // Both AArch64 divide instructions already produce zero for a zero
+  // divisor. The only remaining exceptional case is signed MIN / -1.
+  if (is_unsigned) {
+    e.UDIV(i.dest, numerator, divisor);
+  } else if (i.src2.is_constant) {
+    e.SDIV(i.dest, numerator, divisor);
+  } else {
+    // Negating MIN sets V. Set Z only if V was set and divisor + 1 is zero.
+    // Compare both operands before overwriting either one. SDIV keeps NZCV.
+    e.NEGS(zero, numerator);
+    e.CCMN(divisor, 1, 0, Cond::VS);
+    e.SDIV(i.dest, numerator, divisor);
+    e.CSEL(i.dest, zero, i.dest, Cond::EQ);
+  }
+}
+
 struct DIV_I32 : Sequence<DIV_I32, I<OPCODE_DIV, I32Op, I32Op, I32Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    if (i.instr->flags & ARITHMETIC_UNSIGNED) {
-      if (i.src2.is_constant) {
-        if (i.src2.constant() == 0) {
-          e.MOV(i.dest, 0);
-          return;
-        }
-        assert_true(!i.src1.is_constant);
-        e.MOV(W0, i.src2.constant());
-        e.UDIV(i.dest, i.src1, W0);
-      } else {
-        oaknut::Label div_zero, done;
-        e.CBZ(i.src2, div_zero);
-        if (i.src1.is_constant) {
-          e.MOV(W0, i.src1.constant());
-          e.UDIV(i.dest, W0, i.src2);
-        } else {
-          e.UDIV(i.dest, i.src1, i.src2);
-        }
-        e.B(done);
-        e.l(div_zero);
-        e.MOV(i.dest, 0);
-        e.l(done);
-      }
-    } else {
-      if (i.src2.is_constant) {
-        const int32_t divisor = i.src2.constant();
-        if (divisor == 0) {
-          e.MOV(i.dest, 0);
-          return;
-        }
-        assert_true(!i.src1.is_constant);
-        if (divisor == -1) {
-          oaknut::Label do_div, done;
-          e.MOV(W1, 0x80000000u);
-          e.CMP(i.src1, W1);
-          e.B(Cond::NE, do_div);
-          e.MOV(i.dest, 0);
-          e.B(done);
-          e.l(do_div);
-          e.MOV(W0, divisor);
-          e.SDIV(i.dest, i.src1, W0);
-          e.l(done);
-          return;
-        }
-        e.MOV(W0, divisor);
-        e.SDIV(i.dest, i.src1, W0);
-      } else {
-        oaknut::Label div_zero, do_div, done;
-        e.CBZ(i.src2, div_zero);
-        e.MOV(W2, static_cast<uint32_t>(-1));
-        e.CMP(i.src2, W2);
-        e.B(Cond::NE, do_div);
-        e.MOV(W1, 0x80000000u);
-        if (i.src1.is_constant) {
-          e.MOV(W0, i.src1.constant());
-          e.CMP(W0, W1);
-        } else {
-          e.CMP(i.src1, W1);
-        }
-        e.B(Cond::NE, do_div);
-        e.MOV(i.dest, 0);
-        e.B(done);
-        e.l(do_div);
-        if (i.src1.is_constant) {
-          e.MOV(W0, i.src1.constant());
-          e.SDIV(i.dest, W0, i.src2);
-        } else {
-          e.SDIV(i.dest, i.src1, i.src2);
-        }
-        e.B(done);
-        e.l(div_zero);
-        e.MOV(i.dest, 0);
-        e.l(done);
-      }
-    }
+    EmitIntegerDivision(e, i, W0, W1, WZR);
   }
 };
 struct DIV_I64 : Sequence<DIV_I64, I<OPCODE_DIV, I64Op, I64Op, I64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    if (i.instr->flags & ARITHMETIC_UNSIGNED) {
-      if (i.src2.is_constant) {
-        if (i.src2.constant() == 0) {
-          e.MOV(i.dest, 0);
-          return;
-        }
-        assert_true(!i.src1.is_constant);
-        e.MOV(X0, i.src2.constant());
-        e.UDIV(i.dest, i.src1, X0);
-      } else {
-        oaknut::Label div_zero, done;
-        e.CBZ(i.src2, div_zero);
-        if (i.src1.is_constant) {
-          e.MOV(X0, i.src1.constant());
-          e.UDIV(i.dest, X0, i.src2);
-        } else {
-          e.UDIV(i.dest, i.src1, i.src2);
-        }
-        e.B(done);
-        e.l(div_zero);
-        e.MOV(i.dest, 0);
-        e.l(done);
-      }
-    } else {
-      if (i.src2.is_constant) {
-        const int64_t divisor = i.src2.constant();
-        if (divisor == 0) {
-          e.MOV(i.dest, 0);
-          return;
-        }
-        assert_true(!i.src1.is_constant);
-        if (divisor == -1) {
-          oaknut::Label do_div, done;
-          e.MOV(X1, 0x8000000000000000ull);
-          e.CMP(i.src1, X1);
-          e.B(Cond::NE, do_div);
-          e.MOV(i.dest, 0);
-          e.B(done);
-          e.l(do_div);
-          e.MOV(X0, divisor);
-          e.SDIV(i.dest, i.src1, X0);
-          e.l(done);
-          return;
-        }
-        e.MOV(X0, divisor);
-        e.SDIV(i.dest, i.src1, X0);
-      } else {
-        oaknut::Label div_zero, do_div, done;
-        e.CBZ(i.src2, div_zero);
-        e.MOV(X2, static_cast<uint64_t>(-1));
-        e.CMP(i.src2, X2);
-        e.B(Cond::NE, do_div);
-        e.MOV(X1, 0x8000000000000000ull);
-        if (i.src1.is_constant) {
-          e.MOV(X0, i.src1.constant());
-          e.CMP(X0, X1);
-        } else {
-          e.CMP(i.src1, X1);
-        }
-        e.B(Cond::NE, do_div);
-        e.MOV(i.dest, 0);
-        e.B(done);
-        e.l(do_div);
-        if (i.src1.is_constant) {
-          e.MOV(X0, i.src1.constant());
-          e.SDIV(i.dest, X0, i.src2);
-        } else {
-          e.SDIV(i.dest, i.src1, i.src2);
-        }
-        e.B(done);
-        e.l(div_zero);
-        e.MOV(i.dest, 0);
-        e.l(done);
-      }
-    }
+    EmitIntegerDivision(e, i, X0, X1, XZR);
   }
 };
 struct DIV_F32 : Sequence<DIV_F32, I<OPCODE_DIV, F32Op, F32Op, F32Op>> {
@@ -1916,22 +1703,10 @@ struct DIV_F32 : Sequence<DIV_F32, I<OPCODE_DIV, F32Op, F32Op, F32Op>> {
 };
 struct DIV_F64 : Sequence<DIV_F64, I<OPCODE_DIV, F64Op, F64Op, F64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    assert_true(!i.instr->flags);
-    DReg src1 = i.src1.is_constant ? D1 : i.src1.reg();
-    DReg src2 = i.src2.is_constant ? D2 : i.src2.reg();
-    if (i.src1.is_constant) {
-      e.LoadConstantV(src1.toQ(), i.src1.constant());
-    }
-    if (i.src2.is_constant) {
-      e.LoadConstantV(src2.toQ(), i.src2.constant());
-    }
-
-    oaknut::Label do_op;
-    oaknut::Label done;
-    EmitPropagateInputNanF64Binary(e, i.dest.reg(), src1, src2, do_op, done);
-    e.l(do_op);
-    e.FDIV(i.dest.reg(), src1, src2);
-    e.l(done);
+    DReg a = FloatInput(e, i.src1, D1);
+    DReg b = FloatInput(e, i.src2, D2);
+    e.FDIV(D0, a, b);
+    EmitFloatResult(e, i.dest.reg(), {a, b});
   }
 };
 struct DIV_V128 : Sequence<DIV_V128, I<OPCODE_DIV, V128Op, V128Op, V128Op>> {
@@ -1981,67 +1756,14 @@ struct MUL_ADD_F32
 struct MUL_ADD_F64
     : Sequence<MUL_ADD_F64, I<OPCODE_MUL_ADD, F64Op, F64Op, F64Op, F64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    DReg src1 = D1;
-    DReg src2 = D2;
-    DReg src3 = D3;
-    if (i.src1.is_constant) {
-      e.LoadConstantV(src1.toQ(), i.src1.constant());
-    } else {
-      e.FMOV(src1, i.src1.reg());
-    }
-    if (i.src2.is_constant) {
-      e.LoadConstantV(src2.toQ(), i.src2.constant());
-    } else {
-      e.FMOV(src2, i.src2.reg());
-    }
-    if (i.src3.is_constant) {
-      e.LoadConstantV(src3.toQ(), i.src3.constant());
-    } else {
-      e.FMOV(src3, i.src3.reg());
-    }
-
-    oaknut::Label do_op;
-    oaknut::Label done;
-    EmitPropagateInputNanF64Ternary(e, i.dest.reg(), src1, src2, src3, do_op,
-                                    done);
-    e.l(do_op);
-    e.FMADD(i.dest.reg(), src1, src2, src3);
-    e.l(done);
+    EmitFloatMultiplyAdd(e, i, false);
   }
 };
 struct MUL_ADD_V128
     : Sequence<MUL_ADD_V128,
                I<OPCODE_MUL_ADD, V128Op, V128Op, V128Op, V128Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    EmitWithVmxFpcr(e, [&] {
-      const QReg dest = i.dest.reg();
-      const QReg temp1 = Q0;
-      const QReg temp2 = Q1;
-      const QReg temp3 = Q2;
-
-      if (i.src1.is_constant) {
-        e.LoadConstantV(temp1, i.src1.constant());
-      } else {
-        e.MOV(temp1.B16(), i.src1.reg().B16());
-      }
-
-      if (i.src2.is_constant) {
-        e.LoadConstantV(temp2, i.src2.constant());
-      } else {
-        e.MOV(temp2.B16(), i.src2.reg().B16());
-      }
-
-      if (i.src3.is_constant) {
-        e.LoadConstantV(temp3, i.src3.constant());
-      } else {
-        e.MOV(temp3.B16(), i.src3.reg().B16());
-      }
-
-      e.MOV(dest.B16(), temp3.B16());
-      e.FMLA(dest.S4(), temp1.S4(), temp2.S4());
-
-      EmitSelectFirstQNanLanesF32x4(e, dest, temp1, temp2, temp3);
-    });
+    EmitVectorMultiplyAdd(e, i, false);
   }
 };
 EMITTER_OPCODE_TABLE(OPCODE_MUL_ADD, MUL_ADD_F32, MUL_ADD_F64, MUL_ADD_V128);
@@ -2086,67 +1808,14 @@ struct MUL_SUB_F32
 struct MUL_SUB_F64
     : Sequence<MUL_SUB_F64, I<OPCODE_MUL_SUB, F64Op, F64Op, F64Op, F64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    DReg src1 = D1;
-    DReg src2 = D2;
-    DReg src3 = D3;
-    if (i.src1.is_constant) {
-      e.LoadConstantV(src1.toQ(), i.src1.constant());
-    } else {
-      e.FMOV(src1, i.src1.reg());
-    }
-    if (i.src2.is_constant) {
-      e.LoadConstantV(src2.toQ(), i.src2.constant());
-    } else {
-      e.FMOV(src2, i.src2.reg());
-    }
-    if (i.src3.is_constant) {
-      e.LoadConstantV(src3.toQ(), i.src3.constant());
-    } else {
-      e.FMOV(src3, i.src3.reg());
-    }
-
-    oaknut::Label do_op;
-    oaknut::Label done;
-    EmitPropagateInputNanF64Ternary(e, i.dest.reg(), src1, src2, src3, do_op,
-                                    done);
-    e.l(do_op);
-    e.FMUL(i.dest.reg(), src1, src2);
-    e.FSUB(i.dest.reg(), i.dest.reg(), src3);
-    e.l(done);
+    EmitFloatMultiplyAdd(e, i, true);
   }
 };
 struct MUL_SUB_V128
     : Sequence<MUL_SUB_V128,
                I<OPCODE_MUL_SUB, V128Op, V128Op, V128Op, V128Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    EmitWithVmxFpcr(e, [&] {
-      const QReg dest = i.dest.reg();
-      QReg temp1 = Q0;
-      QReg temp2 = Q1;
-      QReg temp3 = Q2;
-
-      if (i.src1.is_constant) {
-        e.LoadConstantV(temp1, i.src1.constant());
-      } else {
-        e.MOV(temp1.B16(), i.src1.reg().B16());
-      }
-
-      if (i.src2.is_constant) {
-        e.LoadConstantV(temp2, i.src2.constant());
-      } else {
-        e.MOV(temp2.B16(), i.src2.reg().B16());
-      }
-
-      if (i.src3.is_constant) {
-        e.LoadConstantV(temp3, i.src3.constant());
-      } else {
-        e.MOV(temp3.B16(), i.src3.reg().B16());
-      }
-
-      // a * b - c == a * b + (-c), keeping one final rounding.
-      e.FNEG(dest.S4(), temp3.S4());
-      e.FMLA(dest.S4(), temp1.S4(), temp2.S4());
-    });
+    EmitVectorMultiplyAdd(e, i, true);
   }
 };
 EMITTER_OPCODE_TABLE(OPCODE_MUL_SUB, MUL_SUB_F32, MUL_SUB_F64, MUL_SUB_V128);
@@ -2187,24 +1856,6 @@ struct NEG_F32 : Sequence<NEG_F32, I<OPCODE_NEG, F32Op, F32Op>> {
 };
 struct NEG_F64 : Sequence<NEG_F64, I<OPCODE_NEG, F64Op, F64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    // PPC fnmadd/fnmsub are lowered to NEG(MUL_ADD/MUL_SUB).
-    // For NaN results, PPC preserves sign/payload instead of negating them.
-    if (!i.src1.is_constant && IsMulAddOrMulSubDef(i.src1.value)) {
-      DReg src_for_nan = i.src1.reg();
-      if (i.dest.reg().index() == i.src1.reg().index()) {
-        src_for_nan = i.src1.reg().index() == 0 ? D1 : D0;
-        e.FMOV(src_for_nan, i.src1.reg());
-      }
-
-      oaknut::Label done;
-      e.FNEG(i.dest, i.src1);
-      e.FCMP(src_for_nan, src_for_nan);
-      e.B(Cond::VC, done);
-      e.FMOV(i.dest.reg(), src_for_nan);
-      e.l(done);
-      return;
-    }
-
     e.FNEG(i.dest, i.src1);
   }
 };
@@ -2261,13 +1912,9 @@ struct SQRT_F32 : Sequence<SQRT_F32, I<OPCODE_SQRT, F32Op, F32Op>> {
 };
 struct SQRT_F64 : Sequence<SQRT_F64, I<OPCODE_SQRT, F64Op, F64Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    DReg src1 = D0;
-    if (i.src1.is_constant) {
-      e.LoadConstantV(src1.toQ(), i.src1.constant());
-    } else {
-      src1 = i.src1.reg();
-    }
-    e.FSQRT(i.dest, src1);
+    DReg src = FloatInput(e, i.src1, D1);
+    e.FSQRT(D0, src);
+    EmitFloatResult(e, i.dest.reg(), {src});
   }
 };
 struct SQRT_V128 : Sequence<SQRT_V128, I<OPCODE_SQRT, V128Op, V128Op>> {
@@ -2663,7 +2310,7 @@ struct POW2_V128 : Sequence<POW2_V128, I<OPCODE_POW2, V128Op, V128Op>> {
     alignas(16) float values[4];
     vst1q_f32(values, vld1q_u8(reinterpret_cast<const uint8_t*>(src)));
     for (size_t i = 0; i < 4; ++i) {
-      values[i] = std::exp2(values[i]);
+      values[i] = ppc::VmxExp2(values[i]);
     }
     return vld1q_f32(values);
   }
@@ -2730,7 +2377,7 @@ struct LOG2_V128 : Sequence<LOG2_V128, I<OPCODE_LOG2, V128Op, V128Op>> {
     alignas(16) float values[4];
     vst1q_f32(values, vld1q_u8(reinterpret_cast<const uint8_t*>(src)));
     for (size_t i = 0; i < 4; ++i) {
-      values[i] = std::log2(values[i]);
+      values[i] = ppc::VmxLog2(values[i]);
     }
     return vld1q_f32(values);
   }
@@ -2749,90 +2396,65 @@ EMITTER_OPCODE_TABLE(OPCODE_LOG2, LOG2_F32, LOG2_F64, LOG2_V128);
 // ============================================================================
 // OPCODE_DOT_PRODUCT_3
 // ============================================================================
-inline uint32_t EmulateDotProductBits(const std::byte src1[16],
-                                      const std::byte src2[16], bool dot3) {
-  alignas(16) uint32_t lhs_bits[4];
-  alignas(16) uint32_t rhs_bits[4];
-  std::memcpy(lhs_bits, src1, sizeof(lhs_bits));
-  std::memcpy(rhs_bits, src2, sizeof(rhs_bits));
-
-  if (dot3) {
-    lhs_bits[3] = 0;
-    rhs_bits[3] = 0;
-  }
-
-  const double p0 = static_cast<double>(BitsToFloat(lhs_bits[0])) *
-                    static_cast<double>(BitsToFloat(rhs_bits[0]));
-  const double p1 = static_cast<double>(BitsToFloat(lhs_bits[1])) *
-                    static_cast<double>(BitsToFloat(rhs_bits[1]));
-  const double p2 = static_cast<double>(BitsToFloat(lhs_bits[2])) *
-                    static_cast<double>(BitsToFloat(rhs_bits[2]));
-  const double p3 = static_cast<double>(BitsToFloat(lhs_bits[3])) *
-                    static_cast<double>(BitsToFloat(rhs_bits[3]));
-
-  const double sum = dot3 ? ((p0 + p2) + p1) : ((p0 + p2) + (p1 + p3));
-  if (std::isfinite(sum) &&
-      std::fabs(sum) > static_cast<double>(std::numeric_limits<float>::max())) {
-    return 0x7FC00000u;
-  }
-
-  float result = static_cast<float>(sum);
-  uint32_t result_bits;
-  std::memcpy(&result_bits, &result, sizeof(result_bits));
-  return result_bits;
-}
-
-inline float32x4_t EmulateDotProduct3V128(void*, std::byte src1[16],
-                                          std::byte src2[16]) {
-  uint32_t result_bits = EmulateDotProductBits(src1, src2, true);
-  return vreinterpretq_f32_u32(vdupq_n_u32(result_bits));
+template <bool kDot3>
+static void EmitDotProduct(A64Emitter& e, QReg dest, QReg a, QReg b) {
+  // Keep full products until the final conversion. The sum is (x + z) + y
+  // or (x + z) + (y + w), so a horizontal sum of four floats isn't equivalent.
+  // V0 and V1 may hold constant operands. Only use V2-V7 as temporaries.
+  EmitWithVmxFpcr(e, [&] {
+    e.FCVTL(Q2.D2(), DReg(a.index()).S2());
+    e.FCVTL(Q3.D2(), DReg(b.index()).S2());
+    e.FMUL(Q2.D2(), Q2.D2(), Q3.D2());
+    if constexpr (kDot3) {
+      // Don't operate on W, even if it contains a signaling NaN.
+      e.DUP(S4, a.Selem()[2]);
+      e.DUP(S5, b.Selem()[2]);
+      e.FCVT(D4, S4);
+      e.FCVT(D5, S5);
+      e.FMUL(D4, D4, D5);
+      e.DUP(D3, Q2.Delem()[1]);
+      e.FADD(D2, D2, D4);
+      e.FADD(D2, D2, D3);
+    } else {
+      e.FCVTL2(Q4.D2(), a.S4());
+      e.FCVTL2(Q5.D2(), b.S4());
+      e.FMUL(Q4.D2(), Q4.D2(), Q5.D2());
+      e.FADD(Q2.D2(), Q2.D2(), Q4.D2());
+      e.FADDP(D2, Q2.D2());
+    }
+    // Finite overflow produces a quiet NaN. Preserve actual infinities and
+    // NaNs, and make the decision before rounding FP64 to FP32.
+    oaknut::Label convert;
+    e.FMOV(X0, D2);
+    e.AND(X0, X0, UINT64_C(0x7FFFFFFFFFFFFFFF));
+    e.MOV(X1, UINT64_C(0x47EFFFFFE0000000));  // FP64 value of FLT_MAX.
+    e.CMP(X0, X1);
+    e.B(Cond::LS, convert);
+    e.MOV(X1, UINT64_C(0x7FF0000000000000));
+    e.CMP(X0, X1);
+    e.B(Cond::HS, convert);
+    e.MOV(X0, UINT64_C(0x7FF8000000000000));
+    e.FMOV(D2, X0);
+    e.l(convert);
+    e.FCVT(S2, D2);
+    e.DUP(dest.S4(), Q2.Selem()[0]);
+  });
 }
 
 struct DOT_PRODUCT_3_V128
     : Sequence<DOT_PRODUCT_3_V128,
                I<OPCODE_DOT_PRODUCT_3, V128Op, V128Op, V128Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    if (i.src1.is_constant) {
-      e.ADD(e.GetNativeParam(0), SP, e.StashConstantV(0, i.src1.constant()));
-    } else {
-      e.ADD(e.GetNativeParam(0), SP, e.StashV(0, i.src1.reg().toQ()));
-    }
-    if (i.src2.is_constant) {
-      e.ADD(e.GetNativeParam(1), SP, e.StashConstantV(1, i.src2.constant()));
-    } else {
-      e.ADD(e.GetNativeParam(1), SP, e.StashV(1, i.src2.reg().toQ()));
-    }
-    e.CallNativeSafe(reinterpret_cast<void*>(EmulateDotProduct3V128));
-    e.MOV(i.dest.reg().B16(), Q0.B16());
+    EmitCommutativeBinaryVOp(e, i, EmitDotProduct<true>);
   }
 };
 EMITTER_OPCODE_TABLE(OPCODE_DOT_PRODUCT_3, DOT_PRODUCT_3_V128);
-
-// ============================================================================
-// OPCODE_DOT_PRODUCT_4
-// ============================================================================
-inline float32x4_t EmulateDotProduct4V128(void*, std::byte src1[16],
-                                          std::byte src2[16]) {
-  uint32_t result_bits = EmulateDotProductBits(src1, src2, false);
-  return vreinterpretq_f32_u32(vdupq_n_u32(result_bits));
-}
 
 struct DOT_PRODUCT_4_V128
     : Sequence<DOT_PRODUCT_4_V128,
                I<OPCODE_DOT_PRODUCT_4, V128Op, V128Op, V128Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    if (i.src1.is_constant) {
-      e.ADD(e.GetNativeParam(0), SP, e.StashConstantV(0, i.src1.constant()));
-    } else {
-      e.ADD(e.GetNativeParam(0), SP, e.StashV(0, i.src1.reg().toQ()));
-    }
-    if (i.src2.is_constant) {
-      e.ADD(e.GetNativeParam(1), SP, e.StashConstantV(1, i.src2.constant()));
-    } else {
-      e.ADD(e.GetNativeParam(1), SP, e.StashV(1, i.src2.reg().toQ()));
-    }
-    e.CallNativeSafe(reinterpret_cast<void*>(EmulateDotProduct4V128));
-    e.MOV(i.dest.reg().B16(), Q0.B16());
+    EmitCommutativeBinaryVOp(e, i, EmitDotProduct<false>);
   }
 };
 EMITTER_OPCODE_TABLE(OPCODE_DOT_PRODUCT_4, DOT_PRODUCT_4_V128);
@@ -3447,59 +3069,50 @@ EMITTER_OPCODE_TABLE(OPCODE_CNTLZ, CNTLZ_I8, CNTLZ_I16, CNTLZ_I32, CNTLZ_I64);
 // ============================================================================
 // OPCODE_SET_ROUNDING_MODE
 // ============================================================================
-// Input: FPSCR (PPC format)
-// Convert from PPC rounding mode to ARM
-// PPC | ARM |
-// 00  | 00  | nearest
-// 01  | 11  | toward zero
-// 10  | 01  | toward +infinity
-// 11  | 10  | toward -infinity
-static const uint8_t fpcr_table[] = {
-    0b0'00,  // |--|nearest
-    0b0'11,  // |--|toward zero
-    0b0'01,  // |--|toward +infinity
-    0b0'10,  // |--|toward -infinity
-    0b1'00,  // |FZ|nearest
-    0b1'11,  // |FZ|toward zero
-    0b1'01,  // |FZ|toward +infinity
-    0b1'10,  // |FZ|toward -infinity
-};
-
-uint64_t SetNonIEEEModeForwarder(void* raw_context, uint64_t control) {
-  control &= 0b111;
-  auto* backend_context = reinterpret_cast<A64BackendContext*>(
-      reinterpret_cast<std::byte*>(raw_context) - sizeof(A64BackendContext));
-  backend_context->non_ieee_mode = (control >> 2) & 1;
-  return control;
-}
-
 struct SET_ROUNDING_MODE_I32
     : Sequence<SET_ROUNDING_MODE_I32,
                I<OPCODE_SET_ROUNDING_MODE, VoidOp, I32Op>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
-    // Low 3 bits are |Non-IEEE:1|RoundingMode:2|
-    // Non-IEEE bit is flush-to-zero
     if (i.src1.is_constant) {
-      const uint32_t control = static_cast<uint32_t>(i.src1.constant()) & 0b111;
-      e.CallNative(SetNonIEEEModeForwarder, control);
-      e.MOV(W1, control);
+      uint32_t control = static_cast<uint32_t>(i.src1.constant()) & 7;
+      e.MOV(W2, control >> 2);
+      e.MOV(W0, kPpcToFpcr[control]);
     } else {
-      e.AND(W1, i.src1.reg(), 0b111);
-      e.CallNativeSafe(reinterpret_cast<void*>(SetNonIEEEModeForwarder));
-      e.MOV(W1, W0);
+      e.AND(W1, i.src1.reg(), 7);
+      e.LSR(W2, W1, 2);
+      e.MOV(X0, reinterpret_cast<uintptr_t>(kPpcToFpcr));
+      e.LDRB(W0, X0, X1);
     }
-
-    // Use the low 3 bits as an index into a LUT
-    e.MOV(X0, reinterpret_cast<uintptr_t>(fpcr_table));
-    e.LDRB(W0, X0, X1);
-
-    // Replace FPCR bits with new value
+    constexpr int kNonIeeeOffset =
+        int(offsetof(A64BackendContext, non_ieee_mode)) -
+        int(sizeof(A64BackendContext));
+    e.STUR(W2, e.GetContextReg(), kNonIeeeOffset);
     e.MRS(X1, SystemReg::FPCR);
-    e.BFI(X1, X0, 23, 3);
+    e.BFI(X1, X0, kFpcrRoundingShift, 3);
     e.MSR(SystemReg::FPCR, X1);
   }
 };
 EMITTER_OPCODE_TABLE(OPCODE_SET_ROUNDING_MODE, SET_ROUNDING_MODE_I32);
+
+// Keep the unrelated QC saturation flag and input denormal status.
+struct CLEAR_FP_EXCEPTIONS
+    : Sequence<CLEAR_FP_EXCEPTIONS, I<OPCODE_CLEAR_FP_EXCEPTIONS, VoidOp>> {
+  static void Emit(A64Emitter& e, const EmitArgType&) {
+    e.MRS(X0, SystemReg::FPSR);
+    e.AND(X0, X0, ~uint64_t(31));
+    e.MSR(SystemReg::FPSR, X0);
+  }
+};
+EMITTER_OPCODE_TABLE(OPCODE_CLEAR_FP_EXCEPTIONS, CLEAR_FP_EXCEPTIONS);
+
+struct GET_FP_EXCEPTIONS
+    : Sequence<GET_FP_EXCEPTIONS, I<OPCODE_GET_FP_EXCEPTIONS, I32Op, F64Op>> {
+  static void Emit(A64Emitter& e, const EmitArgType& i) {
+    e.MRS(X0, SystemReg::FPSR);
+    e.AND(i.dest.reg(), W0, 31);
+  }
+};
+EMITTER_OPCODE_TABLE(OPCODE_GET_FP_EXCEPTIONS, GET_FP_EXCEPTIONS);
 
 static void MaybeYieldForwarder(void* ctx) { xe::threading::MaybeYield(); }
 // ============================================================================
@@ -3508,6 +3121,11 @@ static void MaybeYieldForwarder(void* ctx) { xe::threading::MaybeYield(); }
 struct DELAY_EXECUTION
     : Sequence<DELAY_EXECUTION, I<OPCODE_DELAY_EXECUTION, VoidOp>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
+#if XE_PLATFORM_ANDROID
+    if (i.instr->FollowsDelayExecution()) {
+      return;
+    }
+#endif
     e.CallNativeSafe(reinterpret_cast<void*>(MaybeYieldForwarder));
   }
 };

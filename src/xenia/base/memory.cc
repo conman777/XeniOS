@@ -8,6 +8,9 @@
  */
 
 #include "xenia/base/memory.h"
+
+#include <cstring>
+
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/platform.h"
@@ -176,57 +179,35 @@ static void vastcpy_impl_movdir64m(CacheLine* XE_RESTRICT physaddr,
     _movdir64b(physaddr + i, rdmapping + i);
   }
 }
-#endif  // XE_ARCH_AMD64
-static void vastcpy_impl_repmovs(CacheLine* XE_RESTRICT physaddr,
-                                 CacheLine* XE_RESTRICT rdmapping,
-                                 uint32_t written_length) {
-#if XE_ARCH_AMD64 == 1 && XE_COMPILER_MSVC == 1
-  __movsq((unsigned long long*)physaddr, (unsigned long long*)rdmapping,
-          written_length / 8);
-#else
-  memcpy((unsigned char*)physaddr, (const unsigned char*)rdmapping,
-         written_length);
-#endif
-}
-XE_COLD
-static void first_vastcpy(CacheLine* XE_RESTRICT physaddr,
-                          CacheLine* XE_RESTRICT rdmapping,
-                          uint32_t written_length);
 
-static VastCpyDispatch vastcpy_dispatch = first_vastcpy;
-
-XE_COLD
-static void first_vastcpy(CacheLine* XE_RESTRICT physaddr,
-                          CacheLine* XE_RESTRICT rdmapping,
-                          uint32_t written_length) {
-  VastCpyDispatch dispatch_to_use = nullptr;
-  // Both variants support non-temporal stores which avoid
-  // polluting L1/L2/L3 caches, at one point vastcpy_impl_repmovs was
-  // also included as it does have slightly better throughput than
-  // the AVX path but it is less optimal due to the cache pollution
-  // issue.
-#if XE_ARCH_AMD64
+static VastCpyDispatch SelectVastCpy() {
   if (amd64::GetFeatureFlags() & amd64::kX64EmitMovdir64M) {
-    XELOGI("Selecting MOVDIR64M vastcpy.");
-    dispatch_to_use = vastcpy_impl_movdir64m;
-  } else {
-    XELOGI("Selecting generic AVX vastcpy (non-temporal stores).");
-    dispatch_to_use = vastcpy_impl_avx;
+    return vastcpy_impl_movdir64m;
   }
-#else
-  dispatch_to_use = vastcpy_impl_repmovs;
-#endif
-
-  vastcpy_dispatch =
-      dispatch_to_use;  // all future calls will go through our selected path
-  return vastcpy_dispatch(physaddr, rdmapping, written_length);
+  return vastcpy_impl_avx;
 }
+#endif  // XE_ARCH_AMD64
 
 XE_NOINLINE
 void vastcpy(uint8_t* XE_RESTRICT physaddr, uint8_t* XE_RESTRICT rdmapping,
              uint32_t written_length) {
-  return vastcpy_dispatch((CacheLine*)physaddr, (CacheLine*)rdmapping,
-                          written_length);
+  if (!written_length) {
+    return;
+  }
+#if XE_ARCH_AMD64
+  // Streaming stores require aligned destinations and the streaming loops
+  // process complete cache lines only. Some resolve ranges have short tails.
+  constexpr uintptr_t kMask = XE_HOST_CACHE_LINE_SIZE - 1;
+  if (!((reinterpret_cast<uintptr_t>(physaddr) |
+         reinterpret_cast<uintptr_t>(rdmapping) | written_length) &
+        kMask)) {
+    static const VastCpyDispatch dispatch = SelectVastCpy();
+    dispatch(reinterpret_cast<CacheLine*>(physaddr),
+             reinterpret_cast<CacheLine*>(rdmapping), written_length);
+    return;
+  }
+#endif
+  std::memcpy(physaddr, rdmapping, written_length);
 }
 }  // namespace memory
 

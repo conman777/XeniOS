@@ -11,7 +11,9 @@
 #define XENIA_VFS_DEVICES_DISC_IMAGE_DEVICE_H_
 
 #include <memory>
+#include <span>
 #include <string>
+#include <unordered_set>
 
 #include "xenia/base/filesystem.h"
 #include "xenia/base/mapped_memory.h"
@@ -71,13 +73,15 @@ class DiscImageDevice : public Device {
     size_t root_sector;  // Offset (sector) of root.
     size_t root_offset;  // Offset (bytes) of root.
     size_t root_size;    // Size (bytes) of root.
+    std::unordered_set<size_t> visited_entries;
   } ParseState;
 
   Error Verify(ParseState* state);
   bool VerifyMagic(ParseState* state, size_t offset);
   Error ReadAllEntries(ParseState* state, const uint8_t* root_buffer);
-  bool ReadEntry(ParseState* state, const uint8_t* buffer,
-                 uint16_t entry_ordinal, DiscImageEntry* parent);
+  bool ReadEntry(ParseState* state, std::span<const uint8_t> buffer,
+                 size_t directory_offset, uint16_t entry_ordinal,
+                 DiscImageEntry* parent, size_t depth);
 };
 
 }  // namespace vfs

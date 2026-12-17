@@ -37,6 +37,7 @@ class PPCHIRBuilder : public hir::HIRBuilder {
   enum EmitFlags {
     // Emit comment nodes.
     EMIT_DEBUG_COMMENTS = 1 << 0,
+    EMIT_FP_STATUS = 1 << 1,
   };
   bool Emit(GuestFunction* function, uint32_t flags);
 
@@ -59,13 +60,10 @@ class PPCHIRBuilder : public hir::HIRBuilder {
   void UpdateCR6(Value* src_value);
   Value* LoadFPSCR();
   void StoreFPSCR(Value* value);
-  void UpdateFPSCR(Value* result, bool update_cr1);
+  bool track_fp_status() const { return track_fp_status_; }
   void CopyFPSCRToCR1();
   Value* LoadXER();
   void StoreXER(Value* value);
-  // void UpdateXERWithOverflow();
-  // void UpdateXERWithOverflowAndCarry();
-  // void StoreOV(Value* value);
   Value* LoadCA();
   void StoreCA(Value* value);
   Value* LoadSAT();
@@ -95,20 +93,12 @@ class PPCHIRBuilder : public hir::HIRBuilder {
 
   // Reset each Emit:
   bool with_debug_info_;
+  bool track_fp_status_ = false;
   GuestFunction* function_;
   uint64_t start_address_;
   uint64_t instr_count_;
   Instr** instr_offset_list_;
   Label** label_list_;
-
-  // Reset each instruction.
-  struct {
-    uint32_t dest_count;
-    struct {
-      uint8_t reg;
-      Value* value;
-    } dests[4];
-  } trace_info_;
 };
 
 }  // namespace ppc

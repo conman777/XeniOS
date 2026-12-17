@@ -284,13 +284,11 @@ RegExp ComputeMemoryAddressOffset(X64Emitter& e, const T& guest,
       e.L(tmplbl);
       return e.GetMembaseReg() + e.rdx;
 
-    } else {
-      // Clear the top 32 bits, as they are likely garbage.
-      // TODO(benvanik): find a way to avoid doing this.
-
-      e.mov(e.eax, guest.reg().cvt32());
     }
-    return e.GetMembaseReg() + e.rax + offset_const;
+    // The displacement is part of the 32-bit guest address. Adding it
+    // after the host base can spill into a different mapping on wraparound.
+    e.lea(e.eax, e.ptr[guest.reg().cvt64() + offset_const]);
+    return e.GetMembaseReg() + e.rax;
   }
 }
 
@@ -1196,15 +1194,11 @@ static void MMIOAwareStore(void* _ctx, unsigned int guestaddr, T value) {
   if (swap) {
     value = xe::byte_swap(value);
   }
-  if (guestaddr >= 0xE0000000) {
-    guestaddr += 0x1000;
-  }
-
   auto ctx = reinterpret_cast<ppc::PPCContext*>(_ctx);
-
-  auto gaddr = ctx->processor->memory()->LookupVirtualMappedRange(guestaddr);
+  auto* memory = ctx->processor->memory();
+  auto gaddr = memory->LookupVirtualMappedRange(guestaddr);
   if (!gaddr) {
-    *reinterpret_cast<T*>(ctx->virtual_membase + guestaddr) = value;
+    *memory->TranslateVirtual<T*>(guestaddr) = value;
   } else {
     value = xe::byte_swap(value); /*
           was having issues, found by comparing the values used with exceptions
@@ -1217,25 +1211,20 @@ static void MMIOAwareStore(void* _ctx, unsigned int guestaddr, T value) {
 template <typename T, bool swap>
 static T MMIOAwareLoad(void* _ctx, unsigned int guestaddr) {
   T value;
-
-  if (guestaddr >= 0xE0000000) {
-    guestaddr += 0x1000;
-  }
-
   auto ctx = reinterpret_cast<ppc::PPCContext*>(_ctx);
-
-  auto gaddr = ctx->processor->memory()->LookupVirtualMappedRange(guestaddr);
+  auto* memory = ctx->processor->memory();
+  auto gaddr = memory->LookupVirtualMappedRange(guestaddr);
   if (!gaddr) {
-    value = *reinterpret_cast<T*>(ctx->virtual_membase + guestaddr);
+    value = *memory->TranslateVirtual<T*>(guestaddr);
     if (swap) {
       value = xe::byte_swap(value);
     }
   } else {
-    /*
-          was having issues, found by comparing the values used with exceptions
-          to these that we were reversed...
-    */
     value = gaddr->read(nullptr, gaddr->callback_context, guestaddr);
+    // A plain MOV returns guest memory bytes. MOVBE returns the register value.
+    if (!swap) {
+      value = xe::byte_swap(value);
+    }
   }
   return value;
 }

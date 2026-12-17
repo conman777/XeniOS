@@ -20,6 +20,13 @@
 #include "xenia/base/platform.h"
 #include "xenia/ui/vulkan/vulkan_presenter.h"
 
+#if XE_PLATFORM_ANDROID
+#include <android/api-level.h>
+#include <filesystem>
+
+#include "../../../../third_party/libadrenotools/include/adrenotools/driver.h"
+#endif
+
 #if XE_PLATFORM_LINUX
 #include <dlfcn.h>
 #elif XE_PLATFORM_WIN32
@@ -32,12 +39,39 @@ DEFINE_bool(
     "the OS debug output.",
     "Vulkan");
 
+#if XE_PLATFORM_ANDROID
+DEFINE_string(vulkan_custom_driver, "",
+              "Custom Vulkan driver .so path (copied to private storage at "
+              "startup). Empty uses stock. Requires Android 9+ ARM64.", "Vulkan");
+DEFINE_string(android_native_library_dir, "",
+              "Extracted native library directory supplied by Android.", "Android");
+DEFINE_string(android_adrenotools_tmp_dir, "",
+              "Private writable adrenotools directory supplied by Android.",
+              "Android");
+DEFINE_string(android_custom_driver_dir, "",
+              "Private driver staging directory supplied by Android.", "Android");
+#endif
+
 namespace xe {
 namespace ui {
 namespace vulkan {
 
 std::unique_ptr<VulkanInstance> VulkanInstance::Create(
     const bool with_surface, const bool try_enable_validation) {
+  auto instance = CreateWithDriver(with_surface, try_enable_validation, true);
+#if XE_PLATFORM_ANDROID
+  if (!instance && !cvars::vulkan_custom_driver.empty()) {
+    XELOGE("VulkanDriver: custom initialization failed; retrying stock");
+    instance = CreateWithDriver(with_surface, try_enable_validation, false);
+  }
+#endif
+  return instance;
+}
+
+std::unique_ptr<VulkanInstance> VulkanInstance::CreateWithDriver(
+    const bool with_surface, const bool try_enable_validation,
+    const bool try_custom) {
+  (void)try_custom;
   std::unique_ptr<VulkanInstance> vulkan_instance(new VulkanInstance());
 
   // Load the RenderDoc API if connected.
@@ -56,7 +90,97 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(
   const char* const loader_library_name = "libvulkan.so.1";
 #endif
   // http://developer.download.nvidia.com/mobile/shield/assets/Vulkan/UsingtheVulkanAPI.pdf
-  vulkan_instance->loader_ = dlopen(loader_library_name, RTLD_NOW | RTLD_LOCAL);
+#if XE_PLATFORM_ANDROID
+  bool custom_loaded = false;
+  if (try_custom && !cvars::vulkan_custom_driver.empty()) {
+    const auto load_custom = [&]() -> void* {
+#if defined(__aarch64__)
+      if (android_get_device_api_level() < 28) {
+        XELOGE("VulkanDriver: custom drivers require Android 9+");
+        return nullptr;
+      }
+      const std::filesystem::path source(cvars::vulkan_custom_driver);
+      const std::filesystem::path staging(cvars::android_custom_driver_dir);
+      std::error_code error;
+      if (staging.empty() || cvars::android_native_library_dir.empty() ||
+          cvars::android_adrenotools_tmp_dir.empty() ||
+          !std::filesystem::is_regular_file(source, error)) {
+        XELOGE("VulkanDriver: missing driver or app directories: {}", source);
+        return nullptr;
+      }
+      std::filesystem::create_directories(staging, error);
+      if (error) {
+        XELOGE("VulkanDriver: cannot create private directory: {}", error.message());
+        return nullptr;
+      }
+      const auto destination = staging / source.filename();
+      // Replace atomically so refreshing a driver cannot truncate an inode
+      // that a previous Vulkan instance in this process still has mapped.
+      if (!std::filesystem::equivalent(source, destination, error)) {
+        const std::filesystem::path temporary(destination.string() + ".tmp");
+        error.clear();
+        std::filesystem::remove(temporary, error);
+        if (!error) {
+          std::filesystem::copy_file(source, temporary,
+                                     std::filesystem::copy_options::none, error);
+        }
+        if (!error) {
+          std::filesystem::rename(temporary, destination, error);
+        }
+        if (error) {
+          XELOGE("VulkanDriver: driver copy failed: {}", error.message());
+          return nullptr;
+        }
+      }
+      for (const char* hook : {"libmain_hook.so", "libhook_impl.so",
+                               "libfile_redirect_hook.so", "libgsl_alloc_hook.so"}) {
+        if (!std::filesystem::is_regular_file(
+                std::filesystem::path(cvars::android_native_library_dir) / hook,
+                error)) {
+          XELOGE("VulkanDriver: hook library missing: {}", hook);
+          return nullptr;
+        }
+      }
+      vulkan_instance->adrenotools_ =
+          dlopen("libadrenotools.so", RTLD_NOW | RTLD_LOCAL);
+      if (!vulkan_instance->adrenotools_) {
+        XELOGE("VulkanDriver: cannot load libadrenotools.so: {}", dlerror());
+        return nullptr;
+      }
+      const auto open_driver =
+          reinterpret_cast<decltype(&adrenotools_open_libvulkan)>(
+              dlsym(vulkan_instance->adrenotools_, "adrenotools_open_libvulkan"));
+      if (!open_driver) {
+        XELOGE("VulkanDriver: adrenotools_open_libvulkan missing: {}", dlerror());
+        return nullptr;
+      }
+      // libadrenotools concatenates directory and filename without a separator.
+      const std::string directory = staging.string() + "/";
+      const std::string filename = destination.filename().string();
+      void* loader = open_driver(
+          RTLD_NOW | RTLD_LOCAL, ADRENOTOOLS_DRIVER_CUSTOM,
+          cvars::android_adrenotools_tmp_dir.c_str(),
+          cvars::android_native_library_dir.c_str(), directory.c_str(),
+          filename.c_str(), nullptr, nullptr);
+      if (!loader) {
+        XELOGE("VulkanDriver: adrenotools could not open {}", source);
+      }
+      return loader;
+#else
+      XELOGE("VulkanDriver: custom drivers require ARM64");
+      return nullptr;
+#endif
+    };
+    vulkan_instance->loader_ = load_custom();
+    custom_loaded = vulkan_instance->loader_ != nullptr;
+    if (!custom_loaded) {
+      XELOGE("VulkanDriver: falling back to stock");
+    }
+  }
+#endif
+  if (!vulkan_instance->loader_) {
+    vulkan_instance->loader_ = dlopen(loader_library_name, RTLD_NOW | RTLD_LOCAL);
+  }
   if (!vulkan_instance->loader_) {
     XELOGE("Failed to load {}", loader_library_name);
     return nullptr;
@@ -538,6 +662,23 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(
     }
   }
 
+#if XE_PLATFORM_ANDROID
+  if (custom_loaded) {
+    // A hook namespace failure can yield a loader but no usable GPU.
+    uint32_t physical_device_count = 0;
+    const VkResult result = ifn.vkEnumeratePhysicalDevices(
+        vulkan_instance->instance_, &physical_device_count, nullptr);
+    if (result != VK_SUCCESS || !physical_device_count) {
+      XELOGE("VulkanDriver: custom driver exposes no devices (result {})",
+             int(result));
+      return nullptr;
+    }
+    XELOGI("VulkanDriver: custom {} (private copy: {})",
+           cvars::vulkan_custom_driver, cvars::android_custom_driver_dir);
+  } else {
+    XELOGI("VulkanDriver: stock");
+  }
+#endif
   return vulkan_instance;
 }
 
@@ -555,6 +696,11 @@ VulkanInstance::~VulkanInstance() {
   if (loader_) {
     dlclose(loader_);
   }
+#if XE_PLATFORM_ANDROID
+  if (adrenotools_) {
+    dlclose(adrenotools_);
+  }
+#endif
 #elif XE_PLATFORM_WIN32
   if (loader_) {
     FreeLibrary(loader_);

@@ -7,6 +7,7 @@
  ******************************************************************************
  */
 
+#include <android/api-level.h>
 #include <string>
 #include <vector>
 
@@ -23,9 +24,11 @@ extern "C" int main(int argc, char** argv) {
   }
 
   // Initialize Android globals, including logging. Needs parsed cvars.
-  // TODO(Triang3l): Obtain the actual API level.
-  xe::InitializeAndroidAppFromMainThread(__ANDROID_API__, nullptr, nullptr,
-                                         nullptr);
+  // The build targets API 24, but newer devices may require ASharedMemory
+  // instead of /dev/ashmem to reserve the guest address space.
+  const int api_level = android_get_device_api_level();
+  xe::InitializeAndroidAppFromMainThread(
+      api_level > 0 ? api_level : __ANDROID_API__, nullptr, nullptr, nullptr);
 
   std::vector<std::string> args;
   for (int n = 0; n < argc; n++) {

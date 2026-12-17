@@ -18,28 +18,25 @@ namespace xe {
 namespace cpu {
 namespace ppc {
 
+// The JIT stores one byte per bit, most significant first. Access the object
+// representation rather than indexing a pointer across distinct CR fields.
+static_assert(offsetof(PPCContext, cr7) == offsetof(PPCContext, cr0) + 28);
+
 uint64_t PPCContext::cr() const {
-  uint64_t final_bits = 0;
-  for (int i = 0; i < 8; ++i) {
-    union {
-      uint32_t value;
-      struct {
-        uint8_t lt;
-        uint8_t gt;
-        uint8_t eq;
-        uint8_t so;
-      };
-    } crf;
-    crf.value = *(&cr0.value + i);
-    uint64_t bits = (crf.lt & 0x1) << 3 | (crf.gt & 0x1) << 2 |
-                    (crf.eq & 0x1) << 1 | (crf.so & 0x1) << 0;
-    final_bits |= bits << ((7 - i) * 4);
+  const auto* bytes =
+      reinterpret_cast<const uint8_t*>(this) + offsetof(PPCContext, cr0);
+  uint32_t bits = 0;
+  for (unsigned i = 0; i < 32; ++i) {
+    bits = (bits << 1) | (bytes[i] & 1);
   }
-  return final_bits;
+  return bits;
 }
 
 void PPCContext::set_cr(uint64_t value) {
-  assert_always("not yet implemented");
+  auto* bytes = reinterpret_cast<uint8_t*>(this) + offsetof(PPCContext, cr0);
+  for (unsigned i = 0; i < 32; ++i) {
+    bytes[i] = (value >> (31 - i)) & 1;
+  }
 }
 
 std::string PPCContext::GetRegisterName(PPCRegister reg) {

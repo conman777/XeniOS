@@ -19,12 +19,17 @@
 #include <signal.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstring>
 #include <ctime>
+#include <deque>
+#include <functional>
 #include <limits>
+#include <memory>
+#include <vector>
 
 #include "logging.h"
 
@@ -34,6 +39,7 @@
 
 #if XE_PLATFORM_ANDROID
 #include <dlfcn.h>
+#include <linux/futex.h>
 
 #include "xenia/base/main_android.h"
 #include "xenia/base/string_util.h"
@@ -98,24 +104,21 @@ timespec DurationToTimeSpec(std::chrono::duration<_Rep, _Period> duration) {
 // lldb tip, for SIG = SIGRTMIN + SignalType : process handle SIG -s false
 enum class SignalType {
   kThreadSuspend,
-  kThreadUserCallback,
 #if XE_PLATFORM_ANDROID
   // pthread_cancel is not available on Android, using a signal handler for
   // simplified PTHREAD_CANCEL_ASYNCHRONOUS-like behavior - not disabling
   // cancellation currently, so should be enough.
-  kThreadTerminate,
+  kThreadTerminate = 2,
 #endif
   k_Count
 };
 
 #if XE_PLATFORM_APPLE
-// macOS lacks real-time signals (SIGRTMIN/SIGRTMAX). Use SIGUSR1/SIGUSR2.
+// macOS lacks real-time signals (SIGRTMIN/SIGRTMAX). Use SIGUSR1.
 int GetSystemSignal(SignalType num) {
   switch (num) {
     case SignalType::kThreadSuspend:
       return SIGUSR1;
-    case SignalType::kThreadUserCallback:
-      return SIGUSR2;
     default:
       assert_always();
       return SIGUSR1;
@@ -126,8 +129,6 @@ SignalType GetSystemSignalType(int num) {
   switch (num) {
     case SIGUSR1:
       return SignalType::kThreadSuspend;
-    case SIGUSR2:
-      return SignalType::kThreadUserCallback;
     default:
       assert_always();
       return SignalType::k_Count;
@@ -145,24 +146,30 @@ SignalType GetSystemSignalType(int num) {
 }
 #endif
 
-std::array<std::atomic<bool>, static_cast<size_t>(SignalType::k_Count)>
-    signal_handler_installed = {};
-
 static void signal_handler(int signal, siginfo_t* info, void* context);
 
-void install_signal_handler(SignalType type) {
-  bool expected = false;
-  if (!signal_handler_installed[static_cast<size_t>(type)]
-           .compare_exchange_strong(expected, true)) {
-    return;
+static bool install_signal_handler(SignalType type) {
+  static std::array<std::atomic<bool>, static_cast<size_t>(SignalType::k_Count)>
+      installed = {};
+  static std::mutex install_mutex;
+  auto& ready = installed[static_cast<size_t>(type)];
+  if (ready.load(std::memory_order_acquire)) {
+    return true;
+  }
+  // Another creator must not send a signal until sigaction has completed.
+  std::lock_guard lock(install_mutex);
+  if (ready.load(std::memory_order_relaxed)) {
+    return true;
   }
   struct sigaction action{};
   action.sa_flags = SA_SIGINFO | SA_RESTART;
   action.sa_sigaction = signal_handler;
   sigemptyset(&action.sa_mask);
   if (sigaction(GetSystemSignal(type), &action, nullptr) != 0) {
-    signal_handler_installed[static_cast<size_t>(type)] = false;
+    return false;
   }
+  ready.store(true, std::memory_order_release);
+  return true;
 }
 
 // TODO(dougvj)
@@ -173,6 +180,8 @@ void EnableAffinityConfiguration() {}
 uint32_t current_thread_system_id() {
 #if XE_PLATFORM_APPLE
   return static_cast<uint32_t>(pthread_mach_thread_np(pthread_self()));
+#elif XE_PLATFORM_ANDROID
+  return static_cast<uint32_t>(::gettid());
 #else
   return static_cast<uint32_t>(syscall(SYS_gettid));
 #endif
@@ -206,15 +215,6 @@ void Sleep(std::chrono::microseconds duration) {
 }
 
 void NanoSleep(int64_t duration) { Sleep(std::chrono::nanoseconds(duration)); }
-
-// TODO(bwrsandman) Implement by allowing alert interrupts from IO operations
-thread_local bool alertable_state_ = false;
-SleepResult AlertableSleep(std::chrono::microseconds duration) {
-  alertable_state_ = true;
-  Sleep(duration);
-  alertable_state_ = false;
-  return SleepResult::kSuccess;
-}
 
 TlsHandle AllocateTlsHandle() {
   auto key = static_cast<pthread_key_t>(-1);
@@ -290,118 +290,98 @@ class PosixConditionBase {
 
   static std::pair<WaitResult, size_t> WaitMultiple(
       std::vector<PosixConditionBase*>&& handles, bool wait_all,
-      std::chrono::milliseconds timeout) {
-    assert_true(!handles.empty());
-
-    // For single handle, just use the normal Wait path.
-    if (handles.size() == 1) {
-      auto result = handles[0]->Wait(timeout);
-      return std::make_pair(result, 0);
+      std::chrono::milliseconds timeout, PosixConditionBase* interrupt) {
+    if (handles.empty()) {
+      return {WaitResult::kFailed, 0};
+    }
+    if (handles.size() == 1 && !interrupt) {
+      return {handles[0]->Wait(timeout), 0};
     }
 
-    // For multiple handles, we need to poll since we can't wait on multiple
-    // condition variables simultaneously. This is a limitation of the POSIX
-    // condition variable API.
-    auto start_time = std::chrono::steady_clock::now();
-    auto end_time = (timeout == std::chrono::milliseconds::max())
-                        ? std::chrono::steady_clock::time_point::max()
-                        : start_time + timeout;
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = timeout == std::chrono::milliseconds::max()
+                              ? Clock::time_point::max()
+                              : Clock::now() + timeout;
+    // Take each mutex once, in a stable order across all overlapping waits.
+    // Selection still follows guest order, even when two handles alias.
+    auto order = handles;
+    if (interrupt) {
+      order.push_back(interrupt);
+    }
+    const size_t requested = order.size();
+    std::sort(order.begin(), order.end(), std::less<PosixConditionBase*>());
+    order.erase(std::unique(order.begin(), order.end()), order.end());
+    if (wait_all && order.size() != requested) {
+      return {WaitResult::kFailed, 0};
+    }
 
-    while (true) {
-      // Check all handles to see if any/all are signaled.
-      // Use try_lock to avoid deadlocks from lock ordering issues.
-      size_t first_signaled = std::numeric_limits<size_t>::max();
-      bool condition_met = false;
-
-      // Try to acquire all locks without blocking.
-      std::vector<std::unique_lock<std::mutex>> locks;
-      locks.reserve(handles.size());
-      bool all_locked = true;
-
-      for (size_t i = 0; i < handles.size(); ++i) {
+    std::vector<std::unique_lock<std::mutex>> locks;
+    locks.reserve(order.size());
+    std::shared_ptr<MultiWait> waiter;
+    for (;;) {
+      for (auto* handle : order) {
 #if XE_PLATFORM_APPLE || XE_PLATFORM_ANDROID
-        // macOS: no robust mutex support.
-        std::unique_lock<std::mutex> lk(handles[i]->mutex_, std::try_to_lock);
-        if (!lk.owns_lock()) {
-          all_locked = false;
-          break;
-        }
-        locks.emplace_back(std::move(lk));
+        locks.emplace_back(handle->mutex_);
 #else
-        // Linux/Android: robust-aware trylock.
-        auto native_mutex =
-            static_cast<pthread_mutex_t*>(handles[i]->mutex_.native_handle());
-        int result = pthread_mutex_trylock(native_mutex);
-        if (result == 0 || result == EOWNERDEAD) {
-          if (result == EOWNERDEAD) {
-            pthread_mutex_consistent(native_mutex);
-          }
-          locks.emplace_back(handles[i]->mutex_, std::adopt_lock);
-        } else {
-          all_locked = false;
-          break;
+        auto* native = handle->mutex_.native_handle();
+        const int result = pthread_mutex_lock(native);
+        if (result == EOWNERDEAD) {
+          pthread_mutex_consistent(native);
+        } else if (result != 0) {
+          return {WaitResult::kFailed, 0};
         }
+        locks.emplace_back(handle->mutex_, std::adopt_lock);
 #endif
       }
 
-      // If we couldn't acquire all locks, release what we have and retry.
-      if (!all_locked) {
-        locks.clear();
-        std::this_thread::yield();
-        continue;
+      // The interrupt can wake even a wait-all with unsignaled handles.
+      // Leave every object untouched when dispatching a user callback.
+      if (interrupt && interrupt->signaled()) {
+        return {WaitResult::kUserCallback, 0};
       }
-
-      // Now we have all locks, check the condition.
       if (wait_all) {
-        // For wait_all, check if ALL are signaled.
-        bool all_signaled = true;
-        for (size_t i = 0; i < handles.size(); ++i) {
-          if (!handles[i]->signaled()) {
-            all_signaled = false;
-            break;
+        if (std::all_of(handles.begin(), handles.end(),
+                        [](auto* handle) { return handle->signaled(); })) {
+          for (auto* handle : handles) {
+            handle->post_execution();
           }
-          if (first_signaled == std::numeric_limits<size_t>::max()) {
-            first_signaled = i;
-          }
+          return {WaitResult::kSuccess, 0};
         }
-        condition_met = all_signaled;
       } else {
-        // For wait_any, check if ANY is signaled.
         for (size_t i = 0; i < handles.size(); ++i) {
           if (handles[i]->signaled()) {
-            first_signaled = i;
-            condition_met = true;
-            break;
-          }
-        }
-      }
-
-      if (condition_met) {
-        // Execute post_execution for the signaled handle(s).
-        if (wait_all) {
-          for (size_t i = 0; i < handles.size(); ++i) {
             handles[i]->post_execution();
+            return {WaitResult::kSuccess, i};
           }
-        } else {
-          handles[first_signaled]->post_execution();
         }
-        return std::make_pair(WaitResult::kSuccess, first_signaled);
       }
-
-      // Release locks before sleeping.
+      if (Clock::now() >= deadline) {
+        return {WaitResult::kTimeout, 0};
+      }
+      if (!waiter) {
+        // Subscribe while all conditions are locked. An early signal sets
+        // notified even if this thread has not yet entered the wait.
+        waiter = std::make_shared<MultiWait>();
+        for (auto* handle : order) {
+          auto& listeners = handle->multi_waiters_;
+          listeners.erase(
+              std::remove_if(listeners.begin(), listeners.end(),
+                             [](const auto& w) { return w.expired(); }),
+              listeners.end());
+          listeners.emplace_back(waiter);
+        }
+      }
       locks.clear();
-
-      // Check timeout.
-      auto now = std::chrono::steady_clock::now();
-      if (now >= end_time) {
-        return std::make_pair<WaitResult, size_t>(WaitResult::kTimeout, 0);
+      std::unique_lock lock(waiter->mutex);
+      auto notified = [&] { return waiter->notified; };
+      if (deadline == Clock::time_point::max()) {
+        waiter->condition.wait(lock, notified);
+      } else if (!waiter->condition.wait_until(lock, deadline, notified)) {
+        return {WaitResult::kTimeout, 0};
       }
-
-      // Sleep for a short time before polling again.
-      auto remaining =
-          std::chrono::duration_cast<std::chrono::milliseconds>(end_time - now);
-      auto sleep_time = std::min(remaining, std::chrono::milliseconds(1));
-      std::this_thread::sleep_for(sleep_time);
+      waiter->notified = false;
+      // Recheck all predicates after a wake. Another waiting thread may
+      // already have consumed an auto-reset event or semaphore.
     }
   }
 
@@ -409,12 +389,105 @@ class PosixConditionBase {
     return const_cast<std::condition_variable&>(cond_).native_handle();
   }
 
+ private:
+  struct MultiWait {
+    std::mutex mutex;
+    std::condition_variable condition;
+    bool notified = false;
+  };
+
+  // Protected by mutex_. A timeout or a return from another handle ends the
+  // wait without having to acquire the other handles during cleanup.
+  std::vector<std::weak_ptr<MultiWait>> multi_waiters_;
+
  protected:
+  // Called under this handle's mutex whenever it may have become signaled.
+  void NotifyLocked() {
+    cond_.notify_all();
+    for (auto it = multi_waiters_.begin(); it != multi_waiters_.end();) {
+      if (auto waiter = it->lock()) {
+        std::lock_guard lock(waiter->mutex);
+        if (!waiter->notified) {
+          waiter->notified = true;
+          waiter->condition.notify_one();
+        }
+        ++it;
+      } else {
+        it = multi_waiters_.erase(it);
+      }
+    }
+  }
+
   [[nodiscard]] inline virtual bool signaled() const = 0;
   inline virtual void post_execution() = 0;
   std::condition_variable cond_;
   std::mutex mutex_;
 };
+
+// User callbacks are queued even while the target is not alertable. They run
+// on that thread after releasing all wait locks, never in a signal handler.
+class UserCallbacks final : public PosixConditionBase {
+ public:
+  void Enqueue(std::function<void()> callback) {
+    std::lock_guard lock(mutex_);
+    callbacks_.push_back(std::move(callback));
+    NotifyLocked();
+  }
+
+  void SetGuestApcPending(bool pending) {
+    std::lock_guard lock(mutex_);
+    if (guest_apc_pending_ == pending) {
+      return;
+    }
+    guest_apc_pending_ = pending;
+    if (pending) {
+      NotifyLocked();
+    }
+  }
+
+  void Dispatch() {
+    for (;;) {
+      std::function<void()> callback;
+      {
+        std::lock_guard lock(mutex_);
+        if (callbacks_.empty()) {
+          return;
+        }
+        callback = std::move(callbacks_.front());
+        callbacks_.pop_front();
+      }
+      callback();
+    }
+  }
+
+  bool WaitFor(std::chrono::microseconds duration) {
+    std::unique_lock lock(mutex_);
+    return cond_.wait_for(lock, duration, [this] { return signaled(); });
+  }
+
+ private:
+  bool Signal() override { return false; }
+  bool signaled() const override {
+    return guest_apc_pending_ || !callbacks_.empty();
+  }
+  void post_execution() override {}
+
+  std::deque<std::function<void()>> callbacks_;
+  bool guest_apc_pending_ = false;
+};
+
+static UserCallbacks* CurrentUserCallbacks();
+
+SleepResult AlertableSleep(std::chrono::microseconds duration) {
+  auto* callbacks = CurrentUserCallbacks();
+  if (!callbacks) {
+    Sleep(duration);
+  } else if (callbacks->WaitFor(duration)) {
+    callbacks->Dispatch();
+    return SleepResult::kAlerted;
+  }
+  return SleepResult::kSuccess;
+}
 
 // There really is no native POSIX handle for a single wait/signal construct
 // pthreads is at a lower level with more handles for such a mechanism.
@@ -431,15 +504,23 @@ class PosixCondition<Event> : public PosixConditionBase {
   ~PosixCondition() override = default;
 
   bool Signal() override {
-    auto lock = std::unique_lock(mutex_);
-    signal_ = true;
-    cond_.notify_all();
+    Exchange(true);
     return true;
   }
 
-  void Reset() {
-    auto lock = std::unique_lock(mutex_);
-    signal_ = false;
+  bool Exchange(bool state) {
+    std::lock_guard lock(mutex_);
+    const bool previous = signal_;
+    signal_ = state;
+    if (state) {
+      NotifyLocked();
+    }
+    return previous;
+  }
+
+  EventInfo Query() {
+    std::lock_guard lock(mutex_);
+    return {manual_reset_ ? 0u : 1u, signal_ ? 1u : 0u};
   }
 
  private:
@@ -464,21 +545,18 @@ class PosixCondition<Semaphore> final : public PosixConditionBase {
   bool Release(uint32_t release_count, int* out_previous_count) {
     auto lock = std::unique_lock(mutex_);
     // Validate that releasing would not exceed the maximum count
-    if (count_ + release_count > maximum_count_) {
+    if (release_count > maximum_count_ - count_) {
       return false;
     }
     if (out_previous_count) *out_previous_count = count_;
     count_ += release_count;
-    cond_.notify_all();
+    NotifyLocked();
     return true;
   }
 
  private:
   [[nodiscard]] bool signaled() const override { return count_ > 0; }
-  void post_execution() override {
-    count_--;
-    cond_.notify_all();
-  }
+  void post_execution() override { --count_; }
   uint32_t count_;
   const uint32_t maximum_count_;
 };
@@ -496,12 +574,12 @@ class PosixCondition<Mutant> final : public PosixConditionBase {
   bool Signal() override { return Release(); }
 
   bool Release() {
+    auto lock = std::unique_lock(mutex_);
     if (owner_ == std::this_thread::get_id() && count_ > 0) {
-      auto lock = std::unique_lock(mutex_);
       --count_;
       // Free to be acquired by another thread
       if (count_ == 0) {
-        cond_.notify_all();
+        NotifyLocked();
       }
       return true;
     }
@@ -535,7 +613,7 @@ class PosixCondition<Timer> final : public PosixConditionBase {
   bool Signal() override {
     std::lock_guard lock(mutex_);
     signal_ = true;
-    cond_.notify_all();
+    NotifyLocked();
     return true;
   }
 
@@ -624,7 +702,7 @@ class PosixCondition<Thread> final : public PosixConditionBase {
         exit_code_(0),
         state_(State::kUninitialized),
         suspend_count_(0),
-        joined_(false) {
+        joinable_(false) {
 #if XE_PLATFORM_ANDROID
     android_pre_api_26_name_[0] = '\0';
 #endif
@@ -664,6 +742,7 @@ class PosixCondition<Thread> final : public PosixConditionBase {
       }
 
       result = pthread_create(&thread_, &attr, ThreadStartRoutine, start_data);
+      joinable_ = result == 0;
       pthread_attr_destroy(&attr);
       return result;
     };
@@ -718,33 +797,19 @@ class PosixCondition<Thread> final : public PosixConditionBase {
         exit_code_(0),
         state_(State::kRunning),
         suspend_count_(0),
-        joined_(false) {
+        joinable_(false) {
 #if XE_PLATFORM_ANDROID
     android_pre_api_26_name_[0] = '\0';
 #endif
   }
 
   ~PosixCondition() override {
-    // FIXME(RodoMa92): This causes random crashes.
-    //  The proper way to handle them according to the webs is properly shutdown
-    //  instead on relying on killing them using pthread_cancel.
-    /*
-    if (thread_ && !signaled_) {
-#if XE_PLATFORM_ANDROID
-      if (pthread_kill(thread_,
-                       GetSystemSignal(SignalType::kThreadTerminate)) != 0) {
-        assert_always();
-      }
-#else
-      if (pthread_cancel(thread_) != 0) {
-        assert_always();
-      }
-#endif
-      if (pthread_join(thread_, nullptr) != 0) {
-        assert_always();
-      }
+    // A guest may close its handle without ever waiting. The last reference
+    // can go away in the thread's own exit cleanup, where joining would
+    // deadlock. Detach so pthreads can reclaim the stack when it exits.
+    if (joinable_) {
+      pthread_detach(thread_);
     }
-    */
   }
 
   bool Signal() override { return true; }
@@ -815,6 +880,10 @@ class PosixCondition<Thread> final : public PosixConditionBase {
 
   uint64_t affinity_mask() const {
     WaitStarted();
+    std::lock_guard lock(state_mutex_);
+    if (state_ == State::kFinished) {
+      return 0;
+    }
 #if XE_PLATFORM_APPLE
     // Thread affinity is not supported on macOS.
     return 0;
@@ -834,7 +903,7 @@ class PosixCondition<Thread> final : public PosixConditionBase {
     auto cpu_count = std::min(CPU_SETSIZE, 64);
     for (auto i = 0u; i < cpu_count; i++) {
       auto set = CPU_ISSET(i, &cpu_set);
-      result |= set << i;
+      result |= uint64_t(set != 0) << i;
     }
     return result;
 #endif
@@ -842,6 +911,10 @@ class PosixCondition<Thread> final : public PosixConditionBase {
 
   void set_affinity_mask(uint64_t mask) const {
     WaitStarted();
+    std::lock_guard lock(state_mutex_);
+    if (state_ == State::kFinished) {
+      return;
+    }
 #if XE_PLATFORM_APPLE
     // Thread affinity is not supported on macOS.
     (void)mask;
@@ -850,7 +923,7 @@ class PosixCondition<Thread> final : public PosixConditionBase {
     cpu_set_t cpu_set;
     CPU_ZERO(&cpu_set);
     for (auto i = 0u; i < 64; i++) {
-      if (mask & (1 << i)) {
+      if (mask & (uint64_t(1) << i)) {
         CPU_SET(i, &cpu_set);
       }
     }
@@ -869,6 +942,10 @@ class PosixCondition<Thread> final : public PosixConditionBase {
 
   int priority() const {
     WaitStarted();
+    std::lock_guard lock(state_mutex_);
+    if (state_ == State::kFinished) {
+      return -1;
+    }
     int policy;
     sched_param param{};
     int ret = pthread_getschedparam(thread_, &policy, &param);
@@ -881,6 +958,10 @@ class PosixCondition<Thread> final : public PosixConditionBase {
 
   void set_priority(int new_priority) const {
     WaitStarted();
+    std::lock_guard lock(state_mutex_);
+    if (state_ == State::kFinished) {
+      return;
+    }
     sched_param param{};
     param.sched_priority = new_priority;
     int res = pthread_setschedparam(thread_, SCHED_FIFO, &param);
@@ -897,30 +978,7 @@ class PosixCondition<Thread> final : public PosixConditionBase {
     }
   }
 
-  void QueueUserCallback(std::function<void()> callback) {
-    WaitStarted();
-    std::unique_lock lock(callback_mutex_);
-    user_callback_ = std::move(callback);
-#if XE_PLATFORM_APPLE
-    // No pthread_sigqueue on macOS, use pthread_kill (no si_value payload).
-    pthread_kill(thread_, GetSystemSignal(SignalType::kThreadUserCallback));
-#elif XE_PLATFORM_ANDROID
-    sigval value{};
-    value.sival_ptr = this;
-    sigqueue(pthread_gettid_np(thread_),
-             GetSystemSignal(SignalType::kThreadUserCallback), value);
-#else
-    sigval value{};
-    value.sival_ptr = this;
-    pthread_sigqueue(thread_, GetSystemSignal(SignalType::kThreadUserCallback),
-                     value);
-#endif
-  }
-
-  void CallUserCallback() const {
-    std::unique_lock lock(callback_mutex_);
-    user_callback_();
-  }
+  UserCallbacks& callbacks() { return callbacks_; }
 
   bool Resume(uint32_t* out_previous_suspend_count = nullptr) {
     if (out_previous_suspend_count) {
@@ -928,13 +986,22 @@ class PosixCondition<Thread> final : public PosixConditionBase {
     }
     WaitStarted();
     std::unique_lock lock(state_mutex_);
-    if (state_ != State::kSuspended) return false;
-    if (suspend_count_ == 0) return false;
+    if (state_ != State::kSuspended || !suspend_count_) {
+      return false;
+    }
     if (out_previous_suspend_count) {
       *out_previous_suspend_count = suspend_count_;
     }
-    --suspend_count_;
-    state_signal_.notify_all();
+    if (--suspend_count_ == 0) {
+      state_ = State::kRunning;
+#if XE_PLATFORM_ANDROID
+      // The signal handler cannot take a mutex. Wake it separately from
+      // threads waiting at startup or voluntarily suspending themselves.
+      syscall(SYS_futex, &suspend_count_, FUTEX_WAKE_PRIVATE, 1, nullptr,
+              nullptr, 0);
+#endif
+      state_signal_.notify_all();
+    }
     return true;
   }
 
@@ -943,17 +1010,29 @@ class PosixCondition<Thread> final : public PosixConditionBase {
       *out_previous_suspend_count = 0;
     }
     WaitStarted();
-    {
-      std::unique_lock lock(state_mutex_);
-      if (out_previous_suspend_count) {
-        *out_previous_suspend_count = suspend_count_;
-      }
-      state_ = State::kSuspended;
-      ++suspend_count_;
+    std::unique_lock lock(state_mutex_);
+    if (state_ == State::kFinished || suspend_count_ == UINT32_MAX) {
+      return false;
     }
-    int result =
-        pthread_kill(thread_, GetSystemSignal(SignalType::kThreadSuspend));
-    return result == 0;
+    if (out_previous_suspend_count) {
+      *out_previous_suspend_count = suspend_count_;
+    }
+    if (++suspend_count_ != 1) {
+      return true;
+    }
+    state_ = State::kSuspended;
+    if (pthread_equal(thread_, pthread_self())) {
+      state_signal_.wait(lock, [this] { return suspend_count_ == 0; });
+      return true;
+    }
+    // Keep the state lock through delivery. A normal exit cannot publish
+    // completion and let a waiter join (and retire) the pthread meanwhile.
+    if (pthread_kill(thread_, GetSystemSignal(SignalType::kThreadSuspend))) {
+      suspend_count_ = 0;
+      state_ = State::kRunning;
+      return false;
+    }
+    return true;
   }
 
   void Terminate(int exit_code) {
@@ -979,7 +1058,7 @@ class PosixCondition<Thread> final : public PosixConditionBase {
 
       exit_code_ = exit_code;
       signaled_ = true;
-      cond_.notify_all();
+      NotifyLocked();
     }
     if (is_current_thread) {
 #if XE_PLATFORM_APPLE && !XE_PLATFORM_IOS && defined(__aarch64__)
@@ -1005,11 +1084,23 @@ class PosixCondition<Thread> final : public PosixConditionBase {
                        [this] { return state_ != State::kUninitialized; });
   }
 
-  /// Set state to suspended and wait until it reset by another thread
   void WaitSuspended() {
+#if XE_PLATFORM_ANDROID
+    // A signal may interrupt the thread inside libc or a lock operation.
+    // Wait on the counter directly and recheck after a wake or an early
+    // Resume that races the futex comparison. Preserve the caller's errno.
+    static_assert(std::atomic<uint32_t>::is_always_lock_free);
+    static_assert(sizeof(suspend_count_) == sizeof(uint32_t));
+    const int saved_errno = errno;
+    while (uint32_t count = suspend_count_.load(std::memory_order_acquire)) {
+      syscall(SYS_futex, &suspend_count_, FUTEX_WAIT_PRIVATE, count, nullptr,
+              nullptr, 0);
+    }
+    errno = saved_errno;
+#else
     std::unique_lock lock(state_mutex_);
     state_signal_.wait(lock, [this] { return suspend_count_ == 0; });
-    state_ = State::kRunning;
+#endif
   }
 
   void* native_handle() const override {
@@ -1020,21 +1111,25 @@ class PosixCondition<Thread> final : public PosixConditionBase {
   static void* ThreadStartRoutine(void* parameter);
   bool signaled() const override { return signaled_; }
   void post_execution() override {
-    if (thread_ && !joined_) {
-      joined_ = true;
-      pthread_join(thread_, nullptr);
+    if (joinable_ && pthread_join(thread_, nullptr) == 0) {
+      joinable_ = false;
     }
   }
   pthread_t thread_;
   bool signaled_;
   int exit_code_;
   State state_;             // Protected by state_mutex_
-  uint32_t suspend_count_;  // Protected by state_mutex_
-  bool joined_;             // Prevents double pthread_join
+  // Mutations are serialized by state_mutex_. The Android suspend signal
+  // handler also reads this without locking.
+#if XE_PLATFORM_ANDROID
+  alignas(4) std::atomic<uint32_t> suspend_count_;
+#else
+  uint32_t suspend_count_;
+#endif
+  bool joinable_;           // Own a created thread until joined or detached.
   mutable std::mutex state_mutex_;
-  mutable std::mutex callback_mutex_;
   mutable std::condition_variable state_signal_;
-  std::function<void()> user_callback_;
+  UserCallbacks callbacks_;
 #if XE_PLATFORM_ANDROID
   // Name accessible via name() on Android before API 26 which added
   // pthread_getname_np.
@@ -1093,16 +1188,35 @@ template <>
 PosixConditionHandle<Thread>::PosixConditionHandle(pthread_t thread)
     : handle_(thread) {}
 
+static std::pair<WaitResult, size_t> WaitForConditions(
+    std::vector<PosixConditionBase*>&& handles, bool wait_all,
+    UserCallbacks* callbacks, std::chrono::milliseconds timeout) {
+  auto result = PosixConditionBase::WaitMultiple(std::move(handles), wait_all,
+                                                 timeout, callbacks);
+  if (result.first == WaitResult::kUserCallback) {
+    callbacks->Dispatch();
+  }
+  return result;
+}
+
+static WaitResult WaitForCondition(PosixConditionBase& handle,
+                                   bool is_alertable,
+                                   std::chrono::milliseconds timeout) {
+  auto* callbacks = is_alertable ? CurrentUserCallbacks() : nullptr;
+  if (!callbacks) {
+    return handle.Wait(timeout);
+  }
+  return WaitForConditions({&handle}, false, callbacks, timeout).first;
+}
+
 WaitResult Wait(WaitHandle* wait_handle, bool is_alertable,
                 std::chrono::milliseconds timeout) {
   auto posix_wait_handle = dynamic_cast<PosixWaitHandle*>(wait_handle);
   if (posix_wait_handle == nullptr) {
     return WaitResult::kFailed;
   }
-  if (is_alertable) alertable_state_ = true;
-  auto result = posix_wait_handle->condition().Wait(timeout);
-  if (is_alertable) alertable_state_ = false;
-  return result;
+  return WaitForCondition(posix_wait_handle->condition(), is_alertable,
+                          timeout);
 }
 
 WaitResult SignalAndWait(WaitHandle* wait_handle_to_signal,
@@ -1117,11 +1231,10 @@ WaitResult SignalAndWait(WaitHandle* wait_handle_to_signal,
       posix_wait_handle_to_wait_on == nullptr) {
     return WaitResult::kFailed;
   }
-  if (is_alertable) alertable_state_ = true;
   if (posix_wait_handle_to_signal->condition().Signal()) {
-    result = posix_wait_handle_to_wait_on->condition().Wait(timeout);
+    result = WaitForCondition(posix_wait_handle_to_wait_on->condition(),
+                              is_alertable, timeout);
   }
-  if (is_alertable) alertable_state_ = false;
   return result;
 }
 
@@ -1138,11 +1251,9 @@ std::pair<WaitResult, size_t> WaitMultiple(WaitHandle* wait_handles[],
     }
     conditions.push_back(&handle->condition());
   }
-  if (is_alertable) alertable_state_ = true;
-  auto result = PosixConditionBase::WaitMultiple(std::move(conditions),
-                                                 wait_all, timeout);
-  if (is_alertable) alertable_state_ = false;
-  return result;
+  return WaitForConditions(std::move(conditions), wait_all,
+                           is_alertable ? CurrentUserCallbacks() : nullptr,
+                           timeout);
 }
 
 class PosixEvent final : public PosixConditionHandle<Event> {
@@ -1150,19 +1261,16 @@ class PosixEvent final : public PosixConditionHandle<Event> {
   PosixEvent(bool manual_reset, bool initial_state)
       : PosixConditionHandle(manual_reset, initial_state) {}
   ~PosixEvent() override = default;
-  void Set() override { handle_.Signal(); }
-  void Reset() override { handle_.Reset(); }
-  EventInfo Query() override {
-    EventInfo result{};
-    assert_always();
-    return result;
-  }
-  void Pulse() override {
+  bool Set() override { return handle_.Exchange(true); }
+  bool Reset() override { return handle_.Exchange(false); }
+  EventInfo Query() override { return handle_.Query(); }
+  bool Pulse() override {
     using namespace std::chrono_literals;
-    handle_.Signal();
+    const bool previous = Set();
     MaybeYield();
     Sleep(10us);
-    handle_.Reset();
+    Reset();
+    return previous;
   }
 };
 
@@ -1305,8 +1413,13 @@ class PosixThread final : public PosixConditionHandle<Thread> {
   }
 
   void QueueUserCallback(std::function<void()> callback) override {
-    handle_.QueueUserCallback(std::move(callback));
+    handle_.callbacks().Enqueue(std::move(callback));
   }
+#if XE_PLATFORM_ANDROID
+  void SetGuestApcPending(bool pending) override {
+    handle_.callbacks().SetGuestApcPending(pending);
+  }
+#endif
 
   bool Resume(uint32_t* out_previous_suspend_count) override {
     return handle_.Resume(out_previous_suspend_count);
@@ -1325,6 +1438,13 @@ class PosixThread final : public PosixConditionHandle<Thread> {
 };
 
 thread_local PosixThread* current_thread_ = nullptr;
+
+static UserCallbacks* CurrentUserCallbacks() {
+  if (!current_thread_) {
+    return nullptr;
+  }
+  return &current_thread_->condition().callbacks();
+}
 
 void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
 #if !XE_PLATFORM_ANDROID
@@ -1346,16 +1466,18 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
   current_thread_ = thread;
   {
     std::unique_lock lock(thread->handle_.state_mutex_);
+    // Resume waits for a published state. Publish the initial suspension
+    // count under the same lock, or a fast Resume can see kSuspended with
+    // a zero count and leave the new thread waiting indefinitely.
+    thread->handle_.suspend_count_ = create_suspended ? 1 : 0;
     thread->handle_.state_ =
         create_suspended ? State::kSuspended : State::kRunning;
     thread->handle_.state_signal_.notify_all();
-  }
-
-  if (create_suspended) {
-    std::unique_lock lock(thread->handle_.state_mutex_);
-    thread->handle_.suspend_count_ = 1;
-    thread->handle_.state_signal_.wait(
-        lock, [thread] { return thread->handle_.suspend_count_ == 0; });
+    if (create_suspended) {
+      thread->handle_.state_signal_.wait(
+          lock, [thread] { return thread->handle_.suspend_count_ == 0; });
+      thread->handle_.state_ = State::kRunning;
+    }
   }
 
   start_routine();
@@ -1368,7 +1490,7 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
   std::unique_lock lock(thread->handle_.mutex_);
   thread->handle_.exit_code_ = 0;
   thread->handle_.signaled_ = true;
-  thread->handle_.cond_.notify_all();
+  thread->handle_.NotifyLocked();
 
   current_thread_ = nullptr;
   return nullptr;
@@ -1376,10 +1498,13 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
 
 std::unique_ptr<Thread> Thread::Create(CreationParameters params,
                                        std::function<void()> start_routine) {
-  install_signal_handler(SignalType::kThreadSuspend);
-  install_signal_handler(SignalType::kThreadUserCallback);
+  if (!install_signal_handler(SignalType::kThreadSuspend)) {
+    return nullptr;
+  }
 #if XE_PLATFORM_ANDROID
-  install_signal_handler(SignalType::kThreadTerminate);
+  if (!install_signal_handler(SignalType::kThreadTerminate)) {
+    return nullptr;
+  }
 #endif
   auto thread = std::make_unique<PosixThread>();
   if (!thread->Initialize(params, std::move(start_routine))) return nullptr;
@@ -1441,23 +1566,6 @@ static void signal_handler(int signal, siginfo_t* info, void* /*context*/) {
         return;
       }
       current_thread_->WaitSuspended();
-    } break;
-    case SignalType::kThreadUserCallback: {
-#if XE_PLATFORM_APPLE
-      // macOS: no si_value payload when using pthread_kill.
-      if (alertable_state_ && current_thread_) {
-        auto& condition =
-            static_cast<PosixCondition<Thread>&>(current_thread_->condition());
-        condition.CallUserCallback();
-      }
-#else
-      assert_not_null(info->si_value.sival_ptr);
-      auto p_thread =
-          static_cast<PosixCondition<Thread>*>(info->si_value.sival_ptr);
-      if (alertable_state_) {
-        p_thread->CallUserCallback();
-      }
-#endif
     } break;
 #if XE_PLATFORM_ANDROID
     case SignalType::kThreadTerminate: {

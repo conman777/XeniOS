@@ -32,6 +32,7 @@ class PPCScanner {
   ~PPCScanner();
 
   bool Scan(GuestFunction* function, FunctionDebugInfo* debug_info);
+  bool reads_fpscr() const { return reads_fpscr_; }
 
   std::vector<BlockInfo> FindBlocks(GuestFunction* function);
 
@@ -39,6 +40,7 @@ class PPCScanner {
   bool IsRestGprLr(uint32_t address);
 
   PPCFrontend* frontend_ = nullptr;
+  bool reads_fpscr_ = false;
 };
 
 }  // namespace ppc

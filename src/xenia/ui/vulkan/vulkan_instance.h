@@ -119,6 +119,12 @@ class VulkanInstance {
 
  private:
   explicit VulkanInstance() = default;
+  static std::unique_ptr<VulkanInstance> CreateWithDriver(
+      bool with_surface, bool try_enable_validation, bool try_custom);
+#if XE_PLATFORM_ANDROID
+  // Keep the helper loaded until after the Vulkan loader is closed.
+  void* adrenotools_ = nullptr;
+#endif
 
   std::unique_ptr<RenderDocAPI> renderdoc_api_;
 

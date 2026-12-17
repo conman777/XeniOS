@@ -44,8 +44,12 @@ dword_result_t XamTaskSchedule_entry(lpvoid_t callback,
                                      pointer_t<XTASK_MESSAGE> message,
                                      dword_t optional_ptr, lpdword_t handle_ptr,
                                      const ppc_context_t& ctx) {
-  // TODO(gibbed): figure out what this is for
-  *handle_ptr = 12345;
+  if (!callback.guest_address()) {
+    if (handle_ptr) {
+      *handle_ptr = 0;
+    }
+    return X_STATUS_INVALID_PARAMETER;
+  }
 
   if (optional_ptr) {
     auto option = ctx->TranslateVirtual<XAM_TASK_ARGS*>(optional_ptr);
@@ -65,12 +69,25 @@ dword_result_t XamTaskSchedule_entry(lpvoid_t callback,
       kernel_state(), stack_size, 0, callback, message.guest_address(), 0, true,
       false, kernel_state()->GetSystemProcess()));
 
+  // The callback can run before Create returns. Publish the actual handle
+  // allocated by XObject first so XamTaskCloseHandle closes this task.
+  if (handle_ptr) {
+    *handle_ptr = thread->handle();
+  }
   X_STATUS result = thread->Create();
 
   if (XFAILED(result)) {
-    // Failed!
+    if (handle_ptr) {
+      *handle_ptr = 0;
+    }
+    thread->ReleaseHandle();
     XELOGE("XAM task creation failed: {:08X}", result);
     return result;
+  }
+
+  if (!handle_ptr) {
+    // The running thread owns a separate reference through its exit cleanup.
+    thread->ReleaseHandle();
   }
 
   XELOGD("XAM task ({:08X}) scheduled asynchronously",

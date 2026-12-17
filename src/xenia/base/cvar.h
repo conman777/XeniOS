@@ -62,6 +62,8 @@ class IConfigVar : virtual public ICommandVar {
   // config
   virtual void* SaveConfigValueState() const = 0;
   virtual void RestoreConfigValueState(void* saved_state) = 0;
+  // Drop per-launch overrides while preserving the user's global config.
+  virtual void ClearLaunchOverrides() = 0;
 };
 
 template <class T>
@@ -74,6 +76,7 @@ class CommandVar : virtual public ICommandVar {
   void LoadFromLaunchOptions(cxxopts::ParseResult* result) override;
   void SetCommandLineValue(T val);
   void ClearCommandLineValue() override;
+  bool has_command_line_value() const { return commandline_value_ != nullptr; }
   T* current_value() { return current_value_; }
 
  protected:
@@ -113,6 +116,7 @@ class ConfigVar : public CommandVar<T>, virtual public IConfigVar {
   void OverrideConfigValue(T val);
   void* SaveConfigValueState() const override;
   void RestoreConfigValueState(void* saved_state) override;
+  void ClearLaunchOverrides() override;
 
  private:
   std::string category_;
@@ -328,6 +332,14 @@ template <class T>
 void ConfigVar<T>::SetGameConfigValue(T val) {
   game_config_value_ = std::make_unique<T>(val);
   UpdateValue();
+}
+template <class T>
+void ConfigVar<T>::ClearLaunchOverrides() {
+  if (game_config_value_ || this->commandline_value_) {
+    game_config_value_.reset();
+    this->commandline_value_.reset();
+    UpdateValue();
+  }
 }
 template <class T>
 void ConfigVar<T>::OverrideConfigValue(T val) {

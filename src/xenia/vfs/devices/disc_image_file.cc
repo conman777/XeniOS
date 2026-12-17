@@ -42,6 +42,7 @@ void DiscImageFile::Destroy() { delete this; }
 
 X_STATUS DiscImageFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
                                  size_t* out_bytes_read) {
+  *out_bytes_read = 0;
   const bool log_halo_read =
       cvars::halo_android_io_verbose &&
       ShouldLogHaloDiscRead(entry_->absolute_path());
@@ -55,8 +56,7 @@ X_STATUS DiscImageFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
     return X_STATUS_END_OF_FILE;
   }
 
-  if (entry_->mmap() && entry_->data_offset() >= entry_->mmap()->size()) {
-    xe::FatalError("This ISO image is corrupted and cannot be played.");
+  if (byte_offset >= entry_->data_size()) {
     return X_STATUS_END_OF_FILE;
   }
 
@@ -64,6 +64,10 @@ X_STATUS DiscImageFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
   size_t real_length =
       std::min(buffer.size(), entry_->data_size() - byte_offset);
   if (entry_->mmap()) {
+    if (real_offset > entry_->mmap()->size() ||
+        real_length > entry_->mmap()->size() - real_offset) {
+      return X_STATUS_UNSUCCESSFUL;
+    }
     std::memcpy(buffer.data(), entry_->mmap()->data() + real_offset,
                 real_length);
   } else {

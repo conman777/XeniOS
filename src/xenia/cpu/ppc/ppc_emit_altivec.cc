@@ -560,23 +560,18 @@ int InstrEmit_vcfpuxws128(PPCHIRBuilder& f, const InstrData& i) {
 
 int InstrEmit_vcmpbfp_(PPCHIRBuilder& f, const InstrData& i, uint32_t vd,
                        uint32_t va, uint32_t vb, uint32_t rc) {
-  // if vA or vB are NaN, the 2 high-order bits are set (0xC0000000)
-  Value* va_value = f.LoadVR(va);
-  Value* vb_value = f.LoadVR(vb);
-  Value* gt = f.VectorCompareSGT(va_value, vb_value, FLOAT32_TYPE);
-  Value* lt =
-      f.Not(f.VectorCompareSGE(va_value, f.Neg(vb_value), FLOAT32_TYPE));
-  Value* v =
-      f.Or(f.And(gt, f.LoadConstantVec128(vec128i(0x80000000, 0x80000000,
-                                                  0x80000000, 0x80000000))),
-           f.And(lt, f.LoadConstantVec128(vec128i(0x40000000, 0x40000000,
-                                                  0x40000000, 0x40000000))));
+  Value* a = f.LoadVR(va);
+  Value* b = f.LoadVR(vb);
+  // Invert ordered comparisons so unordered inputs set both result bits.
+  Value* above = f.Not(f.VectorCompareSGE(b, a, FLOAT32_TYPE));
+  Value* below = f.Not(f.VectorCompareSGE(a, f.Neg(b), FLOAT32_TYPE));
+  Value* v = f.Or(f.And(above, f.LoadConstantVec128(vec128i(0x80000000))),
+                  f.And(below, f.LoadConstantVec128(vec128i(0x40000000))));
   f.StoreVR(vd, v);
   if (rc) {
-    // CR0:4 = 0; CR0:5 = VT == 0; CR0:6 = CR0:7 = 0;
-    // If all of the elements are within bounds, CR6[2] is set
-    // FIXME: Does not affect CR6[0], but the following function does.
-    f.UpdateCR6(f.Or(gt, lt));
+    // Only the all-in-bounds bit may be set. The two-bit result cannot be
+    // all ones, whereas a combined per-lane comparison mask can.
+    f.UpdateCR6(v);
   }
   return 0;
 }
@@ -1133,21 +1128,12 @@ int InstrEmit_vmulfp128(PPCHIRBuilder& f, const InstrData& i) {
 int InstrEmit_vnmsubfp_(PPCHIRBuilder& f, uint32_t vd, uint32_t va, uint32_t vb,
                         uint32_t vc) {
   // (VD) <- -(((VA) * (VC)) - (VB))
-  // NOTE: only one rounding should take place, but that's hard...
-  // This really needs VFNMSUB132PS/VFNMSUB213PS/VFNMSUB231PS but that's AVX.
-  // NOTE2: we could make vnmsub a new opcode, and then do it in double
-  // precision, rounding after the neg
-
-  /*
-  chrispy: this is untested, but i believe this has the same DAZ behavior for
-  inputs as vmadd
-  */
-
+  // Flush inputs in the same way as vmaddfp.
   Value* a = f.VectorDenormFlush(f.LoadVR(va));
   Value* b = f.VectorDenormFlush(f.LoadVR(vb));
   Value* c = f.VectorDenormFlush(f.LoadVR(vc));
 
-  Value* v = f.Neg(f.MulSub(a, c, b));
+  Value* v = f.MulSub(a, c, b, ARITHMETIC_NEGATE_RESULT);
   f.StoreVR(vd, v);
   return 0;
 }
@@ -1391,22 +1377,9 @@ int InstrEmit_vsel128(PPCHIRBuilder& f, const InstrData& i) {
 }
 // chrispy: this is test code for checking whether a game takes advantage of the
 // VSR/VSL undocumented/undefined variable shift behavior
-static void AssertShiftElementsOk(PPCHIRBuilder& f, Value* v) {
-#if 0
-  Value* splatted = f.Splat(f.Extract(v, (uint8_t)0, INT8_TYPE), VEC128_TYPE);
-
-  Value* checkequal = f.Xor(splatted, v);
-  f.DebugBreakTrue(f.IsTrue(checkequal));
-#endif
-}
 int InstrEmit_vsl(PPCHIRBuilder& f, const InstrData& i) {
-  Value* va = f.LoadVR(i.VX.VA);
-  Value* vb = f.LoadVR(i.VX.VB);
-
-  AssertShiftElementsOk(f, vb);
-  Value* v =
-      f.Shl(va, f.And(f.Extract(vb, 15, INT8_TYPE), f.LoadConstantInt8(0b111)));
-  f.StoreVR(i.VX.VD, v);
+  f.StoreVR(i.VX.VD,
+            f.VectorShl(f.LoadVR(i.VX.VA), f.LoadVR(i.VX.VB), VEC128_TYPE));
   return 0;
 }
 
@@ -1585,14 +1558,8 @@ int InstrEmit_vspltisw128(PPCHIRBuilder& f, const InstrData& i) {
 }
 
 int InstrEmit_vsr(PPCHIRBuilder& f, const InstrData& i) {
-  Value* va = f.LoadVR(i.VX.VA);
-  Value* vb = f.LoadVR(i.VX.VB);
-
-  AssertShiftElementsOk(f, vb);
-
-  Value* v =
-      f.Shr(va, f.And(f.Extract(vb, 15, INT8_TYPE), f.LoadConstantInt8(0b111)));
-  f.StoreVR(i.VX.VD, v);
+  f.StoreVR(i.VX.VD,
+            f.VectorShr(f.LoadVR(i.VX.VA), f.LoadVR(i.VX.VB), VEC128_TYPE));
   return 0;
 }
 

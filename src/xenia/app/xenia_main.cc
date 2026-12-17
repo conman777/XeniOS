@@ -50,6 +50,7 @@
 #include "xenia/apu/nop/nop_audio_system.h"
 #if XE_PLATFORM_ANDROID
 #include <unistd.h>
+#include "xenia/app/android_profile.h"
 #include "xenia/apu/audio_system_android.h"
 #endif
 #if XE_PLATFORM_LINUX && !XE_PLATFORM_ANDROID
@@ -177,6 +178,17 @@ DEFINE_bool(discord, false, "Enable Discord rich presence", "General");
 DEFINE_bool(discord, true, "Enable Discord rich presence", "General");
 #endif
 
+DEFINE_string(
+    restore_state_file, "",
+    "If non-empty, automatically restore this .xes diagnostic savestate once "
+    "the title opens (enables automated timedemos on Windows and Android).",
+    "General");
+DEFINE_uint32(
+    restore_state_delay_ms, 8000,
+    "Delay in milliseconds after title launch before auto-restoring "
+    "restore_state_file.",
+    "General");
+
 DECLARE_bool(widescreen);
 
 DECLARE_uint32(launch_flags);
@@ -186,6 +198,8 @@ DECLARE_bool(async_shader_compilation);
 DECLARE_int32(vulkan_pipeline_creation_threads);
 DECLARE_string(xma_decoder);
 DECLARE_uint64(framerate_limit);
+DECLARE_int32(vulkan_coarse_shading);
+DECLARE_path(android_external_files_dir);
 DECLARE_string(render_target_path);
 DECLARE_string(render_target_path_vulkan);
 DECLARE_string(readback_resolve);
@@ -213,6 +227,34 @@ DECLARE_uint32(texture_cache_memory_limit_render_to_texture);
 DECLARE_string(postprocess_antialiasing);
 DECLARE_string(postprocess_scaling_and_sharpening);
 DECLARE_bool(postprocess_dither);
+DECLARE_bool(mmio_watch_fault_callback_first);
+DECLARE_bool(vulkan_shrink_render_area);
+DECLARE_bool(vulkan_render_pass_load_elision);
+DECLARE_bool(vulkan_transfer_in_draw_pass);
+DECLARE_bool(vulkan_reuse_texture_descriptor_sets);
+DECLARE_bool(vulkan_dynamic_constant_buffers);
+DECLARE_bool(vulkan_robust_buffer_access);
+DECLARE_bool(vulkan_precise_interpolation);
+DECLARE_bool(spirv_shared_memory_batched_fetch);
+DECLARE_bool(vulkan_shrink_render_area_viewport);
+DECLARE_bool(spirv_specialize_texture_sign);
+DECLARE_bool(vulkan_skip_zero_stencil_transfers);
+DECLARE_bool(depth_transfer_not_equal_test);
+DECLARE_bool(vulkan_direct_rt_to_texture_resolve);
+DECLARE_bool(spirv_memexport_function);
+DECLARE_bool(spirv_specialize_memexport);
+DECLARE_bool(vulkan_memexport_rasterizer_discard);
+DECLARE_bool(spirv_guest_zero_multiply_fast);
+DECLARE_bool(vulkan_direct_rt_to_texture_resolve_skip_shared_memory);
+DECLARE_bool(vulkan_direct_rt_to_texture_resolve_skip_allow_overlap);
+DECLARE_bool(vulkan_direct_rt_to_texture_blit_resolve);
+DECLARE_bool(spirv_fast_finite_zero_multiply);
+DECLARE_bool(spirv_reduce_transcendental_precision);
+DECLARE_bool(vulkan_direct_rt_to_texture_blit_depth);
+DECLARE_uint32(vulkan_direct_rt_to_texture_blit_extended);
+DECLARE_bool(vulkan_transfer_skip_overwritten_by_clear_draw);
+DECLARE_bool(vulkan_clear_draw_load_elision);
+DECLARE_uint32(vulkan_direct_rt_to_texture_resolve_skip_stale_limit);
 #endif
 
 #if XE_PLATFORM_WIN32 && XE_ARCH_AMD64 == 1
@@ -454,16 +496,20 @@ EmulatorApp::EmulatorApp(xe::ui::WindowedAppContext& app_context)
 namespace {
 
 template <typename T>
-void OverrideAndroidConfigVar(const char* name, T value) {
+cvar::ConfigVar<T>* GetAndroidConfigVar(const char* name) {
   if (!cvar::ConfigVars) {
-    return;
+    return nullptr;
   }
   auto it = cvar::ConfigVars->find(name);
   if (it == cvar::ConfigVars->end()) {
-    return;
+    return nullptr;
   }
-  auto* config_var = dynamic_cast<cvar::ConfigVar<T>*>(it->second);
-  if (config_var) {
+  return dynamic_cast<cvar::ConfigVar<T>*>(it->second);
+}
+
+template <typename T>
+void OverrideAndroidConfigVar(const char* name, T value) {
+  if (auto* config_var = GetAndroidConfigVar<T>(name)) {
     config_var->SetCommandLineValue(std::move(value));
   }
 }
@@ -547,6 +593,14 @@ bool ParseAndroidProfileUint64(std::string value, uint64_t& parsed_value) {
 
 bool ApplyAndroidProfileOverride(const std::string& name,
                                  const std::string& value) {
+  // Device paths must come from the running app, never a saved profile.
+  if (name == "android_external_files_dir" ||
+      name == "android_native_library_dir" ||
+      name == "android_adrenotools_tmp_dir" ||
+      name == "android_custom_driver_dir") {
+    return false;
+  }
+
   if (name == "dump_shaders") {
     OverrideAndroidConfigVar<std::filesystem::path>(
         name.c_str(), std::filesystem::path(UnquoteAndroidProfileValue(value)));
@@ -706,15 +760,15 @@ bool ApplyAndroidProfileOverride(const std::string& name,
   return false;
 }
 
-void ApplyAndroidCompatPresentationDefaults() {
+void ApplyAndroidCompatPresentationDefaults(bool reach) {
   OverrideAndroidConfigVar<bool>(
       "halo_android_compat_presentable_color_shadow", false);
   OverrideAndroidConfigVar<bool>(
-      "halo_android_compat_skip_depth_to_color_alias", true);
+      "halo_android_compat_skip_depth_to_color_alias", reach);
   OverrideAndroidConfigVar<bool>(
-      "halo_android_compat_direct_presentable_resolve", true);
+      "halo_android_compat_direct_presentable_resolve", reach);
   OverrideAndroidConfigVar<bool>(
-      "halo_android_compat_linear_to_tiled_frontbuffer", true);
+      "halo_android_compat_linear_to_tiled_frontbuffer", reach);
   // Per-draw / per-binding logging served its diagnostic purpose; the volume
   // (thousands of logd lines/sec during mission load) contributes to
   // device-wide unresponsiveness and watchdog kills. Off by default.
@@ -724,57 +778,202 @@ void ApplyAndroidCompatPresentationDefaults() {
   OverrideAndroidConfigVar<bool>("halo_android_gpu_frame_dumps", false);
   // Reach consumes its high-volume memexports on the GPU. CPU readback creates
   // large staging traffic and used to force a queue wait for every cold stream
-  // key. Keep it opt-in for titles that actually read exported data on the CPU.
-  OverrideAndroidConfigVar<bool>("readback_memexport", false);
-  OverrideAndroidConfigVar<bool>("readback_memexport_fast", false);
+  // key. Leave other games' configured CPU visibility intact.
+  if (reach) {
+    OverrideAndroidConfigVar<bool>("readback_memexport", false);
+    OverrideAndroidConfigVar<bool>("readback_memexport_fast", false);
+  }
+}
+
+// Parses one UTF-8 `key=value` profile file ('#' starts a comment) and applies
+// every recognized override. Returns false if the file doesn't exist or can't
+// be opened. Used for both the global xenios_android_profile.txt and the
+// per-title titles/<TITLEID>.txt files.
+bool ApplyAndroidProfileFile(const std::filesystem::path& profile_path,
+                             const char* label, uint32_t* applied_count_out,
+                             std::string* applied_summary_out = nullptr,
+                             bool internal_defaults = false) {
+  std::ifstream profile_file(profile_path);
+  if (!profile_file) {
+    return false;
+  }
+  if (internal_defaults && IsPreviousAndroidDefaultProfile(profile_file)) {
+    XELOGI("Android using current defaults for unedited legacy profile {}",
+           profile_path);
+    return true;
+  }
+  XELOGI("Android {} overrides: loading {}", label, profile_path);
+
+  std::string line;
+  uint32_t line_number = 0;
+  while (std::getline(profile_file, line)) {
+    ++line_number;
+    if (line_number == 1 && line.size() >= 3 &&
+        static_cast<unsigned char>(line[0]) == 0xEF &&
+        static_cast<unsigned char>(line[1]) == 0xBB &&
+        static_cast<unsigned char>(line[2]) == 0xBF) {
+      // UTF-8 byte order mark written by some editors.
+      line.erase(0, 3);
+    }
+    size_t comment = line.find('#');
+    if (comment != std::string::npos) {
+      line.resize(comment);
+    }
+    size_t equals = line.find('=');
+    if (equals == std::string::npos) {
+      continue;
+    }
+    std::string name = TrimAndroidProfileToken(line.substr(0, equals));
+    std::string value = TrimAndroidProfileToken(line.substr(equals + 1));
+    if (name.empty()) {
+      continue;
+    }
+    if (ApplyAndroidProfileOverride(name, value)) {
+      XELOGI("Android {} override {}={}", label, name,
+             UnquoteAndroidProfileValue(value));
+      if (applied_count_out) {
+        ++*applied_count_out;
+      }
+      if (applied_summary_out) {
+        if (!applied_summary_out->empty()) {
+          applied_summary_out->push_back(' ');
+        }
+        applied_summary_out->append(name);
+        applied_summary_out->push_back('=');
+        applied_summary_out->append(UnquoteAndroidProfileValue(value));
+      }
+    } else {
+      XELOGW("Android {} override ignored at {}:{}: {}={}", label,
+             profile_path, line_number, name, value);
+    }
+  }
+  return true;
+}
+
+// The directories that may hold profile files, in the order they are applied
+// (later ones override earlier ones, so a /sdcard file wins over the internal
+// files/ copy that previously shadowed it).
+std::vector<std::filesystem::path> GetAndroidProfileDirectories(
+    const std::filesystem::path& storage_root) {
+  std::vector<std::filesystem::path> directories{storage_root};
+  if (!cvars::android_external_files_dir.empty()) {
+    directories.push_back(cvars::android_external_files_dir);
+  }
+  return directories;
 }
 
 void ApplyAndroidProfileFileOverrides(
     const std::filesystem::path& storage_root) {
-  const std::array<std::filesystem::path, 3> profile_paths = {
-      storage_root / "xenios_android_profile.txt",
-      std::filesystem::path(
-          "/sdcard/Android/data/jp.xenios.emulator.github.debug/files/"
-          "xenios_android_profile.txt"),
-      std::filesystem::path(
-          "/sdcard/Android/data/jp.xenios.emulator.github/files/"
-          "xenios_android_profile.txt"),
-  };
-  for (const std::filesystem::path& profile_path : profile_paths) {
-    std::ifstream profile_file(profile_path);
-    if (!profile_file) {
+  for (const std::filesystem::path& profile_directory :
+       GetAndroidProfileDirectories(storage_root)) {
+    // Keep scanning: later files override earlier ones.
+    ApplyAndroidProfileFile(profile_directory / "xenios_android_profile.txt",
+                            "profile", nullptr, nullptr,
+                            profile_directory == storage_root);
+  }
+}
+
+// Built-in Android defaults for specific titles, applied after the global
+// xenios_android_profile.txt (which holds settings shared by all titles), so
+// one title's tuning can't leak into another. A user or benchmark
+// titles/<TITLEID>.txt file is applied after these and always wins.
+struct AndroidTitleProfileOverride {
+  const char* name;
+  const char* value;
+};
+struct AndroidTitleProfile {
+  uint32_t title_id;
+  const char* title_name;
+  std::array<AndroidTitleProfileOverride, 2> overrides;
+};
+constexpr AndroidTitleProfile kAndroidTitleProfiles[] = {
+    // Red Dead Redemption: no CPU-visible resolve readback, and all direct
+    // blit resolve families including partial coverage (16) for its 1280x512
+    // and 1280x208 predicated tiling tiles.
+    {0x5454082B,
+     "Red Dead Redemption",
+     {{{"readback_resolve", "none"},
+       {"vulkan_direct_rt_to_texture_blit_extended", "31"}}}},
+    // Halo: Reach: fast auto-exposure readback plus full direct-blit resolve
+    // families including partial coverage (31).
+    {xe::gpu::vulkan::kAndroidHaloReachTitleId,
+     "Halo: Reach",
+     {{{"readback_resolve", "fast"},
+       {"vulkan_direct_rt_to_texture_blit_extended", "31"}}}},
+};
+
+void ApplyAndroidPerTitleProfile(const std::filesystem::path& storage_root,
+                                 uint32_t title_id) {
+  if (!title_id) {
+    XELOGI(
+        "Android per-title profile: no title ID for target '{}', only the "
+        "global profile is used",
+        xe::path_to_utf8(cvars::target));
+    return;
+  }
+  std::string title_id_string = fmt::format("{:08X}", title_id);
+
+  // Built-in defaults.
+  const char* builtin_title_name = "none";
+  std::string builtin_summary;
+  for (const AndroidTitleProfile& title_profile : kAndroidTitleProfiles) {
+    if (title_profile.title_id != title_id) {
       continue;
     }
-    XELOGI("Android profile overrides: loading {}", profile_path);
-
-    std::string line;
-    uint32_t line_number = 0;
-    while (std::getline(profile_file, line)) {
-      ++line_number;
-      size_t comment = line.find('#');
-      if (comment != std::string::npos) {
-        line.resize(comment);
-      }
-      size_t equals = line.find('=');
-      if (equals == std::string::npos) {
+    builtin_title_name = title_profile.title_name;
+    for (const AndroidTitleProfileOverride& title_override :
+         title_profile.overrides) {
+      if (!title_override.name) {
         continue;
       }
-      std::string name = TrimAndroidProfileToken(line.substr(0, equals));
-      std::string value = TrimAndroidProfileToken(line.substr(equals + 1));
-      if (name.empty()) {
+      if (!ApplyAndroidProfileOverride(title_override.name,
+                                       title_override.value)) {
+        XELOGW("Android per-title built-in override ignored for {}: {}={}",
+               title_id_string, title_override.name, title_override.value);
         continue;
       }
-      if (ApplyAndroidProfileOverride(name, value)) {
-        XELOGI("Android profile override {}={}", name,
-               UnquoteAndroidProfileValue(value));
-      } else {
-        XELOGW("Android profile override ignored at {}:{}: {}={}",
-               profile_path, line_number, name, value);
+      if (!builtin_summary.empty()) {
+        builtin_summary.push_back(' ');
       }
+      builtin_summary.append(title_override.name);
+      builtin_summary.push_back('=');
+      builtin_summary.append(title_override.value);
     }
-    // Keep scanning: later files override earlier ones so a /sdcard profile
-    // wins over the internal files/ copy that previously shadowed it.
+    break;
   }
+
+  // User / benchmark files, after the built-in defaults so they always win.
+  std::string user_files;
+  std::string user_summary;
+  uint32_t user_override_count = 0;
+  std::string title_file_name = title_id_string + ".txt";
+  for (const std::filesystem::path& profile_directory :
+       GetAndroidProfileDirectories(storage_root)) {
+    std::filesystem::path title_profile_path =
+        profile_directory / "titles" / title_file_name;
+    if (!ApplyAndroidProfileFile(title_profile_path, "per-title profile",
+                                 &user_override_count, &user_summary)) {
+      continue;
+    }
+    if (!user_files.empty()) {
+      user_files.push_back(',');
+    }
+    user_files.append(xe::path_to_utf8(title_profile_path));
+  }
+
+  XELOGI(
+      "Android per-title profile applied for {}: builtin={} [{}] "
+      "user_file={} user_overrides={} [{}] effective readback_resolve={} "
+      "vulkan_direct_rt_to_texture_blit_extended={} "
+      "vulkan_transfer_skip_overwritten_by_clear_draw={} "
+      "vulkan_clear_draw_load_elision={}",
+      title_id_string, builtin_title_name,
+      builtin_summary.empty() ? "none" : builtin_summary,
+      user_files.empty() ? "none" : user_files, user_override_count,
+      user_summary, cvars::readback_resolve,
+      cvars::vulkan_direct_rt_to_texture_blit_extended,
+      cvars::vulkan_transfer_skip_overwritten_by_clear_draw,
+      cvars::vulkan_clear_draw_load_elision);
 }
 
 void EnsureAndroidDefaultProfile(xe::Emulator* emulator) {
@@ -1206,11 +1405,31 @@ bool EmulatorApp::OnInitialize() {
   config::SetupConfig(storage_root);
 
   // Load game-specific config if a target is specified.
+  // Used by the Android per-title profile below.
+  [[maybe_unused]] uint32_t launch_title_id = 0;
   if (!cvars::target.empty()) {
-    config::LoadGameConfigForFile(cvars::target);
+    launch_title_id = config::LoadGameConfigForFile(cvars::target);
   }
 
 #if XE_PLATFORM_ANDROID
+  const bool reach =
+      launch_title_id == xe::gpu::vulkan::kAndroidHaloReachTitleId;
+  xe::gpu::vulkan::GetAndroidHaloExperimentController().SelectTitle(
+      launch_title_id,
+      cvars::android_external_files_dir.empty()
+          ? std::string()
+          : xe::path_to_utf8(cvars::android_external_files_dir /
+                             "halo_experiment.txt"));
+  // A per-game launcher selection has priority over stored profiles. With no
+  // explicit selection, use the configured value (including 0 for unlimited).
+  auto* limit_var = GetAndroidConfigVar<uint64_t>("framerate_limit");
+  const bool has_launch_limit =
+      limit_var && limit_var->has_command_line_value();
+  const uint64_t launch_limit = cvars::framerate_limit;
+  auto* shading_var = GetAndroidConfigVar<int32_t>("vulkan_coarse_shading");
+  const bool has_launch_shading =
+      shading_var && shading_var->has_command_line_value();
+  const int32_t launch_shading = cvars::vulkan_coarse_shading;
   // Saved config files can override Android launch/default values. Keep the
   // mobile profile deterministic for compatibility and battery/thermal limits.
   OVERRIDE_bool(discord, false);
@@ -1224,7 +1443,6 @@ bool EmulatorApp::OnInitialize() {
   OverrideAndroidConfigVar<bool>("async_shader_compilation", true);
   OverrideAndroidConfigVar<int32_t>("vulkan_pipeline_creation_threads", 1);
   OverrideAndroidConfigVar<std::string>("xma_decoder", "old");
-  OverrideAndroidConfigVar<uint64_t>("framerate_limit", 30);
   OverrideAndroidConfigVar<std::string>("render_target_path", "performance");
   OverrideAndroidConfigVar<std::string>("render_target_path_vulkan", "");
   // readback_resolve=full stalls the GPU on every resolve (the dominant cost
@@ -1242,7 +1460,7 @@ bool EmulatorApp::OnInitialize() {
     OverrideAndroidConfigVar<int32_t>("log_level", 2);
   }
   OverrideAndroidConfigVar<bool>("vulkan_dynamic_rendering", false);
-  OverrideAndroidConfigVar<bool>("vulkan_sparse_shared_memory", true);
+  OverrideAndroidConfigVar<bool>("vulkan_sparse_shared_memory", false);
   OverrideAndroidConfigVar<bool>("tiled_shared_memory", true);
   OverrideAndroidConfigVar<uint32_t>("vulkan_render_target_memory_limit_mb",
                                      512);
@@ -1250,6 +1468,8 @@ bool EmulatorApp::OnInitialize() {
   // Leave room for guest RAM and Android. Explicit profile limits below are
   // honored instead of being raised to a device-independent minimum.
   uint32_t default_kgsl_limit_mb = 2048;
+  uint32_t default_tex_soft_mb = 160;
+  uint32_t default_tex_hard_mb = 320;
   const long physical_pages = sysconf(_SC_PHYS_PAGES);
   const long host_page_size = sysconf(_SC_PAGESIZE);
   if (physical_pages > 0 && host_page_size > 0) {
@@ -1257,28 +1477,119 @@ bool EmulatorApp::OnInitialize() {
         (uint64_t(physical_pages) * uint64_t(host_page_size)) >> 20;
     default_kgsl_limit_mb = uint32_t(std::max(
         uint64_t(256), std::min(uint64_t(4096), physical_mb / 2)));
+    if (physical_mb >= 6144) {
+      // Avoid mid-level texture reclaim thrash (payload >320 MB) on >=8 GB
+      // nominal RAM handhelds (~7 GiB usable after firmware carveouts) while
+      // staying safely below the 1024 MB VMA texture budget.
+      default_tex_soft_mb = 384;
+      default_tex_hard_mb = 640;
+    }
   }
   OverrideAndroidConfigVar<uint32_t>("vulkan_kgsl_memory_limit_mb",
                                     default_kgsl_limit_mb);
   OverrideAndroidConfigVar<uint32_t>("vulkan_texture_memory_limit_mb", 1024);
-  // Match the known-stable t113 internal profile. The previous 96/160 caps
-  // reclaimed mid-flyover (payload 134->28 MB) and forced full re-uploads.
-  OverrideAndroidConfigVar<uint32_t>("texture_cache_memory_limit_soft", 160);
+  OverrideAndroidConfigVar<uint32_t>("texture_cache_memory_limit_soft",
+                                     default_tex_soft_mb);
   OverrideAndroidConfigVar<uint32_t>(
       "texture_cache_memory_limit_soft_lifetime", 10);
-  OverrideAndroidConfigVar<uint32_t>("texture_cache_memory_limit_hard", 320);
+  OverrideAndroidConfigVar<uint32_t>("texture_cache_memory_limit_hard",
+                                     default_tex_hard_mb);
   OverrideAndroidConfigVar<uint32_t>(
       "texture_cache_memory_limit_render_to_texture", 64);
   OverrideAndroidConfigVar<std::string>("postprocess_antialiasing", "");
   OverrideAndroidConfigVar<std::string>("postprocess_scaling_and_sharpening",
                                         "");
   OverrideAndroidConfigVar<bool>("postprocess_dither", false);
-  ApplyAndroidCompatPresentationDefaults();
+  // Android defaults of these are true, but a saved config from before that
+  // may still hold false, so force them. ApplyAndroidProfileFileOverrides
+  // runs after this, so xenios_android_profile.txt can still set them for
+  // A/B runs. vulkan_transfer_in_draw_pass stays at its default (false): its
+  // trace replay pixel differences were never attributed (b2acaa99).
+  OverrideAndroidConfigVar<bool>("mmio_watch_fault_callback_first", true);
+  OverrideAndroidConfigVar<bool>("vulkan_shrink_render_area", true);
+  OverrideAndroidConfigVar<bool>("vulkan_render_pass_load_elision", true);
+  OverrideAndroidConfigVar<bool>("vulkan_reuse_texture_descriptor_sets", true);
+  OverrideAndroidConfigVar<bool>("vulkan_dynamic_constant_buffers", true);
+  OverrideAndroidConfigVar<bool>("vulkan_robust_buffer_access", false);
+  OverrideAndroidConfigVar<bool>("vulkan_precise_interpolation", false);
+  OverrideAndroidConfigVar<bool>("spirv_shared_memory_batched_fetch", true);
+  OverrideAndroidConfigVar<bool>("vulkan_shrink_render_area_viewport", true);
+  OverrideAndroidConfigVar<bool>("spirv_specialize_texture_sign", true);
+  OverrideAndroidConfigVar<bool>("vulkan_skip_zero_stencil_transfers", true);
+  // depth_transfer_not_equal_test is forced true: saved v2 configs may still
+  // hold the regressed false value.
+  OverrideAndroidConfigVar<bool>("depth_transfer_not_equal_test", true);
+  OverrideAndroidConfigVar<bool>("vulkan_direct_rt_to_texture_resolve", true);
+  // Round 3 Android defaults (spirv_specialize_memexport_guard and
+  // vulkan_coarse_shading intentionally left at their defaults).
+  OverrideAndroidConfigVar<bool>("spirv_memexport_function", true);
+  OverrideAndroidConfigVar<bool>("spirv_specialize_memexport", true);
+  OverrideAndroidConfigVar<bool>("vulkan_memexport_rasterizer_discard", true);
+  OverrideAndroidConfigVar<bool>("spirv_guest_zero_multiply_fast", true);
+  // Skipping the shared-memory write can leave stale data for vertex fetch,
+  // memexport and aliased textures. Limit that shortcut to tuned titles.
+  const bool tuned_resolves = reach || launch_title_id == 0x5454082B;
+  OverrideAndroidConfigVar<bool>(
+      "vulkan_direct_rt_to_texture_resolve_skip_shared_memory", tuned_resolves);
+  // Round 4 Android defaults.
+  OverrideAndroidConfigVar<bool>(
+      "vulkan_direct_rt_to_texture_resolve_skip_allow_overlap", tuned_resolves);
+  OverrideAndroidConfigVar<bool>("vulkan_direct_rt_to_texture_blit_resolve",
+                                 true);
+  // Round 5 Android defaults (spirv_guest_zero_multiply_dot_and_scalar is
+  // intentionally left at its default so a profile can use it as a fallback
+  // with spirv_fast_finite_zero_multiply disabled).
+  OverrideAndroidConfigVar<bool>("spirv_fast_finite_zero_multiply", true);
+  OverrideAndroidConfigVar<bool>("spirv_reduce_transcendental_precision",
+                                 false);
+  OverrideAndroidConfigVar<bool>("vulkan_direct_rt_to_texture_blit_depth",
+                                 true);
+  OverrideAndroidConfigVar<uint32_t>(
+      "vulkan_direct_rt_to_texture_resolve_skip_stale_limit", 2);
+  // Round 7 Android defaults (profile files below can still disable them
+  // for A/B runs).
+  OverrideAndroidConfigVar<bool>(
+      "vulkan_transfer_skip_overwritten_by_clear_draw", true);
+  OverrideAndroidConfigVar<bool>("vulkan_clear_draw_load_elision", true);
+  // Round 8 Android defaults (profile files and launcher per-game shading
+  // selections below still override these).
+  OverrideAndroidConfigVar<uint32_t>("readback_resolve_defer_min_kb", 16);
+  OverrideAndroidConfigVar<uint32_t>(
+      "vulkan_direct_rt_to_texture_blit_extended", 31);
+  OverrideAndroidConfigVar<bool>("vulkan_fast_clear_msaa_depth_alias", true);
+  OverrideAndroidConfigVar<bool>("vulkan_defer_resolve_clears", true);
+  OverrideAndroidConfigVar<bool>(
+      "vulkan_transfer_skip_overwritten_depth_clear_color_src", true);
+  OverrideAndroidConfigVar<int32_t>("vulkan_coarse_shading", 12);
+  // Round 9 Android defaults: scalarized SPIR-V GPRs reduce Adreno register
+  // spilling, and unexpanded POINT_LIST avoids 4x memexport vertex expansion
+  // while letting Adreno VFD pack tiny draws into full wavefronts.
+  OverrideAndroidConfigVar<bool>("spirv_scalar_registers", true);
+  OverrideAndroidConfigVar<bool>("vulkan_memexport_skip_point_expansion", true);
+  ApplyAndroidCompatPresentationDefaults(reach);
+  // Reserving the bottom of the physical heap for Reach's near-512 MiB
+  // request makes unrelated games repeatedly exhaust a tiny high window
+  // and retry the full heap. Profiles below can still opt into the layout.
+  if (!reach) {
+    OverrideAndroidConfigVar<bool>(
+        "halo_android_disable_high_4k_physical_routing", true);
+  }
   ApplyAndroidProfileFileOverrides(storage_root);
+  // Per-title overrides (built-in defaults, then titles/<TITLEID>.txt) go
+  // after the global profile and before the emulator and its GPU subsystems
+  // are created, so they are in effect from the first frame.
+  ApplyAndroidPerTitleProfile(storage_root, launch_title_id);
+  if (has_launch_limit) {
+    limit_var->SetCommandLineValue(launch_limit);
+  }
+  if (has_launch_shading) {
+    shading_var->SetCommandLineValue(launch_shading);
+  }
   XELOGI(
       "Android forced profile: discord={} mount_cache={} "
       "async_shader_compilation={} "
       "vulkan_pipeline_creation_threads={} xma_decoder={} framerate_limit={} "
+      "vulkan_coarse_shading={} "
       "render_target_path={} render_target_path_vulkan={} readback_resolve={} "
       "guest_display_refresh_cap={} "
       "readback_memexport={} readback_memexport_fast={} "
@@ -1297,22 +1608,42 @@ bool EmulatorApp::OnInitialize() {
       "texture_cache_memory_limit_hard={} "
       "texture_cache_memory_limit_render_to_texture={} "
       "native_2x_msaa={} postprocess_antialiasing={} "
-      "postprocess_scaling_and_sharpening={} postprocess_dither={}",
+      "postprocess_scaling_and_sharpening={} postprocess_dither={} "
+      "mmio_watch_fault_callback_first={} vulkan_shrink_render_area={} "
+      "vulkan_render_pass_load_elision={} vulkan_transfer_in_draw_pass={} "
+      "vulkan_reuse_texture_descriptor_sets={} "
+      "vulkan_dynamic_constant_buffers={} vulkan_robust_buffer_access={} "
+      "vulkan_precise_interpolation={} "
+      "spirv_shared_memory_batched_fetch={} "
+      "vulkan_shrink_render_area_viewport={} "
+      "spirv_specialize_texture_sign={} "
+      "vulkan_skip_zero_stencil_transfers={} "
+      "depth_transfer_not_equal_test={} "
+      "vulkan_direct_rt_to_texture_resolve={} "
+      "spirv_memexport_function={} spirv_specialize_memexport={} "
+      "vulkan_memexport_rasterizer_discard={} "
+      "spirv_guest_zero_multiply_fast={} "
+      "vulkan_direct_rt_to_texture_resolve_skip_shared_memory={} "
+      "vulkan_direct_rt_to_texture_resolve_skip_allow_overlap={} "
+      "vulkan_direct_rt_to_texture_blit_resolve={} "
+      "spirv_fast_finite_zero_multiply={} "
+      "spirv_reduce_transcendental_precision={} "
+      "vulkan_direct_rt_to_texture_blit_depth={} "
+      "vulkan_direct_rt_to_texture_resolve_skip_stale_limit={} "
+      "vulkan_direct_rt_to_texture_blit_extended={}",
       cvars::discord, cvars::mount_cache, cvars::async_shader_compilation,
       cvars::vulkan_pipeline_creation_threads, cvars::xma_decoder,
-      cvars::framerate_limit, cvars::render_target_path,
-      cvars::render_target_path_vulkan, cvars::readback_resolve,
-      cvars::guest_display_refresh_cap,
+      cvars::framerate_limit, cvars::vulkan_coarse_shading,
+      cvars::render_target_path, cvars::render_target_path_vulkan,
+      cvars::readback_resolve, cvars::guest_display_refresh_cap,
       cvars::readback_memexport, cvars::readback_memexport_fast,
       cvars::halo_android_compat_presentable_color_shadow,
       cvars::halo_android_compat_skip_depth_to_color_alias,
       cvars::halo_android_compat_direct_presentable_resolve,
       cvars::halo_android_compat_linear_to_tiled_frontbuffer,
       cvars::vulkan_dynamic_rendering, cvars::vulkan_sparse_shared_memory,
-      cvars::tiled_shared_memory,
-      cvars::vulkan_render_target_memory_limit_mb,
-      cvars::vulkan_memory_limit_mb,
-      cvars::vulkan_kgsl_memory_limit_mb,
+      cvars::tiled_shared_memory, cvars::vulkan_render_target_memory_limit_mb,
+      cvars::vulkan_memory_limit_mb, cvars::vulkan_kgsl_memory_limit_mb,
       cvars::vulkan_texture_memory_limit_mb,
       cvars::mrt_edram_used_range_clamp_to_min,
       cvars::texture_cache_memory_limit_soft,
@@ -1320,7 +1651,30 @@ bool EmulatorApp::OnInitialize() {
       cvars::texture_cache_memory_limit_hard,
       cvars::texture_cache_memory_limit_render_to_texture,
       cvars::native_2x_msaa, cvars::postprocess_antialiasing,
-      cvars::postprocess_scaling_and_sharpening, cvars::postprocess_dither);
+      cvars::postprocess_scaling_and_sharpening, cvars::postprocess_dither,
+      cvars::mmio_watch_fault_callback_first, cvars::vulkan_shrink_render_area,
+      cvars::vulkan_render_pass_load_elision,
+      cvars::vulkan_transfer_in_draw_pass,
+      cvars::vulkan_reuse_texture_descriptor_sets,
+      cvars::vulkan_dynamic_constant_buffers,
+      cvars::vulkan_robust_buffer_access, cvars::vulkan_precise_interpolation,
+      cvars::spirv_shared_memory_batched_fetch,
+      cvars::vulkan_shrink_render_area_viewport,
+      cvars::spirv_specialize_texture_sign,
+      cvars::vulkan_skip_zero_stencil_transfers,
+      cvars::depth_transfer_not_equal_test,
+      cvars::vulkan_direct_rt_to_texture_resolve,
+      cvars::spirv_memexport_function, cvars::spirv_specialize_memexport,
+      cvars::vulkan_memexport_rasterizer_discard,
+      cvars::spirv_guest_zero_multiply_fast,
+      cvars::vulkan_direct_rt_to_texture_resolve_skip_shared_memory,
+      cvars::vulkan_direct_rt_to_texture_resolve_skip_allow_overlap,
+      cvars::vulkan_direct_rt_to_texture_blit_resolve,
+      cvars::spirv_fast_finite_zero_multiply,
+      cvars::spirv_reduce_transcendental_precision,
+      cvars::vulkan_direct_rt_to_texture_blit_depth,
+      cvars::vulkan_direct_rt_to_texture_resolve_skip_stale_limit,
+      cvars::vulkan_direct_rt_to_texture_blit_extended);
 #endif
 
 #if XE_ARCH_AMD64 == 1
@@ -1748,6 +2102,24 @@ void EmulatorApp::EmulatorThread(bool is_game_process) {
       app_context().RequestDeferredQuit();
 #endif
       return;
+    }
+
+    if (!cvars::restore_state_file.empty()) {
+      const std::string restore_path = cvars::restore_state_file;
+      const uint32_t delay_ms = cvars::restore_state_delay_ms;
+      std::thread([this, restore_path, delay_ms]() {
+        if (delay_ms > 0) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+        }
+        if (emulator_thread_quit_requested_.load(std::memory_order_relaxed) ||
+            !emulator_ || !emulator_->is_title_open()) {
+          return;
+        }
+        XELOGI("Auto-restoring diagnostic save '{}'...", restore_path);
+        std::string err;
+        const bool ok = emulator_->RestoreFromFile(restore_path, &err);
+        XELOGI("Auto-restore result: ok={} msg='{}'", ok, err);
+      }).detach();
     }
   }
 

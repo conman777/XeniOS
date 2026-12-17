@@ -167,34 +167,34 @@ KernelState::~KernelState() {
 }
 
 void KernelState::ShutdownDispatchThread() {
-  if (dispatch_thread_running_) {
-    ResumeDispatchWorkerAfterSaveState();
-    dispatch_thread_running_ = false;
-    dispatch_cond_.notify_all();
-    dispatch_save_state_condition_.notify_all();
-    dispatch_thread_->Wait(0, 0, 0, nullptr);
+  {
+    std::lock_guard lock(dispatch_mutex_);
+    if (!dispatch_thread_running_.exchange(false)) {
+      return;
+    }
+    dispatch_save_state_pause_requested_ = false;
   }
+  dispatch_cond_.notify_all();
+  dispatch_save_state_condition_.notify_all();
+  dispatch_thread_->Wait(0, 0, 0, nullptr);
 }
 
 bool KernelState::PauseDispatchWorkerForSaveState(
     std::chrono::milliseconds timeout, std::string* error_message) {
-  if (!dispatch_thread_running_.load(std::memory_order_acquire)) {
+  std::unique_lock lock(dispatch_mutex_);
+  if (!dispatch_thread_running_) {
     return true;
   }
-  dispatch_save_state_pause_requested_.store(true, std::memory_order_release);
+  dispatch_save_state_pause_requested_ = true;
   dispatch_cond_.notify_all();
-
-  std::unique_lock<std::mutex> lock(dispatch_save_state_mutex_);
-  if (dispatch_save_state_condition_.wait_for(
-          lock, timeout,
-          [this]() { return dispatch_save_state_paused_; })) {
+  if (dispatch_save_state_condition_.wait_for(lock, timeout, [this] {
+        return dispatch_save_state_paused_ || !dispatch_thread_running_;
+      })) {
     return true;
   }
 
-  dispatch_save_state_pause_requested_.store(false,
-                                             std::memory_order_release);
+  dispatch_save_state_pause_requested_ = false;
   lock.unlock();
-  dispatch_save_state_condition_.notify_all();
   dispatch_cond_.notify_all();
   if (error_message) {
     *error_message =
@@ -204,9 +204,10 @@ bool KernelState::PauseDispatchWorkerForSaveState(
 }
 
 void KernelState::ResumeDispatchWorkerAfterSaveState() noexcept {
-  dispatch_save_state_pause_requested_.store(false,
-                                             std::memory_order_release);
-  dispatch_save_state_condition_.notify_all();
+  {
+    std::lock_guard lock(dispatch_mutex_);
+    dispatch_save_state_pause_requested_ = false;
+  }
   dispatch_cond_.notify_all();
 }
 
@@ -635,78 +636,76 @@ void KernelState::SetExecutableModule(object_ref<UserModule> module) {
         xboxkrnl::XboxkrnlModule::kExLoadedCommandLineSize);
   }
 
-  // Spin up deferred dispatch worker.
-  // TODO(benvanik): move someplace more appropriate (out of ctor, but around
-  // here).
-  if (!dispatch_thread_running_) {
-    dispatch_thread_running_ = true;
-    dispatch_thread_ = object_ref<XHostThread>(new XHostThread(
-        this, 128 * 1024, 0,
-        [this]() {
-          // As we run guest callbacks the debugger must be able to suspend us.
-          dispatch_thread_->set_can_debugger_suspend(true);
+  StartDispatchThread();
+}
 
-          auto global_lock = global_critical_region_.AcquireDeferred();
-          while (dispatch_thread_running_) {
-            global_lock.lock();
-            while (dispatch_thread_running_ && dispatch_queue_.empty() &&
-                   !dispatch_save_state_pause_requested_.load(
-                       std::memory_order_acquire)) {
-              dispatch_cond_.wait(global_lock);
-            }
+void KernelState::StartDispatchThread() {
+  if (dispatch_thread_running_.exchange(true)) {
+    return;
+  }
+
+  dispatch_thread_ = object_ref<XHostThread>(new XHostThread(
+      this, 128 * 1024, 0,
+      [this]() {
+        dispatch_thread_->set_can_debugger_suspend(true);
+        for (;;) {
+          {
+            std::unique_lock lock(dispatch_mutex_);
+            dispatch_cond_.wait(lock, [this] {
+              return !dispatch_thread_running_ || !dispatch_queue_.empty() ||
+                     dispatch_save_state_pause_requested_;
+            });
             if (!dispatch_thread_running_) {
-              global_lock.unlock();
               break;
             }
-            global_lock.unlock();
-
-            {
-              std::unique_lock<std::mutex> pause_lock(
-                  dispatch_save_state_mutex_);
-              if (dispatch_save_state_pause_requested_.load(
-                      std::memory_order_acquire)) {
-                dispatch_save_state_paused_ = true;
-                dispatch_save_state_condition_.notify_all();
-                dispatch_save_state_condition_.wait(pause_lock, [this]() {
-                  return !dispatch_save_state_pause_requested_.load(
-                             std::memory_order_acquire) ||
-                         !dispatch_thread_running_.load(
-                             std::memory_order_acquire);
-                });
-                dispatch_save_state_paused_ = false;
-                dispatch_save_state_condition_.notify_all();
-              }
-            }
-            if (!dispatch_thread_running_.load(std::memory_order_acquire)) {
-              break;
-            }
-
-            // Acquire before dequeuing so a closed boundary owns the pending
-            // queue without allowing the worker to remove untracked work.
-            auto admission =
-                save_state_dispatch_timer_admission_gate_.Enter();
-
-            global_lock.lock();
-            if (!dispatch_thread_running_) {
-              global_lock.unlock();
-              break;
-            }
-            if (dispatch_queue_.empty()) {
-              global_lock.unlock();
+            if (dispatch_save_state_pause_requested_) {
+              dispatch_save_state_paused_ = true;
+              dispatch_save_state_condition_.notify_all();
+              dispatch_cond_.wait(lock, [this] {
+                return !dispatch_save_state_pause_requested_ ||
+                       !dispatch_thread_running_;
+              });
+              dispatch_save_state_paused_ = false;
               continue;
             }
-            auto fn = std::move(dispatch_queue_.front());
-            dispatch_queue_.pop_front();
-            global_lock.unlock();
-
-            fn();
           }
-          return 0;
-        },
-        GetSystemProcess()));  // don't think an equivalent exists on real hw
-    dispatch_thread_->set_name("Kernel Dispatch");
-    dispatch_thread_->Create();
+
+          // Acquire before dequeueing so a closed save boundary owns all
+          // pending work. Never hold the queue lock across a callback.
+          auto admission = save_state_dispatch_timer_admission_gate_.Enter();
+          std::function<void()> fn;
+          {
+            std::lock_guard lock(dispatch_mutex_);
+            if (!dispatch_thread_running_) {
+              break;
+            }
+            if (dispatch_save_state_pause_requested_ ||
+                dispatch_queue_.empty()) {
+              continue;
+            }
+            fn = std::move(dispatch_queue_.front());
+            dispatch_queue_.pop_front();
+          }
+          fn();
+        }
+        return 0;
+      },
+      GetSystemProcess()));
+  dispatch_thread_->set_name("Kernel Dispatch");
+  if (XFAILED(dispatch_thread_->Create())) {
+    dispatch_thread_running_ = false;
+    XELOGE("Failed to start the kernel dispatch thread");
   }
+}
+
+void KernelState::QueueDispatch(std::function<void()> callback) {
+  // Timer cancellation can wait for a host timer worker while the object
+  // table is locked. Posting work must not take the global kernel lock.
+  {
+    std::lock_guard lock(dispatch_mutex_);
+    dispatch_queue_.push_back(std::move(callback));
+  }
+  dispatch_cond_.notify_one();
 }
 
 void KernelState::LoadKernelModule(object_ref<KernelModule> kernel_module) {
@@ -1018,7 +1017,13 @@ void KernelState::UnloadUserModule(const object_ref<UserModule>& module,
 }
 
 void KernelState::TerminateTitle(bool preserve_guest_memory_for_restore) {
-#if XE_PLATFORM_IOS || XE_PLATFORM_ANDROID
+#if !XE_PLATFORM_IOS && !XE_PLATFORM_ANDROID
+  if (!preserve_guest_memory_for_restore) {
+    XELOGI("KernelState::TerminateTitle");
+    xe::FlushLog();
+    std::quick_exit(EXIT_SUCCESS);
+  }
+#endif
   XELOGD("KernelState::TerminateTitle");
   auto global_lock = global_critical_region_.Acquire();
 
@@ -1091,11 +1096,6 @@ void KernelState::TerminateTitle(bool preserve_guest_memory_for_restore) {
     global_lock.unlock();
     XThread::GetCurrentThread()->Terminate(0);
   }
-#else
-  XELOGI("KernelState::TerminateTitle");
-  xe::FlushLog();
-  std::quick_exit(EXIT_SUCCESS);
-#endif
 }
 
 void KernelState::RegisterThread(XThread* thread) {
@@ -1341,9 +1341,8 @@ void KernelState::CompleteOverlappedDeferredEx(
       ev.get<XEvent>()->Reset();
     }
   }
-  auto global_lock = global_critical_region_.Acquire();
-  dispatch_queue_.push_back([this, completion_callback, overlapped_ptr,
-                             pre_callback, post_callback]() {
+  QueueDispatch([this, completion_callback, overlapped_ptr, pre_callback,
+                 post_callback]() {
     if (pre_callback) {
       pre_callback();
     }
@@ -1356,7 +1355,6 @@ void KernelState::CompleteOverlappedDeferredEx(
       post_callback();
     }
   });
-  dispatch_cond_.notify_all();
 }
 
 bool KernelState::Save(ByteStream* stream) {

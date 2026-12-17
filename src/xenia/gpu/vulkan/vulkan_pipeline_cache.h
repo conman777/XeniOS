@@ -147,6 +147,14 @@ class VulkanPipelineCache {
   void EndSubmission();
 
 
+  // vulkan_memexport_rasterizer_discard is not applied while a guest
+  // occlusion query is active, as the host query would not count the samples.
+  // Must be called by the command processor when beginning and ending a guest
+  // occlusion query.
+  void SetGuestOcclusionQueryActive(bool active) {
+    guest_occlusion_query_active_ = active;
+  }
+
   void BeginPostRestoreWarmup();
   void EndPostRestoreWarmup();
   void ClearCache();
@@ -172,13 +180,17 @@ class VulkanPipelineCache {
     size_t queued = 0;
     size_t busy = 0;
     size_t deferred = 0;
+    size_t warmup_remaining = 0;
   };
   // Command-processor thread only. Iterates pipelines_ plus the creation and
   // deferred-destroy queues so SwapSummary can show compile backlog without
   // waiting on workers.
   CreationStats GetCreationStats();
-  // Only the creation queue fields (queued, busy) - cheap enough per draw,
-  // unlike GetCreationStats, which walks every pipeline.
+  // Only the creation queue fields (queued, busy) - lock-free, cheap enough
+  // per draw, unlike GetCreationStats, which walks every pipeline. The two
+  // fields are read separately, so they're a heuristic snapshot, but a request
+  // moving from the queue to a worker is never observed as neither queued nor
+  // busy.
   CreationStats GetCreationQueueStats();
   // Logs what the live pipeline set is actually made of: how many distinct
   // shader programs it represents, and which PipelineDescription state fields
@@ -221,6 +233,9 @@ class VulkanPipelineCache {
       uint32_t normalized_color_mask,
       VulkanRenderTargetCache::RenderPassKey render_pass_key,
       Pipeline** pipeline_out);
+  bool ConfigureComputeMemExportPipeline(
+      VulkanShader::VulkanTranslation* vertex_shader, VkPipeline* pipeline_out,
+      const PipelineLayoutProvider** pipeline_layout_out);
 
  private:
   enum class PipelineGeometryShader : uint32_t {
@@ -326,9 +341,37 @@ class VulkanPipelineCache {
     xenos::StencilOp stencil_back_pass_op : 3;           // 3
     xenos::StencilOp stencil_back_depth_fail_op : 3;     // 6
     xenos::CompareFunction stencil_back_compare_op : 3;  // 9
+    // vulkan_memexport_rasterizer_discard: the draw has no rasterization
+    // output (memory export only), rasterizerDiscardEnable, no geometry and
+    // fragment shaders.
+    uint32_t rasterizer_discard : 1;  // 10
 
     // Filled only for the attachments present in the render pass object.
     PipelineRenderTarget render_targets[xenos::kMaxColorRenderTargets];
+
+    // spirv_specialize_texture_sign: the pixel shader's
+    // SpirvShaderTranslator::kSpecConstantTextureSignStates value (2-bit
+    // TextureSignState per fetch constant 0..15 used by the pixel shader), 0
+    // (fully dynamic) if disabled.
+    uint32_t pixel_texture_sign_states;
+
+    // spirv_specialize_memexport: the vertex shader's
+    // SpirvShaderTranslator::kSpecConstantMemExportFormat value, 0 (dynamic)
+    // if disabled or not exporting.
+    uint32_t vertex_memexport_format_spec;
+    // spirv_specialize_memexport: the vertex shader's
+    // SpirvShaderTranslator::kSpecConstantMemExportFormatMask and
+    // kSpecConstantMemExportFlags values, 0 (not provided - dynamic) if
+    // disabled or not exporting.
+    uint32_t vertex_memexport_format_mask_spec;
+    uint32_t vertex_memexport_flags_spec;
+    // spirv_specialize_memexport: the vertex shader's
+    // SpirvShaderTranslator::kSpecConstantMemExportStreamBase + slot values
+    // for the stream constants in Shader::memexport_stream_constants() order,
+    // 0 (not provided - dynamic) for the slots not used by the shader, or all
+    // if disabled or not exporting.
+    uint32_t vertex_memexport_stream_format_specs
+        [SpirvShaderTranslator::kMaxMemExportSpecStreams];
 
     // Including all the padding, for a stable hash.
     PipelineDescription() { Reset(); }
@@ -350,7 +393,7 @@ class VulkanPipelineCache {
       }
     };
 
-    static constexpr uint32_t kVersion = 0x20250118;
+    static constexpr uint32_t kVersion = 0x20261123;
   });
 
   // Pipeline storage constants.
@@ -475,6 +518,23 @@ class VulkanPipelineCache {
   VulkanRenderTargetCache& render_target_cache_;
   VkShaderStageFlags guest_shader_vertex_stages_;
 
+  bool guest_occlusion_query_active_ = false;
+  // Created pipelines with a memory exporting vertex shader, by
+  // spirv_specialize_memexport mode, and with vulkan_memexport_rasterizer_
+  // discard (halo_android_diagnostics logging).
+  std::atomic<uint32_t> memexport_pipelines_spec_exact_{0};
+  std::atomic<uint32_t> memexport_pipelines_spec_no_subdword_{0};
+  std::atomic<uint32_t> memexport_pipelines_spec_dynamic_{0};
+  // Pipelines whose vertex shader has memory export points using the
+  // per-stream specialization constants provided for them, and pipelines with
+  // the format mask and flags specialization constants provided and used by
+  // the vertex shader for at least one memory export point (not exclusive
+  // with each other and with exact, no_subdword and dynamic, which describe
+  // the kSpecConstantMemExportFormat value).
+  std::atomic<uint32_t> memexport_pipelines_spec_per_stream_{0};
+  std::atomic<uint32_t> memexport_pipelines_spec_format_mask_{0};
+  std::atomic<uint32_t> memexport_pipelines_rasterizer_discard_{0};
+
   // Cached SPIR-V version based on device capabilities.
   unsigned int spirv_version_;
 
@@ -554,6 +614,37 @@ class VulkanPipelineCache {
   std::unordered_map<PipelineDescription, Pipeline, PipelineDescription::Hasher>
       pipelines_;
 
+  struct ComputeMemExportPipelineKey {
+    uint64_t vertex_shader_hash;
+    uint64_t vertex_shader_modification;
+    uint32_t memexport_format_spec;
+    uint32_t memexport_format_mask_spec;
+    uint32_t memexport_flags_spec;
+    uint32_t memexport_stream_format_specs
+        [SpirvShaderTranslator::kMaxMemExportSpecStreams];
+    ComputeMemExportPipelineKey() { std::memset(this, 0, sizeof(*this)); }
+    bool operator==(const ComputeMemExportPipelineKey& other) const {
+      return std::memcmp(this, &other, sizeof(*this)) == 0;
+    }
+    struct Hasher {
+      size_t operator()(const ComputeMemExportPipelineKey& key) const {
+        return size_t(XXH3_64bits(&key, sizeof(key)));
+      }
+    };
+  };
+  struct ComputeMemExportPipeline {
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    const PipelineLayoutProvider* pipeline_layout = nullptr;
+  };
+  std::unordered_map<ComputeMemExportPipelineKey, ComputeMemExportPipeline,
+                     ComputeMemExportPipelineKey::Hasher>
+      compute_memexport_pipelines_;
+  void FillMemExportSpecConstants(
+      const Shader& vertex_shader_ucode, uint32_t& format_spec_out,
+      uint32_t& format_mask_spec_out, uint32_t& flags_spec_out,
+      uint32_t (&stream_format_specs_out)
+          [SpirvShaderTranslator::kMaxMemExportSpecStreams]) const;
+
   uint64_t pipeline_usage_sequence_ = 0;
 
 #if XE_PLATFORM_ANDROID
@@ -562,6 +653,10 @@ class VulkanPipelineCache {
   // first-use pipelines synchronously so placeholder output can't turn a valid
   // restore into a persistent black screen.
   std::atomic<bool> post_restore_sync_active_{false};
+  // Command-processor thread only. Keep descriptions, never cache pointers,
+  // so pending work doesn't pin pipelines or render passes during eviction.
+  std::deque<PipelineDescription> storage_warmup_;
+  void ProcessStoredPipelineWarmup();
 #endif
 
   // Previously used pipeline, to avoid lookups if the state wasn't changed.
@@ -572,9 +667,12 @@ class VulkanPipelineCache {
   // Maximum pending vkCreateGraphicsPipelines requests allowed in the creation
   // queue. The opening Halo Reach flyover enqueues ~130 unique pipelines in
   // ~6 s; an unbounded queue let Adreno compiler memory balloon until the
-  // device entered system-wide critical memory pressure (t160-t166). Requests
-  // refused here leave a null-handle placeholder whose draw is skipped, and
-  // the next draw of that state re-queues it once room exists.
+  // device entered system-wide critical memory pressure (t160-t166). Keeping
+  // the cap at 16 (matching the Android backlog throttle threshold of 14)
+  // bounds worker queue latency so newly requested states aren't stranded
+  // behind dozens of older compiles. Requests refused here leave a null-handle
+  // placeholder whose draw is skipped, and the next draw of that state
+  // re-queues it once room exists.
   static constexpr size_t kMaxQueuedPipelineCreates = 16;
   // Re-queues a placeholder whose original request was dropped (queue was
   // full) or lost. Called from the existing-entry fast path of
@@ -584,7 +682,8 @@ class VulkanPipelineCache {
       VulkanShader::VulkanTranslation* vertex_shader,
       VulkanShader::VulkanTranslation* pixel_shader,
       uint32_t normalized_color_mask,
-      VulkanRenderTargetCache::RenderPassKey render_pass_key);
+      VulkanRenderTargetCache::RenderPassKey render_pass_key,
+      bool storage_warmup = false);
   // Enqueues a real pipeline compile for async creation. Returns false when
   // the queue is at capacity (the caller keeps the null handle; draws skip
   // and retry later). Storage warmup may wait for room. The flag stays set
@@ -604,6 +703,9 @@ class VulkanPipelineCache {
                       std::vector<PipelineCreationArguments>,
                       PipelineCreationPriorityCompare>
       creation_queue_;
+  // Mirrors creation_queue_.size(), written under creation_request_lock_ after
+  // every push / pop, for lock-free GetCreationQueueStats.
+  std::atomic<size_t> creation_queue_size_{0};
   std::mutex creation_request_lock_;
   std::condition_variable creation_request_cond_;
   std::condition_variable creation_queue_space_cond_;

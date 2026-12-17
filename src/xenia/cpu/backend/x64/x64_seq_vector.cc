@@ -883,9 +883,49 @@ static XmmConst GetShiftmaskForType(unsigned typ) {
     return XMMXOPDwordShiftMask;
   }
 }
+template <bool Left, typename Args>
+static void EmitVectorBitShift(X64Emitter& e, const Args& i) {
+  Xmm data = GetInputRegOrConstant(e, i.src1, e.xmm0);
+  Xmm counts = GetInputRegOrConstant(e, i.src2, e.xmm1);
+  e.vpand(e.xmm1, counts, e.GetXmmConstPtr(XMMXOPByteShiftMask));
+
+  // Construct 16-bit windows of neighboring guest bytes. Host byte order
+  // is reversed within each 32-bit word. 0xFF selects zero at the edge.
+  e.LoadConstantXmm(
+      e.xmm2, Left ? vec128i(0x02010007, 0x0605040B, 0x0A09080F, 0x0E0D0CFF)
+                   : vec128i(0xFF030201, 0x00070605, 0x040B0A09, 0x080F0E0D));
+  e.vpshufb(e.xmm2, data, e.xmm2);
+  Xmm low = Left ? e.xmm2 : data;
+  Xmm high = Left ? data : e.xmm2;
+  e.vpunpckhbw(e.xmm3, low, high);
+  e.vpunpcklbw(e.xmm0, low, high);
+
+  // The high byte of window * 2^n (left) or window * 2^(8-n) (right)
+  // contains the result. Widen the multipliers before doubling for right.
+  e.LoadConstantXmm(e.xmm2, Left ? vec128i(0x08040201, 0x80402010, 0, 0)
+                                 : vec128i(0x10204080, 0x01020408, 0, 0));
+  e.vpshufb(e.xmm1, e.xmm2, e.xmm1);
+  e.vpmovzxbw(e.xmm2, e.xmm1);
+  e.vpsrldq(e.xmm1, e.xmm1, 8);
+  e.vpmovzxbw(e.xmm1, e.xmm1);
+  if constexpr (!Left) {
+    e.vpsllw(e.xmm2, e.xmm2, 1);
+    e.vpsllw(e.xmm1, e.xmm1, 1);
+  }
+  e.vpmullw(e.xmm0, e.xmm0, e.xmm2);
+  e.vpmullw(e.xmm3, e.xmm3, e.xmm1);
+  e.vpsrlw(e.xmm0, e.xmm0, 8);
+  e.vpsrlw(e.xmm3, e.xmm3, 8);
+  e.vpackuswb(i.dest, e.xmm0, e.xmm3);
+}
+
 struct VECTOR_SHL_V128
     : Sequence<VECTOR_SHL_V128, I<OPCODE_VECTOR_SHL, V128Op, V128Op, V128Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    if (i.instr->flags == VEC128_TYPE) {
+      EmitVectorBitShift<true>(e, i);
+      return;
+    }
     if (cvars::xop_left_shifts && e.IsFeatureEnabled(kX64EmitXOP)) {
       Xmm src1 = GetInputRegOrConstant(e, i.src1, e.xmm0);
       Xmm src2 = GetInputRegOrConstant(e, i.src2, e.xmm1);
@@ -924,95 +964,48 @@ struct VECTOR_SHL_V128
   }
 
   static void EmitInt8(X64Emitter& e, const EmitArgType& i) {
-    // TODO(benvanik): native version (with shift magic).
-
     if (e.IsFeatureEnabled(kX64EmitAVX2)) {
-      if (!i.src2.is_constant) {
-        // get high 8 bytes
-        e.vpunpckhqdq(e.xmm1, i.src1, i.src1);
-        e.vpunpckhqdq(e.xmm3, i.src2, i.src2);
-
-        e.vpmovzxbd(e.ymm0, i.src1);
-        e.vpmovzxbd(e.ymm1, e.xmm1);
-
-        e.vpmovzxbd(e.ymm2, i.src2);
-        e.vpmovzxbd(e.ymm3, e.xmm3);
-
-        // Mask shift counts to 3 bits (0-7) for byte shifts
-        e.vpbroadcastd(e.ymm4, e.GetXmmConstPtr(XMMXOPByteShiftMask));
-        e.vpand(e.ymm2, e.ymm2, e.ymm4);
-        e.vpand(e.ymm3, e.ymm3, e.ymm4);
-
-        e.vpsllvd(e.ymm0, e.ymm0, e.ymm2);
-        e.vpsllvd(e.ymm1, e.ymm1, e.ymm3);
-        e.vextracti128(e.xmm2, e.ymm0, 1);
-        e.vextracti128(e.xmm3, e.ymm1, 1);
-        e.vpshufb(e.xmm0, e.xmm0, e.GetXmmConstPtr(XMMIntsToBytes));
-        e.vpshufb(e.xmm1, e.xmm1, e.GetXmmConstPtr(XMMIntsToBytes));
-        e.vpshufb(e.xmm2, e.xmm2, e.GetXmmConstPtr(XMMIntsToBytes));
-        e.vpshufb(e.xmm3, e.xmm3, e.GetXmmConstPtr(XMMIntsToBytes));
-
-        e.vpunpckldq(e.xmm0, e.xmm0, e.xmm2);
-        e.vpunpckldq(e.xmm1, e.xmm1, e.xmm3);
-        e.vpunpcklqdq(i.dest, e.xmm0, e.xmm1);
-        return;
-      } else {
-        vec128_t constmask = i.src2.constant();
-
-        for (unsigned i = 0; i < 16; ++i) {
-          constmask.u8[i] &= 7;
+      const Xmm data = GetInputRegOrConstant(e, i.src1, e.xmm0);
+      if (i.src2.is_constant) {
+        vec128_t counts = i.src2.constant();
+        bool uniform = true;
+        for (auto& amount : counts.u8) {
+          amount &= 7;
+          uniform &= amount == counts.u8[0];
         }
-
-        unsigned seenvalue = constmask.u8[0];
-        bool all_same = true;
-        for (unsigned i = 1; i < 16; ++i) {
-          if (constmask.u8[i] != seenvalue) {
-            all_same = false;
-            break;
-          }
-        }
-        if (all_same) {
-          e.vpmovzxbw(e.ymm0, i.src1);
-          e.vpsllw(e.ymm0, e.ymm0, seenvalue);
+        if (uniform) {
+          e.vpmovzxbw(e.ymm0, data);
+          e.vpsllw(e.ymm0, e.ymm0, counts.u8[0]);
           e.vextracti128(e.xmm1, e.ymm0, 1);
-
           e.vpshufb(e.xmm0, e.xmm0, e.GetXmmConstPtr(XMMShortsToBytes));
           e.vpshufb(e.xmm1, e.xmm1, e.GetXmmConstPtr(XMMShortsToBytes));
           e.vpunpcklqdq(i.dest, e.xmm0, e.xmm1);
           return;
-
-        } else {
-          e.LoadConstantXmm(e.xmm2, constmask);
-
-          e.vpunpckhqdq(e.xmm1, i.src1, i.src1);
-          e.vpunpckhqdq(e.xmm3, e.xmm2, e.xmm2);
-
-          e.vpmovzxbd(e.ymm0, i.src1);
-          e.vpmovzxbd(e.ymm1, e.xmm1);
-
-          e.vpmovzxbd(e.ymm2, e.xmm2);
-          e.vpmovzxbd(e.ymm3, e.xmm3);
-
-          e.vpbroadcastd(e.ymm4, e.GetXmmConstPtr(XMMXOPByteShiftMask));
-          e.vpand(e.ymm2, e.ymm2, e.ymm4);
-          e.vpand(e.ymm3, e.ymm3, e.ymm4);
-
-          e.vpsllvd(e.ymm0, e.ymm0, e.ymm2);
-          e.vpsllvd(e.ymm1, e.ymm1, e.ymm3);
-          e.vextracti128(e.xmm2, e.ymm0, 1);
-          e.vextracti128(e.xmm3, e.ymm1, 1);
-          e.vpshufb(e.xmm0, e.xmm0, e.GetXmmConstPtr(XMMIntsToBytes));
-          e.vpshufb(e.xmm1, e.xmm1, e.GetXmmConstPtr(XMMIntsToBytes));
-          e.vpshufb(e.xmm2, e.xmm2, e.GetXmmConstPtr(XMMIntsToBytes));
-          e.vpshufb(e.xmm3, e.xmm3, e.GetXmmConstPtr(XMMIntsToBytes));
-
-          e.vpunpckldq(e.xmm0, e.xmm0, e.xmm2);
-          e.vpunpckldq(e.xmm1, e.xmm1, e.xmm3);
-          e.vpunpcklqdq(i.dest, e.xmm0, e.xmm1);
-
-          return;
         }
+        e.LoadConstantXmm(e.xmm2, counts);
+      } else {
+        // Mask before widening. Only XMM0..3 are scratch registers.
+        e.vpand(e.xmm2, i.src2, e.GetXmmConstPtr(XMMXOPByteShiftMask));
       }
+
+      e.vpunpckhqdq(e.xmm1, data, data);
+      e.vpunpckhqdq(e.xmm3, e.xmm2, e.xmm2);
+      e.vpmovzxbd(e.ymm0, data);
+      e.vpmovzxbd(e.ymm1, e.xmm1);
+      e.vpmovzxbd(e.ymm2, e.xmm2);
+      e.vpmovzxbd(e.ymm3, e.xmm3);
+      e.vpsllvd(e.ymm0, e.ymm0, e.ymm2);
+      e.vpsllvd(e.ymm1, e.ymm1, e.ymm3);
+      e.vextracti128(e.xmm2, e.ymm0, 1);
+      e.vextracti128(e.xmm3, e.ymm1, 1);
+      e.vpshufb(e.xmm0, e.xmm0, e.GetXmmConstPtr(XMMIntsToBytes));
+      e.vpshufb(e.xmm1, e.xmm1, e.GetXmmConstPtr(XMMIntsToBytes));
+      e.vpshufb(e.xmm2, e.xmm2, e.GetXmmConstPtr(XMMIntsToBytes));
+      e.vpshufb(e.xmm3, e.xmm3, e.GetXmmConstPtr(XMMIntsToBytes));
+      e.vpunpckldq(e.xmm0, e.xmm0, e.xmm2);
+      e.vpunpckldq(e.xmm1, e.xmm1, e.xmm3);
+      e.vpunpcklqdq(i.dest, e.xmm0, e.xmm1);
+      return;
     }
 
     unsigned stack_offset_src1 = StackLayout::GUEST_SCRATCH;
@@ -1037,7 +1030,6 @@ struct VECTOR_SHL_V128
 
     e.L(looper);
     e.movzx(e.ecx, e.byte[e.rsp + stack_offset_src2 + e.rdx]);
-    e.and_(e.cl, 7);  // Mask shift count to 3 bits (0-7) for byte shifts
     e.and_(e.cl, 7);  // Mask shift count to 3 bits (0-7) for byte shifts
     e.shl(e.byte[e.rsp + stack_offset_src1 + e.rdx], e.cl);
 
@@ -1234,6 +1226,10 @@ EMITTER_OPCODE_TABLE(OPCODE_VECTOR_SHL, VECTOR_SHL_V128);
 struct VECTOR_SHR_V128
     : Sequence<VECTOR_SHR_V128, I<OPCODE_VECTOR_SHR, V128Op, V128Op, V128Op>> {
   static void Emit(X64Emitter& e, const EmitArgType& i) {
+    if (i.instr->flags == VEC128_TYPE) {
+      EmitVectorBitShift<false>(e, i);
+      return;
+    }
     if (cvars::xop_right_shifts && e.IsFeatureEnabled(kX64EmitXOP)) {
       Xmm src1 = GetInputRegOrConstant(e, i.src1, e.xmm0);
       Xmm src2 = GetInputRegOrConstant(e, i.src2, e.xmm1);
@@ -1280,7 +1276,7 @@ struct VECTOR_SHR_V128
     if (i.src2.is_constant && e.IsFeatureEnabled(kX64EmitGFNI)) {
       const auto& shamt = i.src2.constant();
       bool all_same = true;
-      for (size_t n = 0; n < 16 - n; ++n) {
+      for (size_t n = 0; n < 15; ++n) {
         if (shamt.u8[n] != shamt.u8[n + 1]) {
           all_same = false;
           break;
@@ -1291,7 +1287,8 @@ struct VECTOR_SHR_V128
         const uint8_t shift_amount = shamt.u8[0] & 0b111;
         const uint64_t shift_matrix = UINT64_C(0x0102040810204080)
                                       << (shift_amount * 8);
-        e.vgf2p8affineqb(i.dest, i.src1,
+        const Xmm data = GetInputRegOrConstant(e, i.src1, e.xmm1);
+        e.vgf2p8affineqb(i.dest, data,
                          e.StashConstantXmm(0, vec128q(shift_matrix)), 0);
         return;
       }
@@ -1348,8 +1345,8 @@ struct VECTOR_SHR_V128
         }
       }
       if (all_same) {
-        // Every count is the same, so we can use vpsllw.
-        e.vpsrlw(i.dest, i.src1, shamt.u16[0] & 0xF);
+        const Xmm data = GetInputRegOrConstant(e, i.src1, e.xmm2);
+        e.vpsrlw(i.dest, data, shamt.u16[0] & 0xF);
         return;
       }
     }
@@ -1370,7 +1367,8 @@ struct VECTOR_SHR_V128
       e.mov(e.rax, 0xF);
       e.vmovq(e.xmm1, e.rax);
       e.vpand(e.xmm0, e.xmm0, e.xmm1);
-      e.vpsrlw(i.dest, i.src1, e.xmm0);
+      const Xmm data = GetInputRegOrConstant(e, i.src1, e.xmm2);
+      e.vpsrlw(i.dest, data, e.xmm0);
       e.jmp(end);
     }
 
@@ -1569,13 +1567,17 @@ struct VECTOR_SHA_V128
     if (i.src2.is_constant) {
       const auto& shamt = i.src2.constant();
       bool all_same = true;
-      for (size_t n = 0; n < 16 - n; ++n) {
+      for (size_t n = 0; n < 15; ++n) {
         if (shamt.u8[n] != shamt.u8[n + 1]) {
           all_same = false;
           break;
         }
       }
 
+      if (all_same && !(shamt.u8[0] & 7)) {
+        e.vmovdqa(i.dest, GetInputRegOrConstant(e, i.src1, e.xmm1));
+        return;
+      }
       if (e.IsFeatureEnabled(kX64EmitGFNI)) {
         if (all_same) {
           // Every count is the same, so we can use gf2p8affineqb.
@@ -1583,8 +1585,8 @@ struct VECTOR_SHA_V128
           const uint64_t shift_matrix =
               (UINT64_C(0x0102040810204080) << (shift_amount * 8)) |
               (UINT64_C(0x8080808080808080) >> (64 - shift_amount * 8));
-          ;
-          e.vgf2p8affineqb(i.dest, i.src1,
+          const Xmm data = GetInputRegOrConstant(e, i.src1, e.xmm1);
+          e.vgf2p8affineqb(i.dest, data,
                            e.StashConstantXmm(0, vec128q(shift_matrix)), 0);
           return;
         }
@@ -1594,8 +1596,8 @@ struct VECTOR_SHA_V128
         e.vpmovsxbw(e.xmm0, to_be_shifted);  //_mm_srai_epi16 / psraw
         e.vpunpckhqdq(e.xmm2, to_be_shifted, to_be_shifted);
         e.vpmovsxbw(e.xmm1, e.xmm2);
-        e.vpsraw(e.xmm0, shamt.u8[0]);
-        e.vpsraw(e.xmm1, shamt.u8[0]);
+        e.vpsraw(e.xmm0, shamt.u8[0] & 7);
+        e.vpsraw(e.xmm1, shamt.u8[0] & 7);
         e.vpacksswb(i.dest, e.xmm0, e.xmm1);
         return;
       }
@@ -1650,7 +1652,8 @@ struct VECTOR_SHA_V128
       }
       if (all_same) {
         // Every count is the same, so we can use vpsraw.
-        e.vpsraw(i.dest, i.src1, shamt.u16[0] & 0xF);
+        const Xmm data = GetInputRegOrConstant(e, i.src1, e.xmm2);
+        e.vpsraw(i.dest, data, shamt.u16[0] & 0xF);
         return;
       }
     }
@@ -1671,7 +1674,8 @@ struct VECTOR_SHA_V128
       e.mov(e.rax, 0xF);
       e.vmovq(e.xmm1, e.rax);
       e.vpand(e.xmm0, e.xmm0, e.xmm1);
-      e.vpsraw(i.dest, i.src1, e.xmm0);
+      const Xmm data = GetInputRegOrConstant(e, i.src1, e.xmm2);
+      e.vpsraw(i.dest, data, e.xmm0);
       e.jmp(end);
     }
 
@@ -1725,7 +1729,8 @@ struct VECTOR_SHA_V128
       }
       if (all_same) {
         // Every count is the same, so we can use vpsrad.
-        e.vpsrad(i.dest, i.src1, shamt.u32[0] & 0x1F);
+        const Xmm data = GetInputRegOrConstant(e, i.src1, e.xmm2);
+        e.vpsrad(i.dest, data, shamt.u32[0] & 0x1F);
         return;
       }
     }
@@ -1739,7 +1744,8 @@ struct VECTOR_SHA_V128
       } else {
         e.vpand(e.xmm0, i.src2, e.GetXmmConstPtr(XMMShiftMaskPS));
       }
-      e.vpsravd(i.dest, i.src1, e.xmm0);
+      const Xmm data = GetInputRegOrConstant(e, i.src1, e.xmm2);
+      e.vpsravd(i.dest, data, e.xmm0);
     } else {
       // Shift 4 words in src1 by amount specified in src2.
       Xbyak::Label emu, end;
@@ -1756,7 +1762,8 @@ struct VECTOR_SHA_V128
         e.mov(e.rax, 0x1F);
         e.vmovq(e.xmm1, e.rax);
         e.vpand(e.xmm0, e.xmm0, e.xmm1);
-        e.vpsrad(i.dest, i.src1, e.xmm0);
+        const Xmm data = GetInputRegOrConstant(e, i.src1, e.xmm2);
+        e.vpsrad(i.dest, data, e.xmm0);
         e.jmp(end);
       }
 
@@ -1892,17 +1899,16 @@ struct VECTOR_ROTATE_LEFT_V128
         } break;
         case INT32_TYPE: {
           if (e.IsFeatureEnabled(kX64EmitAVX512Ortho)) {
+            const Xmm data = GetInputRegOrConstant(e, i.src1, e.xmm3);
             if (i.src2.is_constant) {
               e.LoadConstantXmm(e.xmm0, i.src2.constant());
-              e.vprolvd(i.dest, i.src1, e.xmm0);
+              e.vprolvd(i.dest, data, e.xmm0);
             } else {
-              e.vprolvd(i.dest, i.src1, i.src2);
+              e.vprolvd(i.dest, data, i.src2);
             }
           } else if (e.IsFeatureEnabled(kX64EmitAVX2)) {
-            Xmm temp = i.dest;
-            if (i.dest == i.src1 || i.dest == i.src2) {
-              temp = e.xmm2;
-            }
+            const Xmm data = GetInputRegOrConstant(e, i.src1, e.xmm3);
+            const Xmm temp = e.xmm2;
             // Shift left (to get high bits):
             if (i.src2.is_constant) {
               e.LoadConstantXmm(temp, i.src2.constant());
@@ -1910,11 +1916,11 @@ struct VECTOR_ROTATE_LEFT_V128
             } else {
               e.vpand(e.xmm0, i.src2, e.GetXmmConstPtr(XMMShiftMaskPS));
             }
-            e.vpsllvd(e.xmm1, i.src1, e.xmm0);
+            e.vpsllvd(e.xmm1, data, e.xmm0);
             // Shift right (to get low bits):
             e.vmovdqa(temp, e.GetXmmConstPtr(XMMPI32));
             e.vpsubd(temp, e.xmm0);
-            e.vpsrlvd(i.dest, i.src1, temp);
+            e.vpsrlvd(i.dest, data, temp);
             // Merge:
             e.vpor(i.dest, e.xmm1);
           } else {
@@ -2586,7 +2592,8 @@ static void emit_fast_f16_unpack(X64Emitter& e, const Inst& i,
   e.vpsrld(e.xmm2, e.xmm1, 10);
   e.vpmovsxwd(e.xmm0, i.dest);
   e.vpand(e.xmm0, e.xmm0, e.GetXmmConstPtr(XMMSignMaskPS));
-  e.vpand(e.xmm2, e.xmm2, e.GetXmmConstPtr(XMMPermuteByteMask));
+  // Drop all sign-extension bits before checking for exponent zero.
+  e.vpand(e.xmm2, e.xmm2, e.GetXmmConstPtr(XMMShiftMaskPS));
 
   e.vpslld(e.xmm3, e.xmm2, 23);
 

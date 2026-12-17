@@ -293,16 +293,19 @@ class Event : public WaitHandle {
   // Sets the specified event object to the signaled state.
   // If this is a manual reset event the event stays signaled until Reset() is
   // called. If this is an auto reset event until exactly one wait is satisfied.
-  virtual void Set() = 0;
+  // Returns whether the event was signaled before this operation.
+  virtual bool Set() = 0;
 
   // Sets the specified event object to the nonsignaled state.
   // Resetting an event that is already reset has no effect.
-  virtual void Reset() = 0;
+  // Returns whether the event was signaled before this operation.
+  virtual bool Reset() = 0;
 
   // Sets the specified event object to the signaled state and then resets it to
   // the nonsignaled state after releasing the appropriate number of waiting
   // threads.
-  virtual void Pulse() = 0;
+  // Returns whether the event was signaled before this operation.
+  virtual bool Pulse() = 0;
 
   virtual EventInfo Query() = 0;
 #if XE_PLATFORM_WIN32 == 1
@@ -475,6 +478,12 @@ class Thread : public WaitHandle {
   // alertable state, the thread handles all pending APCs in first in, first out
   // (FIFO) order, and the wait operation returns WaitResult::kUserCallback.
   virtual void QueueUserCallback(std::function<void()> callback) = 0;
+
+#if XE_PLATFORM_ANDROID
+  // The guest owns the APC list. Keep its wakeup pending only while the
+  // list is nonempty, including when a queued APC is cancelled.
+  virtual void SetGuestApcPending(bool pending) = 0;
+#endif
 
   // Decrements a thread's suspend count. When the suspend count is decremented
   // to zero, the execution of the thread is resumed.

@@ -13,10 +13,27 @@
 
 #include "xenia/base/assert.h"
 #include "xenia/base/byte_order.h"
+#include "xenia/base/cvar.h"
 #include "xenia/base/exception_handler.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/memory.h"
 #include "xenia/base/platform.h"
+
+#if XE_PLATFORM_ANDROID
+#define XE_CPU_MMIO_WATCH_FAULT_CALLBACK_FIRST_DEFAULT true
+#else
+#define XE_CPU_MMIO_WATCH_FAULT_CALLBACK_FIRST_DEFAULT false
+#endif
+DEFINE_bool(
+    mmio_watch_fault_callback_first,
+    XE_CPU_MMIO_WATCH_FAULT_CALLBACK_FIRST_DEFAULT,
+    "On a fault outside MMIO ranges, try the access violation (write watch) "
+    "callback before re-checking page protection. The re-check parses "
+    "/proc/self/maps on Linux/Android under the global lock; with this on it "
+    "only runs when the callback did not handle the fault (the race the "
+    "re-check exists for). Enabled by default on Android.",
+    "CPU");
+#undef XE_CPU_MMIO_WATCH_FAULT_CALLBACK_FIRST_DEFAULT
 
 namespace xe {
 namespace cpu {
@@ -264,8 +281,6 @@ bool MMIOHandler::TryDecodeLoadStore(const uint8_t* p,
 #elif XE_ARCH_ARM64
   decoded_out.length = sizeof(uint32_t);
   uint32_t instruction = *reinterpret_cast<const uint32_t*>(p);
-  constexpr uint32_t kArm64RevWMask = UINT32_C(0xFFFFFC00);
-  constexpr uint32_t kArm64RevWFixed = UINT32_C(0x5AC00800);
 
   // Literal loading (PC-relative) is not handled.
 
@@ -310,21 +325,8 @@ bool MMIOHandler::TryDecodeLoadStore(const uint8_t* p,
     decoded_out.is_constant = true;
     decoded_out.constant = 0;
   }
-  if (decoded_out.is_load &&
-      decoded_out.value_reg >= DecodedLoadStore::kArm64ValueRegX0 &&
-      decoded_out.value_reg <= (DecodedLoadStore::kArm64ValueRegX0 + 30)) {
-    // Detect LDR + REV Wt, Wt so the handler doesn't byte-swap (REV will run).
-    uint32_t next_instruction =
-        *reinterpret_cast<const uint32_t*>(p + sizeof(uint32_t));
-    uint8_t rev_rd = next_instruction & 31;
-    uint8_t rev_rn = (next_instruction >> 5) & 31;
-    uint8_t value_reg =
-        decoded_out.value_reg - DecodedLoadStore::kArm64ValueRegX0;
-    if ((next_instruction & kArm64RevWMask) == kArm64RevWFixed &&
-        rev_rd == value_reg && rev_rn == value_reg) {
-      decoded_out.byte_swap = true;
-    }
-  }
+  // Emulate only the faulting instruction. LDR reads raw guest bytes. Any
+  // following REV is a separate instruction that executes after resuming.
 
   decoded_out.mem_has_base = true;
   // The base is Xn (for 0...30) or SP (for 31).
@@ -460,6 +462,18 @@ bool MMIOHandler::ExceptionCallback(Exception* ex) {
       }
     }
   }
+  if (!range && cvars::mmio_watch_fault_callback_first &&
+      access_violation_callback_) {
+    // Common case: a write to a watched page or a read of a page with deferred
+    // data. The callback handles it from xenia's own page flags under the
+    // lock. Only when it doesn't (e.g. another thread already cleared the
+    // watch) fall through to the protection re-check below, unchanged.
+    if (access_violation_callback_(global_critical_region_.Acquire(),
+                                   access_violation_callback_context_,
+                                   fault_host_address, is_write)) {
+      return true;
+    }
+  }
   if (!range) {
     // Recheck if the pages are still protected (race condition - another thread
     // clears the watch we just hit).
@@ -568,10 +582,11 @@ bool MMIOHandler::ExceptionCallback(Exception* ex) {
 #else
 #error Register value reading not implemented for the target CPU architecture.
 #endif  // XE_ARCH
-      if (!decoded_load_store.byte_swap) {
-        // We swap only if it's not a movbe, as otherwise we are swapping twice.
-        value = xe::byte_swap(value);
-      }
+    }
+    // Plain stores use guest memory byte order, including MOV immediates.
+    // MOVBE already includes the conversion in the faulting instruction.
+    if (!decoded_load_store.byte_swap) {
+      value = xe::byte_swap(value);
     }
     range->write(nullptr, range->callback_context, fault_guest_virtual_address,
                  value);

@@ -14,7 +14,12 @@
 #define _MSC_VER 1
 #define XE_SAVE_STATE_TEST_UNDEFINE_MSC_VER
 #endif
+#if defined(XE_TEST_LINKED_SHA256)
+// The full Android test executable already links the kernel implementation.
+#include "third_party/crypto/sha256.h"
+#else
 #include "third_party/crypto/sha256.cpp"
+#endif
 #if defined(XE_SAVE_STATE_TEST_UNDEFINE_MSC_VER)
 #undef XE_SAVE_STATE_TEST_UNDEFINE_MSC_VER
 #undef _MSC_VER
@@ -274,6 +279,7 @@ TEST_CASE("CPU snapshot codec is canonical and hash-stable",
   CpuSnapshot source;
   source.threads = {CpuThread(9), CpuThread(2)};
   source.threads.front().njm_enabled = 0;
+  source.threads.front().xer_bc = 127;
   source.threads.front().flags = kCpuThreadFlagReservationValid;
   source.threads.front().reservation_address = 0x12340000;
   source.threads.front().reservation_value = 0xCAFEBABE;
@@ -290,6 +296,8 @@ TEST_CASE("CPU snapshot codec is canonical and hash-stable",
   CHECK(decoded.threads[1].thread_id == 9);
   CHECK(decoded.threads[1].reservation_value == 0xCAFEBABE);
   CHECK(decoded.threads[1].njm_enabled == 0);
+  CHECK(decoded.threads[0].xer_bc == 0);
+  CHECK(decoded.threads[1].xer_bc == 127);
   REQUIRE(decoded.threads[1].stackpoints.size() ==
           source.threads[0].stackpoints.size());
   CHECK(decoded.threads[1].stackpoints[0].guest_stack_pointer ==
@@ -304,6 +312,10 @@ TEST_CASE("CPU snapshot codec is canonical and hash-stable",
   CHECK(reencoded == encoded);
   CHECK(Hash(reencoded) == source_hash);
 
+  decoded.threads[0].xer_bc = 128;
+  CHECK(ValidateCpuSnapshot(decoded).error ==
+        SnapshotCodecError::kInvalidThread);
+  decoded.threads[0].xer_bc = 0;
   decoded.threads[0].stackpoints[0].host_stack_size = 3;
   CHECK(ValidateCpuSnapshot(decoded).error ==
         SnapshotCodecError::kInvalidThread);

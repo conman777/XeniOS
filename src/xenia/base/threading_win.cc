@@ -41,11 +41,7 @@ XE_NTDLL_IMPORT(NtWaitForSingleObject, cls_NtWaitForSingleObject,
 XE_NTDLL_IMPORT(NtSetEvent, cls_NtSetEvent, NtSetEventPointer);
 XE_NTDLL_IMPORT(NtSetEventBoostPriority, cls_NtSetEventBoostPriority,
                 NtSetEventBoostPriorityPointer);
-// difference between NtClearEvent and NtResetEvent is that NtResetEvent returns
-// the events state prior to the call, but we dont need that. might need to
-// check whether one or the other is faster in the kernel though yeah, just
-// checked, the code in ntoskrnl is way simpler for clearevent than resetevent
-XE_NTDLL_IMPORT(NtClearEvent, cls_NtClearEvent, NtClearEventPointer);
+XE_NTDLL_IMPORT(NtResetEvent, cls_NtResetEvent, NtResetEventPointer);
 XE_NTDLL_IMPORT(NtPulseEvent, cls_NtPulseEvent, NtPulseEventPointer);
 
 // heavily called, we dont skip much garbage by calling this, but every bit
@@ -304,9 +300,21 @@ class Win32Event : public Win32Handle<Event> {
   explicit Win32Event(HANDLE handle) : Win32Handle(handle) {}
   ~Win32Event() override = default;
 #if XE_USE_NTDLL_FUNCTIONS == 1
-  void Set() override { NtSetEventPointer.invoke(handle_, nullptr); }
-  void Reset() override { NtClearEventPointer.invoke(handle_); }
-  void Pulse() override { NtPulseEventPointer.invoke(handle_, nullptr); }
+  bool Set() override {
+    LONG previous = 0;
+    NtSetEventPointer.invoke(handle_, &previous);
+    return previous != 0;
+  }
+  bool Reset() override {
+    LONG previous = 0;
+    NtResetEventPointer.invoke(handle_, &previous);
+    return previous != 0;
+  }
+  bool Pulse() override {
+    LONG previous = 0;
+    NtPulseEventPointer.invoke(handle_, &previous);
+    return previous != 0;
+  }
   void SetBoostPriority() override {
     // no previous state for boostpriority
     // Boost priority is unimplemented under wine probably because it's not used
@@ -320,9 +328,21 @@ class Win32Event : public Win32Handle<Event> {
     }
   }
 #else
-  void Set() override { SetEvent(handle_); }
-  void Reset() override { ResetEvent(handle_); }
-  void Pulse() override { PulseEvent(handle_); }
+  bool Set() override {
+    const bool previous = Query().state != 0;
+    SetEvent(handle_);
+    return previous;
+  }
+  bool Reset() override {
+    const bool previous = Query().state != 0;
+    ResetEvent(handle_);
+    return previous;
+  }
+  bool Pulse() override {
+    const bool previous = Query().state != 0;
+    PulseEvent(handle_);
+    return previous;
+  }
 
   void SetBoostPriority() override {
     // no win32 version of boostpriority

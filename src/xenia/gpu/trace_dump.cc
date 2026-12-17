@@ -75,6 +75,9 @@ int TraceDump::Main(const std::vector<std::string>& args) {
   auto abs_path = std::filesystem::absolute(path);
   XELOGI("Loading trace file {}...", abs_path);
 
+#if XE_PLATFORM_ANDROID
+  TraceReader::PrepareAndroidTitle(xe::path_to_utf8(abs_path));
+#endif
   if (!Setup()) {
     XELOGE("Unable to setup trace dump tool");
     return 4;

@@ -11,6 +11,7 @@
 
 #include <cstdio>
 #include <filesystem>
+#include <thread>
 
 #include "third_party/fmt/include/fmt/format.h"
 #include "xenia/base/byte_stream.h"
@@ -51,8 +52,7 @@ DEFINE_bool(
     "GPU");
 
 DEFINE_bool(clear_memory_page_state, true,
-            "Refresh state of memory pages to enable gpu written data. "
-            "Uses mostly lock-free double-buffering for minimal overhead. "
+            "Clear uploaded CPU pages each frame while keeping GPU writes. "
             "(Disable for minor performance boost, but may break rendering)",
             "GPU");
 
@@ -579,8 +579,10 @@ void CommandProcessor::ThrottlePresentation() {
     const uint64_t time_delta = current_time - last_swap_time_;
 
     if (time_delta >= target_duration_ticks) {
-      // If we've fallen behind by more than 2 frames, reset to catch up
-      if (time_delta > target_duration_ticks * 2) {
+      // If we've fallen behind by more than 12.5% of a frame, resync to now
+      // rather than banking debt that turns a late 50 ms frame into a 16.7 ms
+      // catch-up spike on the next swap (which doubles perceived judder).
+      if (time_delta > target_duration_ticks + (target_duration_ticks >> 3)) {
         last_swap_time_ = current_time;
       } else {
         last_swap_time_ += target_duration_ticks;
@@ -600,9 +602,14 @@ void CommandProcessor::ThrottlePresentation() {
       xe::threading::NanoSleep(sleep_ns);
     }
 #else
-    const uint64_t sleep_ns = static_cast<uint64_t>(remaining_ms * 1000000.0);
-    if (sleep_ns > 0) {
+    // Sleep until 1 ms before the deadline, then short-yield the tail so OS
+    // timer slack cannot oversleep and cause 16.7/50 ms vblank beat judder.
+    if (remaining_ms > 1.2) {
+      const uint64_t sleep_ns =
+          static_cast<uint64_t>((remaining_ms - 1.0) * 1000000.0);
       xe::threading::NanoSleep(sleep_ns);
+    } else {
+      std::this_thread::yield();
     }
 #endif
   }

@@ -409,33 +409,16 @@ struct AndroidHaloExperiment {
   bool legacy_collapse_64bpp_1x = false;
 };
 
+inline constexpr uint32_t kAndroidHaloReachTitleId = 0x4D53085B;
+
 inline AndroidHaloExperiment LoadAndroidHaloExperiment(
-    std::string* loaded_content_out = nullptr,
-    std::string* loaded_path_out = nullptr, bool log_values = true) {
+    const std::string& path, std::string* loaded_content_out,
+    bool log_values = true) {
   AndroidHaloExperiment result;
-  const char* kPaths[] = {
-        "/sdcard/Android/data/jp.xenios.emulator.github.debug/files/"
-        "halo_experiment.txt",
-        "/sdcard/Android/data/jp.xenios.emulator.github/files/"
-        "halo_experiment.txt",
-    };
-  // Trace replays run outside the app and must not pick up whatever the app
-  // currently has installed: XENIA_HALO_EXPERIMENT_PATH names the only file
-  // to read.
-  const char* override_path = std::getenv("XENIA_HALO_EXPERIMENT_PATH");
-  std::vector<const char*> paths;
-  if (override_path && *override_path) {
-    paths.push_back(override_path);
-  } else {
-    paths.assign(std::begin(kPaths), std::end(kPaths));
-  }
   const char* loaded_path = nullptr;
-  for (const char* path : paths) {
-      std::ifstream file(path);
-      if (!file) {
-        continue;
-      }
-      loaded_path = path;
+  if (!path.empty()) {
+    if (std::ifstream file{path}) {
+      loaded_path = path.c_str();
       std::string line;
       while (std::getline(file, line)) {
         if (loaded_content_out) {
@@ -756,10 +739,7 @@ inline AndroidHaloExperiment LoadAndroidHaloExperiment(
           }
         }
       }
-      break;
     }
-  if (loaded_path_out) {
-    *loaded_path_out = loaded_path ? loaded_path : "";
   }
   if (log_values) {
     XELOGI(
@@ -1105,18 +1085,44 @@ inline void MergeAndroidHaloReloadSafeFields(
 
 class AndroidHaloExperimentReloadController {
  public:
-  AndroidHaloExperimentReloadController(
-      const AndroidHaloExperiment* initial, std::string initial_content,
-      std::string initial_path)
-      : current_(initial),
-        loaded_content_(std::move(initial_content)),
-        loaded_path_(std::move(initial_path)) {}
+  AndroidHaloExperimentReloadController() {
+    // Retain device memory and driver workarounds, but never apply Reach's
+    // framebuffer layout, channel swaps or sample collapse to unknown games.
+    other_titles_.direct_presentable_resolve = false;
+    other_titles_.present_cpu_swap_texture = true;
+    other_titles_.writer_gb_fix = false;
+    other_titles_.skip_depth_to_color_alias = false;
+    other_titles_.shadow_fallback = false;
+    other_titles_.collapse_msaa_resolve = false;
+    other_titles_.dump_scene_675_prefer_7e3_float = false;
+  }
+
+  // Called before GPU setup. Each launch also reloads init-only options.
+  void SelectTitle(uint32_t title_id, const std::string& path) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    loaded_content_.clear();
+    loaded_path_.clear();
+    const AndroidHaloExperiment* settings = &other_titles_;
+    if (title_id == kAndroidHaloReachTitleId) {
+      loaded_path_ = path;
+      snapshots_.push_back(std::make_unique<AndroidHaloExperiment>(
+          LoadAndroidHaloExperiment(path, &loaded_content_)));
+      settings = snapshots_.back().get();
+    }
+    AndroidHaloLiveBase675ProbeMode().store(settings->base675_draw_probe_mode,
+                                            std::memory_order_relaxed);
+    current_.store(settings, std::memory_order_release);
+    next_poll_millis_.store(0, std::memory_order_relaxed);
+  }
 
   const AndroidHaloExperiment* current() const {
     return current_.load(std::memory_order_acquire);
   }
 
   void Poll() {
+    if (current() == &other_titles_) {
+      return;
+    }
     using namespace std::chrono;
     const int64_t now_millis =
         duration_cast<milliseconds>(steady_clock::now().time_since_epoch())
@@ -1130,17 +1136,17 @@ class AndroidHaloExperimentReloadController {
       return;
     }
 
-    std::string loaded_content;
-    std::string loaded_path;
-    AndroidHaloExperiment parsed = LoadAndroidHaloExperiment(
-        &loaded_content, &loaded_path, false);
-
     std::lock_guard<std::mutex> lock(mutex_);
-    if (loaded_path == loaded_path_ && loaded_content == loaded_content_) {
+    if (current() == &other_titles_ || loaded_path_.empty()) {
       return;
     }
-    loaded_path_ = loaded_path;
-    loaded_content_ = loaded_content;
+    std::string loaded_content;
+    AndroidHaloExperiment parsed =
+        LoadAndroidHaloExperiment(loaded_path_, &loaded_content, false);
+    if (loaded_content == loaded_content_) {
+      return;
+    }
+    loaded_content_ = std::move(loaded_content);
 
     auto snapshot =
         std::make_unique<AndroidHaloExperiment>(*current_.load(
@@ -1161,15 +1167,14 @@ class AndroidHaloExperimentReloadController {
             std::memory_order_relaxed);
       }
     }
-    XELOGI(
-        "HaloExperiment reload: applied=[{}] ignored_init_only=[{}] file={}",
-        AndroidHaloJoinReloadFields(applied),
-        AndroidHaloJoinReloadFields(ignored_init_only),
-        loaded_path.empty() ? "none(defaults)" : loaded_path);
+    XELOGI("HaloExperiment reload: applied=[{}] ignored_init_only=[{}] file={}",
+           AndroidHaloJoinReloadFields(applied),
+           AndroidHaloJoinReloadFields(ignored_init_only), loaded_path_);
   }
 
  private:
-  std::atomic<const AndroidHaloExperiment*> current_;
+  AndroidHaloExperiment other_titles_;
+  std::atomic<const AndroidHaloExperiment*> current_{&other_titles_};
   std::atomic<int64_t> next_poll_millis_{0};
   std::mutex mutex_;
   std::string loaded_content_;
@@ -1179,21 +1184,22 @@ class AndroidHaloExperimentReloadController {
   std::vector<std::unique_ptr<AndroidHaloExperiment>> snapshots_;
 };
 
+inline AndroidHaloExperimentReloadController&
+GetAndroidHaloExperimentController() {
+  static AndroidHaloExperimentReloadController controller;
+  return controller;
+}
+
+// Checks the experiment file for reload-safe changes. Poll() is rate-limited
+// to once per 2 s internally. Called by the Vulkan command processor once per
+// swap and every 256 draws - not on every lookup: steady_clock::now() in
+// Poll() was ~26% of the GPU command thread with ~2,800 draws per frame.
+inline void PollAndroidHaloExperiment() {
+  GetAndroidHaloExperimentController().Poll();
+}
+
 inline const AndroidHaloExperiment& GetAndroidHaloExperiment() {
-  static std::string initial_content;
-  static std::string initial_path;
-  static const AndroidHaloExperiment initial = LoadAndroidHaloExperiment(
-      &initial_content, &initial_path, true);
-  static AndroidHaloExperimentReloadController controller(
-      &initial, std::move(initial_content), std::move(initial_path));
-  static const bool live_probe_initialized = [] {
-    AndroidHaloLiveBase675ProbeMode().store(
-        initial.base675_draw_probe_mode, std::memory_order_relaxed);
-    return true;
-  }();
-  (void)live_probe_initialized;
-  controller.Poll();
-  return *controller.current();
+  return *GetAndroidHaloExperimentController().current();
 }
 
 #undef XE_ANDROID_HALO_RELOAD_SAFE_FIELDS

@@ -177,6 +177,7 @@ struct CpuThreadSnapshot {
   uint8_t xer_so = 0;
   uint8_t vscr_sat = 0;
   uint8_t njm_enabled = 1;
+  uint8_t xer_bc = 0;
   // A64 JIT stackpoints, ordered from the currently executing frame toward
   // the outermost host-entry frame. Host SP/FP values are intentionally never
   // serialized.

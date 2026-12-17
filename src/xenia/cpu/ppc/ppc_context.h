@@ -414,6 +414,10 @@ typedef struct alignas(64) PPCContext_s {
   // Thread ID assigned to this context.
   uint32_t thread_id;
 
+  // XER[25:31] holds the byte count for indexed string transfers. Keep it
+  // in existing padding so the offsets used by generated code stay stable.
+  uint8_t xer_bc;
+
   // Global interrupt lock, held while interrupts are disabled or interrupts are
   // executing. This is shared among all threads and comes from the processor.
   global_mutex_type* global_mutex;

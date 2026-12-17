@@ -15,16 +15,41 @@
 #include "xenia/base/assert.h"
 #include "xenia/base/cvar.h"
 #include "xenia/base/math.h"
+#include "xenia/base/platform.h"
 #include "xenia/base/profiling.h"
 #include "xenia/gpu/gpu_flags.h"
 #include "xenia/gpu/vulkan/vulkan_command_processor.h"
 #include "xenia/ui/vulkan/vulkan_instance.h"
 
-DEFINE_bool(vulkan_shrink_render_area, false,
+#if XE_PLATFORM_ANDROID
+#define XE_GPU_VULKAN_SHRINK_RENDER_AREA_DEFAULT true
+#else
+#define XE_GPU_VULKAN_SHRINK_RENDER_AREA_DEFAULT false
+#endif
+DEFINE_bool(vulkan_shrink_render_area,
+            XE_GPU_VULKAN_SHRINK_RENDER_AREA_DEFAULT,
             "Shrink each host render pass's render area to the union of its "
             "draw scissors. Attachments are loaded and stored, so results are "
-            "unchanged; tiled GPUs skip the unused part of each render target.",
+            "unchanged; tiled GPUs skip the unused part of each render target. "
+            "Enabled by default on Android.",
             "Vulkan");
+#undef XE_GPU_VULKAN_SHRINK_RENDER_AREA_DEFAULT
+
+#if XE_PLATFORM_ANDROID
+#define XE_GPU_VULKAN_SHRINK_RENDER_AREA_VIEWPORT_DEFAULT true
+#else
+#define XE_GPU_VULKAN_SHRINK_RENDER_AREA_VIEWPORT_DEFAULT false
+#endif
+DEFINE_bool(vulkan_shrink_render_area_viewport,
+            XE_GPU_VULKAN_SHRINK_RENDER_AREA_VIEWPORT_DEFAULT,
+            "With vulkan_shrink_render_area (or render pass load elision), "
+            "also intersect the scissor of each draw with its viewport when "
+            "primitive clipping guarantees no fragments outside it (clipping "
+            "enabled, polygonal primitives), for games that leave the "
+            "scissor wide open. Results are unchanged. Enabled by default on "
+            "Android.",
+            "Vulkan");
+#undef XE_GPU_VULKAN_SHRINK_RENDER_AREA_VIEWPORT_DEFAULT
 
 DEFINE_bool(vulkan_gpu_timing, false,
             "Diagnostic: write GPU timestamps around every render pass and log "
@@ -35,23 +60,30 @@ namespace xe {
 namespace gpu {
 namespace vulkan {
 
-void DeferredCommandBuffer::CollectGpuTiming(uint32_t slot) {
+bool DeferredCommandBuffer::CollectGpuTiming(uint32_t slot, bool reusing) {
   uint32_t count = gpu_timing_query_counts_[slot];
-  gpu_timing_query_counts_[slot] = 0;
   if (count < 2 || !gpu_timing_pools_[slot]) {
-    return;
+    gpu_timing_query_counts_[slot] = 0;
+    return true;
   }
   const ui::vulkan::VulkanDevice* vulkan_device =
       command_processor_.GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   std::vector<uint64_t> ts(count);
-  if (dfn.vkGetQueryPoolResults(vulkan_device->device(),
-                                gpu_timing_pools_[slot], 0, count,
-                                sizeof(uint64_t) * count, ts.data(),
-                                sizeof(uint64_t),
-                                VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) {
-    return;
+  // Not waiting - that would change the CPU / GPU overlap being measured.
+  VkResult results_result = dfn.vkGetQueryPoolResults(
+      vulkan_device->device(), gpu_timing_pools_[slot], 0, count,
+      sizeof(uint64_t) * count, ts.data(), sizeof(uint64_t),
+      VK_QUERY_RESULT_64_BIT);
+  if (results_result != VK_SUCCESS) {
+    if (results_result == VK_NOT_READY && !reusing) {
+      return false;
+    }
+    gpu_timing_query_counts_[slot] = 0;
+    ++gpu_timing().dropped;
+    return true;
   }
+  gpu_timing_query_counts_[slot] = 0;
   // Layout: [start, (pass begin, pass end)..., end].
   const double to_ms = gpu_timing_period_ns_ / 1e6;
   GpuTiming& timing = gpu_timing();
@@ -95,6 +127,47 @@ void DeferredCommandBuffer::CollectGpuTiming(uint32_t slot) {
       pass_entry.ms += pass_ms;
       ++pass_entry.count;
       pass_entry.draws += draws;
+      size_t category_index = size_t(timed_pass.category);
+      if (category_index < size_t(TimedPassCategory::kCount)) {
+        CategoryTiming& category_entry = category_timing()[category_index];
+        category_entry.ms += pass_ms;
+        ++category_entry.passes;
+        category_entry.draws += draws;
+      }
+      if (timed_pass.category == TimedPassCategory::kTransfer) {
+        TransferTiming& transfer_entry =
+            transfer_timing()[timed_pass.signature];
+        transfer_entry.ms += pass_ms;
+        ++transfer_entry.passes;
+        transfer_entry.draws += draws;
+        transfer_entry.pixels +=
+            uint64_t(timed_pass.width) * timed_pass.height;
+        transfer_entry.transfer_draws += timed_pass.transfer_draws;
+        // Guest draws were recorded into the pass begun for the transfer -
+        // its time is not just the transfer time.
+        bool pass_shared = draws > timed_pass.transfer_draws;
+        if (pass_shared) {
+          transfer_entry.shared_ms += pass_ms;
+          ++transfer_entry.shared_passes;
+        }
+        if (category_index < size_t(TimedPassCategory::kCount)) {
+          CategoryTiming& transfer_category_entry =
+              category_timing()[category_index];
+          transfer_category_entry.transfer_draws += timed_pass.transfer_draws;
+          if (pass_shared) {
+            transfer_category_entry.shared_ms += pass_ms;
+            ++transfer_category_entry.shared_passes;
+          }
+        }
+      } else if (timed_pass.category == TimedPassCategory::kGuest &&
+                 draws == 1) {
+        DispatchTiming& solo_entry = solo_draw_timing()[SoloDrawKey{
+            timed_pass.pixel_shader_hash, timed_pass.vertex_shader_hash,
+            timed_pass.width, timed_pass.height}];
+        solo_entry.ms += pass_ms;
+        ++solo_entry.count;
+        solo_entry.draws += draws;
+      }
     }
     size_t bucket = draws == 0     ? 0
                     : draws == 1   ? 1
@@ -108,6 +181,7 @@ void DeferredCommandBuffer::CollectGpuTiming(uint32_t slot) {
   timing.total_ms += total_ms;
   timing.glue_ms += total_ms - in_pass_ms;
   ++timing.submissions;
+  return true;
 }
 
 DeferredCommandBuffer::DeferredCommandBuffer(
@@ -121,9 +195,46 @@ void DeferredCommandBuffer::Reset() {
   assert_true(hoisted_copies_.empty());
   hoisted_copies_.clear();
   command_stream_.clear();
+  bound_index_buffer_ = {};
   render_pass_args_offset_ = SIZE_MAX;
   ++render_pass_serial_;
   current_scissor_valid_ = false;
+  current_viewport_valid_ = false;
+  current_draw_clipped_to_viewport_ = true;
+  current_draw_rasterizer_discard_ = false;
+  ResetRenderPassLoadElision();
+}
+
+void DeferredCommandBuffer::AddDrawToRenderPassBounds() {
+  if (render_pass_args_offset_ == SIZE_MAX || render_pass_unbounded_) {
+    return;
+  }
+  if (current_draw_rasterizer_discard_) {
+    // A draw without fragments doesn't need to be in the render area.
+    render_pass_has_discarded_draws_ = true;
+    return;
+  }
+  if (!current_scissor_valid_) {
+    render_pass_unbounded_ = true;
+    return;
+  }
+  int32_t x0 = current_scissor_.offset.x, y0 = current_scissor_.offset.y;
+  int32_t x1 = x0 + int32_t(current_scissor_.extent.width);
+  int32_t y1 = y0 + int32_t(current_scissor_.extent.height);
+  if (cvars::vulkan_shrink_render_area_viewport && current_viewport_valid_ &&
+      current_draw_clipped_to_viewport_) {
+    // Primitives are clipped to the viewport, so no fragments are generated
+    // outside it.
+    x0 = std::max(x0, current_viewport_bounds_[0]);
+    y0 = std::max(y0, current_viewport_bounds_[1]);
+    x1 = std::min(x1, current_viewport_bounds_[2]);
+    y1 = std::min(y1, current_viewport_bounds_[3]);
+  }
+  if (x1 <= x0 || y1 <= y0) {
+    // Nothing can be drawn - doesn't need to be in the render area.
+    return;
+  }
+  AddRectToRenderPassBounds(x0, y0, x1, y1);
 }
 
 void DeferredCommandBuffer::HoistBufferCopyBeforeRenderPass(
@@ -210,16 +321,109 @@ void DeferredCommandBuffer::FlushHoistedBufferCopies() {
   hoisted_after_access_mask_ = 0;
 }
 
+// Whether [x0, x1) x [y0, y1) is fully covered by the union of the rectangles,
+// checking every cell of the grid formed by the rectangle edges.
+static bool IsAreaCoveredByRects(int32_t x0, int32_t y0, int32_t x1,
+                                 int32_t y1, const VkRect2D* rects,
+                                 uint32_t rect_count) {
+  constexpr uint32_t kMaxEdges = 2 + 2 * 64;
+  assert_true(rect_count <= 64);
+  for (uint32_t i = 0; i < rect_count; ++i) {
+    const VkRect2D& rect = rects[i];
+    if (rect.offset.x <= x0 && rect.offset.y <= y0 &&
+        rect.offset.x + int32_t(rect.extent.width) >= x1 &&
+        rect.offset.y + int32_t(rect.extent.height) >= y1) {
+      return true;
+    }
+  }
+  if (!rect_count || rect_count > 64) {
+    return false;
+  }
+  int32_t xs[kMaxEdges], ys[kMaxEdges];
+  uint32_t x_count = 0, y_count = 0;
+  xs[x_count++] = x0;
+  xs[x_count++] = x1;
+  ys[y_count++] = y0;
+  ys[y_count++] = y1;
+  for (uint32_t i = 0; i < rect_count; ++i) {
+    const VkRect2D& rect = rects[i];
+    int32_t rect_x[] = {rect.offset.x,
+                        rect.offset.x + int32_t(rect.extent.width)};
+    int32_t rect_y[] = {rect.offset.y,
+                        rect.offset.y + int32_t(rect.extent.height)};
+    for (uint32_t j = 0; j < 2; ++j) {
+      if (rect_x[j] > x0 && rect_x[j] < x1) {
+        xs[x_count++] = rect_x[j];
+      }
+      if (rect_y[j] > y0 && rect_y[j] < y1) {
+        ys[y_count++] = rect_y[j];
+      }
+    }
+  }
+  std::sort(xs, xs + x_count);
+  x_count = uint32_t(std::unique(xs, xs + x_count) - xs);
+  std::sort(ys, ys + y_count);
+  y_count = uint32_t(std::unique(ys, ys + y_count) - ys);
+  for (uint32_t yi = 0; yi + 1 < y_count; ++yi) {
+    for (uint32_t xi = 0; xi + 1 < x_count; ++xi) {
+      bool cell_covered = false;
+      for (uint32_t i = 0; i < rect_count; ++i) {
+        const VkRect2D& rect = rects[i];
+        if (rect.offset.x <= xs[xi] && rect.offset.y <= ys[yi] &&
+            rect.offset.x + int32_t(rect.extent.width) >= xs[xi + 1] &&
+            rect.offset.y + int32_t(rect.extent.height) >= ys[yi + 1]) {
+          cell_covered = true;
+          break;
+        }
+      }
+      if (!cell_covered) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 void DeferredCommandBuffer::ShrinkRenderPassArea() {
+  static_assert(kMaxRenderPassOverwriteRects <= 64,
+                "IsAreaCoveredByRects handles up to 64 rectangles");
   size_t args_offset = render_pass_args_offset_;
   render_pass_args_offset_ = SIZE_MAX;
-  if (args_offset == SIZE_MAX || !cvars::vulkan_shrink_render_area ||
-      render_pass_unbounded_ || !render_pass_has_bounds_) {
+  VkRenderPass no_load_render_pass = render_pass_no_load_;
+  bool overwrite_invalid = render_pass_overwrite_invalid_;
+  uint32_t overwrite_rect_count = render_pass_overwrite_rect_count_;
+  ResetRenderPassLoadElision();
+  bool elision_candidate =
+      args_offset != SIZE_MAX && no_load_render_pass != VK_NULL_HANDLE;
+  if (args_offset != SIZE_MAX && cvars::vulkan_shrink_render_area &&
+      !render_pass_unbounded_ && !render_pass_has_bounds_ &&
+      render_pass_has_discarded_draws_) {
+    // Only rasterizer discard draws (pure memexport) - nothing is loaded,
+    // drawn or stored that matters, so use a minimal render area within the
+    // framebuffer instead of the full one. The load is kept.
+    if (elision_candidate) {
+      ++work_stats().load_elision_rejected;
+    }
+    auto& args = *reinterpret_cast<ArgsVkBeginRenderPass*>(
+        command_stream_.data() + args_offset);
+    VkRect2D& area = args.render_area;
+    area.extent.width = std::min(area.extent.width, uint32_t(1));
+    area.extent.height = std::min(area.extent.height, uint32_t(1));
     return;
   }
-  VkRect2D& area = reinterpret_cast<ArgsVkBeginRenderPass*>(
-                       command_stream_.data() + args_offset)
-                       ->render_area;
+  // Load elision requires the shrunk area even without
+  // vulkan_shrink_render_area, but a rejected candidate is left as recorded.
+  if (args_offset == SIZE_MAX ||
+      (!cvars::vulkan_shrink_render_area && !elision_candidate) ||
+      render_pass_unbounded_ || !render_pass_has_bounds_) {
+    if (elision_candidate) {
+      ++work_stats().load_elision_rejected;
+    }
+    return;
+  }
+  auto& args = *reinterpret_cast<ArgsVkBeginRenderPass*>(
+      command_stream_.data() + args_offset);
+  VkRect2D& area = args.render_area;
   int32_t x0 = std::max(area.offset.x, render_pass_bounds_[0]);
   int32_t y0 = std::max(area.offset.y, render_pass_bounds_[1]);
   int32_t x1 = std::min(area.offset.x + int32_t(area.extent.width),
@@ -227,7 +431,26 @@ void DeferredCommandBuffer::ShrinkRenderPassArea() {
   int32_t y1 = std::min(area.offset.y + int32_t(area.extent.height),
                         render_pass_bounds_[3]);
   if (x1 <= x0 || y1 <= y0) {
+    if (elision_candidate) {
+      ++work_stats().load_elision_rejected;
+    }
     return;
+  }
+  if (elision_candidate) {
+    // Everything outside the render area is untouched by the load and store
+    // operations, and everything inside it is overwritten, so the previous
+    // contents don't need to be loaded.
+    if (!overwrite_invalid &&
+        IsAreaCoveredByRects(x0, y0, x1, y1, render_pass_overwrite_rects_,
+                             overwrite_rect_count)) {
+      args.render_pass = no_load_render_pass;
+      ++work_stats().load_elided;
+    } else {
+      ++work_stats().load_elision_rejected;
+      if (!cvars::vulkan_shrink_render_area) {
+        return;
+      }
+    }
   }
   area.offset.x = x0;
   area.offset.y = y0;
@@ -252,8 +475,21 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
   if (cvars::vulkan_gpu_timing) {
     timing_slot = gpu_timing_ring_index_;
     gpu_timing_ring_index_ = (timing_slot + 1) % kGpuTimingRing;
-    // The slot was last used kGpuTimingRing submissions ago.
-    CollectGpuTiming(timing_slot);
+    // Collect the slots of submissions already known to be completed (still
+    // non-blocking - the completed submission may be from the last update).
+    uint64_t timing_completed_submission =
+        command_processor_.GetCompletedSubmission();
+    for (uint32_t i = 0; i < kGpuTimingRing; ++i) {
+      if (i != timing_slot && gpu_timing_query_counts_[i] &&
+          gpu_timing_submissions_[i] <= timing_completed_submission) {
+        CollectGpuTiming(i, false);
+      }
+    }
+    // The slot was last used kGpuTimingRing submissions ago, and is reused
+    // now - drop its results if they're still not available.
+    CollectGpuTiming(timing_slot, true);
+    gpu_timing_submissions_[timing_slot] =
+        command_processor_.GetCurrentSubmission();
     const ui::vulkan::VulkanDevice* vulkan_device =
         command_processor_.GetVulkanDevice();
     if (!gpu_timing_pools_[timing_slot]) {
@@ -320,7 +556,11 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
           const auto& pass_args =
               *reinterpret_cast<const ArgsVkBeginRenderPass*>(stream);
           gpu_timing_passes_[timing_slot].push_back(
-              {pass_args.render_pass, area.extent.width, area.extent.height});
+              {pass_args.render_pass, area.extent.width, area.extent.height,
+               pass_args.timing_category, pass_args.timing_signature,
+               pass_args.timing_vertex_shader_hash,
+               pass_args.timing_pixel_shader_hash,
+               pass_args.timing_transfer_draws});
         }
         ++work_stats.render_passes;
         work_stats.render_pass_pixels +=
@@ -329,8 +569,10 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
       case Command::kVkBeginRendering:
         ++work_stats.render_passes;
         break;
-      case Command::kVkDraw:
       case Command::kVkDrawIndexed:
+        ++work_stats.indexed_draws;
+        [[fallthrough]];
+      case Command::kVkDraw:
         ++work_stats.draws;
         ++timing_pass_draws;
         break;
@@ -357,6 +599,7 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
       case Command::kVkCopyBuffer:
       case Command::kVkCopyBufferToImage:
       case Command::kVkCopyImageToBuffer:
+      case Command::kVkCopyImage:
       case Command::kVkBlitImage:
         ++work_stats.copies;
         if (!timing_in_pass) {
@@ -419,6 +662,7 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
       } break;
 
       case Command::kVkBindIndexBuffer: {
+        ++work_stats.index_buffer_binds;
         auto& args = *reinterpret_cast<const ArgsVkBindIndexBuffer*>(stream);
         dfn.vkCmdBindIndexBuffer(command_buffer, args.buffer, args.offset,
                                  args.index_type);
@@ -522,6 +766,16 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
                 reinterpret_cast<const uint8_t*>(stream) +
                 xe::align(sizeof(ArgsVkCopyImageToBuffer),
                           alignof(VkBufferImageCopy))));
+      } break;
+
+      case Command::kVkCopyImage: {
+        auto& args = *reinterpret_cast<const ArgsVkCopyImage*>(stream);
+        dfn.vkCmdCopyImage(
+            command_buffer, args.src_image, args.src_image_layout,
+            args.dst_image, args.dst_image_layout, args.region_count,
+            reinterpret_cast<const VkImageCopy*>(
+                reinterpret_cast<const uint8_t*>(stream) +
+                xe::align(sizeof(ArgsVkCopyImage), alignof(VkImageCopy))));
       } break;
 
       case Command::kVkBlitImage: {
@@ -679,6 +933,22 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
             *reinterpret_cast<const ArgsSetStencilMaskReference*>(stream);
         dfn.vkCmdSetStencilReference(command_buffer, args.face_mask,
                                      args.mask_reference);
+      } break;
+
+      case Command::kVkSetFragmentShadingRate: {
+        auto& args =
+            *reinterpret_cast<const ArgsSetFragmentShadingRate*>(stream);
+        PFN_vkCmdSetFragmentShadingRateKHR set_fragment_shading_rate =
+            command_processor_.GetVulkanDevice()
+                ->cmd_set_fragment_shading_rate();
+        if (set_fragment_shading_rate) {
+          VkExtent2D fragment_size = {args.width, args.height};
+          const VkFragmentShadingRateCombinerOpKHR combiner_ops[2] = {
+              VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
+              VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR};
+          set_fragment_shading_rate(command_buffer, &fragment_size,
+                                    combiner_ops);
+        }
       } break;
 
       case Command::kVkSetStencilWriteMask: {

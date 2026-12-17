@@ -23,7 +23,11 @@ void StfsContainerFile::Destroy() { delete this; }
 
 size_t StfsContainerFile::Read(std::span<uint8_t> buffer, size_t offset,
                                size_t record_file) {
-  std::memcpy(buffer.data(), entry_->data()->data() + offset, buffer.size());
+  const auto* data = entry_->data();
+  if (offset > data->size() || buffer.size() > data->size() - offset) {
+    return 0;
+  }
+  std::memcpy(buffer.data(), data->data() + offset, buffer.size());
   return buffer.size();
 }
 

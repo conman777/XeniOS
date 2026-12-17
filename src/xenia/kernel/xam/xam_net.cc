@@ -8,6 +8,7 @@
  */
 
 #include "xenia/base/logging.h"
+#include "xenia/cpu/processor.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xam/xam_module.h"
@@ -41,6 +42,34 @@
 namespace xe {
 namespace kernel {
 namespace xam {
+
+namespace {
+class SaveStateNetWaitScope {
+ public:
+  SaveStateNetWaitScope() {
+    if (!XThread::IsInThread()) {
+      return;
+    }
+    auto* thread = XThread::GetCurrentThread();
+    if (!thread->is_guest_thread()) {
+      return;
+    }
+    processor_ = thread->kernel_state()->processor();
+    thread_id_ = thread->thread_id();
+    processor_->OnThreadEnteringWait(thread_id_);
+  }
+
+  ~SaveStateNetWaitScope() {
+    if (processor_) {
+      processor_->OnThreadLeavingWait(thread_id_);
+    }
+  }
+
+ private:
+  cpu::Processor* processor_ = nullptr;
+  uint32_t thread_id_ = 0;
+};
+}  // namespace
 
 // https://github.com/G91/TitanOffLine/blob/1e692d9bb9dfac386d08045ccdadf4ae3227bb5e/xkelib/xam/xamNet.h
 enum {
@@ -403,18 +432,20 @@ dword_result_t NetDll_WSAWaitForMultipleEvents_entry(dword_t num_events,
                                                      dword_t wait_all,
                                                      dword_t timeout,
                                                      dword_t alertable) {
-  if (num_events > 64) {
+  if (!num_events || num_events > 64 || !events) {
     XThread::SetLastError(uint32_t(X_WSAError::X_WSA_INVALID_PARAMETER));
     return ~0u;
   }
 
-  uint64_t timeout_wait = (uint64_t)timeout;
+  // Winsock uses relative milliseconds and a boolean wait-all flag.
+  // The NT wait uses signed 100 ns intervals and WaitAll=0, WaitAny=1.
+  uint64_t timeout_wait = uint64_t(0) - uint64_t(timeout) * 10000;
 
   X_STATUS result = 0;
   do {
     result = xboxkrnl::xeNtWaitForMultipleObjectsEx(
-        num_events, events, wait_all, 1, alertable,
-        timeout != -1 ? &timeout_wait : nullptr);
+        num_events, events, wait_all ? 0u : 1u, 1, alertable,
+        timeout != 0xFFFFFFFFu ? &timeout_wait : nullptr);
   } while (result == X_STATUS_ALERTED);
 
   if (XFAILED(result)) {
@@ -422,7 +453,7 @@ dword_result_t NetDll_WSAWaitForMultipleEvents_entry(dword_t num_events,
     XThread::SetLastError(error);
     return ~0u;
   }
-  return 0;
+  return result;
 }
 DECLARE_XAM_EXPORT2(NetDll_WSAWaitForMultipleEvents, kNetworking, kImplemented,
                     kBlocking);
@@ -976,9 +1007,13 @@ int_result_t NetDll_select_entry(dword_t caller, dword_t nfds,
         reinterpret_cast<int32_t*>(&timeout.tv_usec));
     timeout_in = &timeout;
   }
-  int ret = select(nfds, readfds ? &native_readfds : nullptr,
-                   writefds ? &native_writefds : nullptr,
-                   exceptfds ? &native_exceptfds : nullptr, timeout_in);
+  int ret = 0;
+  {
+    SaveStateNetWaitScope wait_scope;
+    ret = select(nfds, readfds ? &native_readfds : nullptr,
+                 writefds ? &native_writefds : nullptr,
+                 exceptfds ? &native_exceptfds : nullptr, timeout_in);
+  }
   if (readfds) {
     host_readfds.UpdateFrom(&native_readfds);
     host_readfds.Store(readfds);
@@ -1007,6 +1042,7 @@ dword_result_t NetDll_recv_entry(dword_t caller, dword_t socket_handle,
     return -1;
   }
 
+  SaveStateNetWaitScope wait_scope;
   return socket->Recv(buf_ptr, buf_len, flags);
 }
 DECLARE_XAM_EXPORT1(NetDll_recv, kNetworking, kImplemented);
@@ -1028,8 +1064,12 @@ dword_result_t NetDll_recvfrom_entry(dword_t caller, dword_t socket_handle,
     native_from = *from_ptr;
   }
   uint32_t native_fromlen = fromlen_ptr ? fromlen_ptr.value() : 0;
-  int ret = socket->RecvFrom(buf_ptr, buf_len, flags, &native_from,
-                             fromlen_ptr ? &native_fromlen : 0);
+  int ret = 0;
+  {
+    SaveStateNetWaitScope wait_scope;
+    ret = socket->RecvFrom(buf_ptr, buf_len, flags, &native_from,
+                           fromlen_ptr ? &native_fromlen : 0);
+  }
 
   if (from_ptr) {
     from_ptr->sin_family = native_from.sin_family;

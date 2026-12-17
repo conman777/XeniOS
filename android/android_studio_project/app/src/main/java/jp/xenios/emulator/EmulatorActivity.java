@@ -55,6 +55,20 @@ public class EmulatorActivity extends WindowedAppActivity {
     }
 
     @Override
+    protected boolean validateLaunchArguments(final Bundle arguments) {
+        // A previously detected file may no longer be readable when the
+        // activity starts. Leave the launcher available for a rescan.
+        final String target = arguments.getString("target");
+        if (target != null && !target.isEmpty()
+                && !GameFileScanner.isReadableFile(new java.io.File(target))) {
+            android.util.Log.w("XeniOS", "Selected game file is unavailable");
+            Toast.makeText(this, R.string.game_file_unavailable, Toast.LENGTH_LONG).show();
+            return false;
+        }
+        return true;
+    }
+
+    @Override
     protected void onCreate(final Bundle savedInstanceState) {
         // Debug builds may be launched directly by adb / automated device
         // tests with a plain string "target" extra. Production launches still
@@ -591,6 +605,7 @@ public class EmulatorActivity extends WindowedAppActivity {
 
     @Override
     protected void onDestroy() {
+        mFpsHandler.removeCallbacksAndMessages(null);
         mStateCommandHandler.removeCallbacks(mStateCommandPoller);
         super.onDestroy();
     }

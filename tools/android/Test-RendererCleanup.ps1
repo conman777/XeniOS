@@ -165,8 +165,18 @@ struct Timeline {
     return completed;
   }
 };
+struct TextureCache {
+  unsigned resets = 0;
+  void TextureFetchConstantsWritten(unsigned first, unsigned last) {
+    assert(first == 0 && last == 31);
+    ++resets;
+  }
+};
 struct VulkanCommandProcessor {
   bool device_lost_ = false;
+  unsigned current_constant_buffers_up_to_date_ = ~0u;
+  TextureCache textures;
+  TextureCache* texture_cache_ = &textures;
   RenderTargets targets;
   RenderTargets* render_target_cache_ = &targets;
   ui::vulkan::VulkanDevice device;
@@ -211,6 +221,9 @@ int main() {
     fault = mode; completed = 0; freed_buffer = freed_memory = 0;
     VulkanCommandProcessor cp;
     assert(cp.RestoreSaveStateEdramSnapshot(snapshot.data()) == (mode == Fault::None));
+    const bool uploaded = mode != Fault::Allocate && mode != Fault::Map;
+    assert(cp.current_constant_buffers_up_to_date_ == (uploaded ? 0u : ~0u));
+    assert(cp.textures.resets == unsigned(uploaded));
     if (mode == Fault::None) {
       assert(mapping == snapshot && freed_buffer == 1 && freed_memory == 1);
     } else if (mode == Fault::Submit || mode == Fault::Timeout || mode == Fault::Lost) {
@@ -235,6 +248,11 @@ int main() {
   assert(!cp.RestoreSaveStateEdramSnapshot(nullptr));
   cp.targets.scaled = true;
   assert(!cp.RestoreSaveStateEdramSnapshot(snapshot.data()));
+  assert(cp.current_constant_buffers_up_to_date_ == ~0u && cp.textures.resets == 0);
+  cp.targets.scaled = false;
+  cp.texture_cache_ = nullptr;
+  assert(cp.RestoreSaveStateEdramSnapshot(snapshot.data()));
+  assert(cp.current_constant_buffers_up_to_date_ == 0 && cp.textures.resets == 0);
   Properties caps;
   assert(MustFallBack(caps, 2));
   caps.fragmentShaderPixelInterlock = true;

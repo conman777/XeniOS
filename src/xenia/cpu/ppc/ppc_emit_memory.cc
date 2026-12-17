@@ -726,24 +726,62 @@ int InstrEmit_lmw(PPCHIRBuilder& f, const InstrData& i) {
 
 // Integer load and store string (A-17)
 
+namespace {
+
+// String loads place the first byte in bits 24..31 of the low word and
+// clear the rest of a partially written register. Stop at the exact byte
+// count, including when the last byte precedes an unmapped guest page.
+int EmitStringTransfer(PPCHIRBuilder& f, const InstrData& i, bool load,
+                       bool indexed) {
+  Value* base = indexed ? CalculateEA_0(f, i.X.RA, i.X.RB)
+                        : CalculateEA_0_i(f, i.X.RA, 0);
+  const uint32_t limit = indexed ? 127 : (i.X.RB ? i.X.RB : 32);
+  Value* count = indexed
+                     ? f.LoadContext(offsetof(PPCContext, xer_bc), INT8_TYPE)
+                     : nullptr;
+  Label* done = indexed ? f.NewLabel() : nullptr;
+  for (uint32_t n = 0; n < limit; ++n) {
+    if (indexed) {
+      f.BranchFalse(f.CompareUGT(count, f.LoadConstantUint8(uint8_t(n))), done);
+    }
+    uint32_t reg = (i.X.RT + n / 4) & 31;
+    uint8_t shift = uint8_t(24 - 8 * (n & 3));
+    auto* offset = f.LoadConstantUint64(n);
+    if (load) {
+      Value* value =
+          f.ZeroExtend(f.LoadOffset(base, offset, INT8_TYPE), INT64_TYPE);
+      value = f.Shl(value, shift);
+      if (n & 3) {
+        value = f.Or(f.LoadGPR(reg), value);
+      }
+      f.StoreGPR(reg, value);
+    } else {
+      f.StoreOffset(base, offset,
+                    f.Truncate(f.Shr(f.LoadGPR(reg), shift), INT8_TYPE));
+    }
+  }
+  if (indexed) {
+    f.MarkLabel(done);
+  }
+  return 0;
+}
+
+}  // namespace
+
 int InstrEmit_lswi(PPCHIRBuilder& f, const InstrData& i) {
-  XEINSTRNOTIMPLEMENTED();
-  return 1;
+  return EmitStringTransfer(f, i, true, false);
 }
 
 int InstrEmit_lswx(PPCHIRBuilder& f, const InstrData& i) {
-  XEINSTRNOTIMPLEMENTED();
-  return 1;
+  return EmitStringTransfer(f, i, true, true);
 }
 
 int InstrEmit_stswi(PPCHIRBuilder& f, const InstrData& i) {
-  XEINSTRNOTIMPLEMENTED();
-  return 1;
+  return EmitStringTransfer(f, i, false, false);
 }
 
 int InstrEmit_stswx(PPCHIRBuilder& f, const InstrData& i) {
-  XEINSTRNOTIMPLEMENTED();
-  return 1;
+  return EmitStringTransfer(f, i, false, true);
 }
 
 // Memory synchronization (A-18)
@@ -858,6 +896,7 @@ int InstrEmit_stdcx(PPCHIRBuilder& f, const InstrData& i) {
   }
   f.StoreContext(offsetof(PPCContext, cr0.cr0_lt), f.LoadZeroInt8());
   f.StoreContext(offsetof(PPCContext, cr0.cr0_gt), f.LoadZeroInt8());
+  f.StoreCRField(0, 3, f.LoadContext(offsetof(PPCContext, xer_so), INT8_TYPE));
 
   // Issue memory barrier for when we go out of lock and want others to see our
   // updates.
@@ -900,6 +939,7 @@ int InstrEmit_stwcx(PPCHIRBuilder& f, const InstrData& i) {
 
   f.StoreContext(offsetof(PPCContext, cr0.cr0_lt), f.LoadZeroInt8());
   f.StoreContext(offsetof(PPCContext, cr0.cr0_gt), f.LoadZeroInt8());
+  f.StoreCRField(0, 3, f.LoadContext(offsetof(PPCContext, xer_so), INT8_TYPE));
 
   // Issue memory barrier for when we go out of lock and want others to see our
   // updates.

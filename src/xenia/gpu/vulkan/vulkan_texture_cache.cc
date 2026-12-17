@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdio>
 #include <filesystem>
@@ -30,7 +31,10 @@
 #include "xenia/gpu/vulkan/deferred_command_buffer.h"
 #include "xenia/gpu/vulkan/vulkan_command_processor.h"
 #if XE_PLATFORM_ANDROID
+#include <unistd.h>
+
 #include "xenia/gpu/vulkan/android_halo_experiment.h"
+#include "xenia/gpu/vulkan/android_memory_pressure.h"
 #endif
 #include "xenia/ui/vulkan/ui_samplers.h"
 #include "xenia/ui/vulkan/vulkan_mem_alloc.h"
@@ -47,6 +51,18 @@ DEFINE_uint32(
     vulkan_memory_limit_mb, 0,
     "Maximum Vulkan heap usage, including implementation-owned allocations, "
     "in MiB. 0 disables heap-level reclamation.",
+    "Vulkan");
+DEFINE_bool(
+    vulkan_rgba16_fixed_float_fallback, false,
+    "Force k_16_16_16_16 (and signed k_16_16) fixed-point textures through "
+    "SFLOAT host storage and UNORM/SNORM-to-float load conversion shaders, "
+    "matching Android Adreno host format selection.",
+    "Vulkan");
+DEFINE_bool(
+    vulkan_force_dxt_fallback, false,
+    "Force DXT1/DXT3/DXT5/DXN/DXT5A block-compressed textures through compute "
+    "decompression into uncompressed RGBA8/RG8/R8 textures, matching mobile "
+    "GPUs without desktop BC1-BC5 support.",
     "Vulkan");
 
 DEFINE_bool(halo_android_diag_direct_fb_fill_linear, false,
@@ -73,6 +89,12 @@ DEFINE_uint32(halo_android_diag_swap_base_page_override, 0,
               "Android");
 
 DECLARE_bool(halo_android_gpu_frame_dumps);
+// Defined in vulkan_render_target_cache.cc.
+DECLARE_bool(vulkan_direct_rt_to_texture_blit_resolve);
+DECLARE_bool(vulkan_direct_rt_to_texture_blit_depth);
+DECLARE_uint32(vulkan_direct_rt_to_texture_blit_extended);
+DECLARE_uint32(vulkan_direct_rt_to_texture_resolve_skip_stale_limit);
+DECLARE_bool(vulkan_direct_rt_to_texture_resolve_skip_allow_overlap);
 DECLARE_bool(halo_android_compat_linear_to_tiled_frontbuffer);
 
 namespace xe {
@@ -552,6 +574,23 @@ VulkanTextureCache::~VulkanTextureCache() {
   // Textures memory is allocated using the Vulkan Memory Allocator, destroy all
   // textures before destroying VMA.
   DestroyAllTextures(true);
+
+  // The framebuffers of the textures created with these render passes have
+  // been destroyed with the textures.
+  for (const std::pair<const uint32_t, VkRenderPass>& render_pass_pair :
+       direct_blit_render_passes_) {
+    if (render_pass_pair.second != VK_NULL_HANDLE) {
+      dfn.vkDestroyRenderPass(device, render_pass_pair.second, nullptr);
+    }
+  }
+  direct_blit_render_passes_.clear();
+  for (const std::pair<const uint32_t, VkRenderPass>& render_pass_pair :
+       direct_blit_preserve_render_passes_) {
+    if (render_pass_pair.second != VK_NULL_HANDLE) {
+      dfn.vkDestroyRenderPass(device, render_pass_pair.second, nullptr);
+    }
+  }
+  direct_blit_preserve_render_passes_.clear();
 
   // Clean up sparse scaled resolve resources (heaps and sparse buffers)
   ShutdownSparseScaledResolve();
@@ -1454,6 +1493,1001 @@ VkImageView VulkanTextureCache::RequestSwapTexture(
   return texture_view;
 }
 
+// Texel size of the uncompressed single-plane color formats that may take part
+// in direct resolves (0 for anything else).
+static uint32_t GetDirectResolveFormatTexelSize(VkFormat format) {
+  switch (format) {
+    case VK_FORMAT_R8G8B8A8_UNORM:
+    case VK_FORMAT_R8G8B8A8_SNORM:
+    case VK_FORMAT_R8G8B8A8_UINT:
+    case VK_FORMAT_B8G8R8A8_UNORM:
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+    case VK_FORMAT_A2B10G10R10_SNORM_PACK32:
+    case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+    case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+    case VK_FORMAT_R16G16_UNORM:
+    case VK_FORMAT_R16G16_SNORM:
+    case VK_FORMAT_R16G16_SFLOAT:
+    case VK_FORMAT_R16G16_UINT:
+    case VK_FORMAT_R32_SFLOAT:
+    case VK_FORMAT_R32_UINT:
+      return 4;
+    case VK_FORMAT_R16G16B16A16_UNORM:
+    case VK_FORMAT_R16G16B16A16_SNORM:
+    case VK_FORMAT_R16G16B16A16_SFLOAT:
+    case VK_FORMAT_R16G16B16A16_UINT:
+    case VK_FORMAT_R32G32_SFLOAT:
+    case VK_FORMAT_R32G32_UINT:
+      return 8;
+    default:
+      return 0;
+  }
+}
+
+uint32_t VulkanTextureCache::GatherDirectResolveTextures(
+    const DirectResolveDest& dest, uint32_t source_width_max,
+    uint32_t source_height_max,
+    std::array<VulkanTexture*, kMaxDirectResolveTextures>& textures_out,
+    DirectResolveTextureReject* reject_out,
+    std::array<DirectResolveTextureRows, kMaxDirectResolveTextures>*
+        rows_out) {
+  DirectResolveTextureReject first_reject =
+      DirectResolveTextureReject::kNoCandidate;
+  auto reject = [&](DirectResolveTextureReject reason) {
+    if (first_reject == DirectResolveTextureReject::kNoCandidate) {
+      first_reject = reason;
+    }
+  };
+  if (reject_out) {
+    *reject_out = DirectResolveTextureReject::kNoCandidate;
+  }
+  if (IsDrawResolutionScaled() || (dest.base_address & 0xFFF) ||
+      !dest.width || !dest.height || !dest.pitch_texels ||
+      (dest.pitch_texels & 31)) {
+    return 0;
+  }
+  const FormatInfo* dest_format_info = FormatInfo::Get(dest.format);
+  if ((dest_format_info->bits_per_pixel != 32 &&
+       dest_format_info->bits_per_pixel != 64) ||
+      dest_format_info->block_width != 1 ||
+      dest_format_info->block_height != 1) {
+    if (reject_out) {
+      *reject_out = DirectResolveTextureReject::kFormat;
+    }
+    return 0;
+  }
+  const uint32_t bytes_per_texel = dest_format_info->bits_per_pixel >> 3;
+  // The raw copy load shader for the texel size - the host texel is the guest
+  // texel (with the endian swap done by the resolve undone).
+  const LoadShaderIndex raw_load_shader = bytes_per_texel == 8
+                                              ? kLoadShaderIndex64bpb
+                                              : kLoadShaderIndex32bpb;
+  uint32_t base_page = (dest.base_address >> 12) & 0x1FFFF;
+
+  // Gather the textures that would load exactly the texels written by the
+  // resolve, in the same order, with a raw copy (the same endian swap as the
+  // one done by the resolve undoing it).
+  uint32_t texture_count = 0;
+  // vulkan_direct_rt_to_texture_blit_extended, partial coverage (blits only):
+  // also the textures of which the resolve writes only a part of the rows -
+  // starting below the destination of the resolve (a whole number of 32-row
+  // macro tile rows, which are stored contiguously with the same addressing
+  // within each, so the row 32 * n + y of the texture is the row y of the
+  // resolved area), or taller than the resolved area. They can be updated
+  // only if up to date before the resolve (the other rows are preserved).
+  const bool partial_allowed =
+      rows_out != nullptr && dest.transfer != DirectResolveTransfer::kImageCopy &&
+      cvars::vulkan_direct_rt_to_texture_blit_resolve &&
+      (cvars::vulkan_direct_rt_to_texture_blit_extended & (1 << 4)) != 0;
+  auto indexed_begin = direct_resolve_textures_.lower_bound(
+      partial_allowed
+          ? base_page - std::min(base_page, direct_resolve_max_base_span_pages_)
+          : base_page);
+  auto indexed_end = direct_resolve_textures_.upper_bound(base_page);
+  for (auto it = indexed_begin;
+       it != indexed_end && texture_count < kMaxDirectResolveTextures; ++it) {
+    VulkanTexture& texture = *it->second;
+    const TextureKey& key = texture.key();
+    const uint32_t texture_page = it->first;
+    if (texture_page != base_page) {
+      // Only a candidate if the destination of the resolve is inside it.
+      if ((uint64_t(texture_page) << 12) + texture.GetGuestBaseSize() <=
+          (uint64_t(base_page) << 12)) {
+        continue;
+      }
+    }
+    if (!key.is_valid || key.base_page != texture_page ||
+        key.dimension != xenos::DataDimension::k2DOrStacked ||
+        key.GetDepthOrArraySize() != 1 || !key.tiled || key.scaled_resolve ||
+        key.signed_separate || key.mip_max_level != 0 ||
+        texture.force_load_3d_tiling()) {
+      reject(DirectResolveTextureReject::kKey);
+      continue;
+    }
+    if (key.format != dest.format || key.endianness != dest.endianness) {
+      reject(DirectResolveTextureReject::kFormat);
+      continue;
+    }
+    uint32_t width = key.GetWidth(), height = key.GetHeight();
+    // Every texel of the texture must have been written by the resolve,
+    // unless the rest of the texture can be preserved (partial coverage in
+    // height/offset or width, such as predicated tiling or dynamic shadow
+    // maps resolved into a larger backing texture with matching pitch).
+    const bool partial =
+        texture_page != base_page || height > dest.height || width > dest.width;
+    const uint32_t col_count = std::min(width, dest.width);
+    if (!col_count || col_count > source_width_max ||
+        (partial ? !partial_allowed : height > source_height_max)) {
+      reject(DirectResolveTextureReject::kSize);
+      continue;
+    }
+    const texture_util::TextureGuestLayout& guest_layout =
+        texture.guest_layout();
+    // The base level must not be in a packed mip tail (stored at an offset),
+    // and must be addressed with the same pitch as the resolve destination.
+    if (guest_layout.packed_level == 0 ||
+        guest_layout.base.row_pitch_bytes !=
+            dest.pitch_texels * bytes_per_texel) {
+      reject(DirectResolveTextureReject::kLayout);
+      continue;
+    }
+    DirectResolveTextureRows rows = {0, height, col_count};
+    if (partial) {
+      // The resolve destination must be the start of a macro tile row of the
+      // texture, and all the rows of the texture written by the resolve must
+      // be available in the source.
+      const uint64_t offset_bytes = uint64_t(base_page - texture_page) << 12;
+      const uint64_t macro_tile_row_bytes =
+          uint64_t(dest.pitch_texels) * bytes_per_texel * 32;
+      if (offset_bytes % macro_tile_row_bytes) {
+        reject(DirectResolveTextureReject::kSize);
+        continue;
+      }
+      const uint64_t row_first = offset_bytes / macro_tile_row_bytes * 32;
+      if (row_first >= height) {
+        reject(DirectResolveTextureReject::kSize);
+        continue;
+      }
+      rows.first = uint32_t(row_first);
+      rows.count = std::min(dest.height, height - rows.first);
+      if (!rows.count || rows.count > source_height_max) {
+        reject(DirectResolveTextureReject::kSize);
+        continue;
+      }
+    }
+    if (dest.transfer == DirectResolveTransfer::kImageCopy) {
+      // Loaded as a raw copy into the same host format as the source (so the
+      // image copy moves exactly the guest bits).
+      const HostFormatPair& host_format_pair = GetHostFormatPair(key);
+      const HostFormat& host_format = host_format_pair.format_unsigned;
+      if (host_format.load_shader != raw_load_shader ||
+          host_format.block_compressed ||
+          host_format.format != dest.source_format ||
+          GetDirectResolveFormatTexelSize(host_format.format) !=
+              bytes_per_texel ||
+          GetDirectResolveFormatTexelSize(dest.source_format) !=
+              bytes_per_texel) {
+        reject(DirectResolveTextureReject::kHostFormat);
+        continue;
+      }
+    } else {
+      // Drawn to as a color attachment, with the load conversion reproduced
+      // by the fragment shader.
+      DirectResolveBlitEncoding blit_encoding;
+      if (!GetDirectResolveBlitEncoding(texture, dest, blit_encoding)) {
+        reject(DirectResolveTextureReject::kHostFormat);
+        continue;
+      }
+    }
+#if XE_PLATFORM_ANDROID
+    // Android Halo overrides of loading (see
+    // LoadTextureDataFromResidentMemoryImpl and Initialize) producing data
+    // different than a raw copy.
+    {
+      const AndroidHaloExperiment& android_experiment =
+          GetAndroidHaloExperiment();
+      if (android_experiment.rgba8_texture_pattern ||
+          (android_experiment.tex_endian_mode != 0 &&
+           AndroidHaloIsDxtEndianTestFormat(key.format)) ||
+          (android_experiment.scene_rgba8_texture_endian_8in16 &&
+           key.base_page == 0x2354 &&
+           key.format == xenos::TextureFormat::k_8_8_8_8 &&
+           key.endianness == xenos::Endian::k8in32)) {
+        reject(DirectResolveTextureReject::kAndroid);
+        continue;
+      }
+    }
+#endif
+    if (partial) {
+      // The rows not written by the resolve must be up to date - either now
+      // (before the resolve invalidates the textures in its range), or as
+      // captured by CaptureDirectResolvePartialValidity for this resolve.
+      if (texture.direct_resolve_partial_valid_serial_ !=
+              direct_resolve_partial_serial_ &&
+          texture.base_outdated_lockless()) {
+        reject(DirectResolveTextureReject::kNotUpToDate);
+        continue;
+      }
+    }
+    if (rows_out) {
+      (*rows_out)[texture_count] = rows;
+    }
+    textures_out[texture_count++] = &texture;
+  }
+  if (reject_out) {
+    *reject_out =
+        texture_count ? DirectResolveTextureReject::kNone : first_reject;
+  }
+  return texture_count;
+}
+
+uint32_t VulkanTextureCache::CountDirectResolveTextures(
+    const DirectResolveDest& dest, uint32_t source_width_max,
+    uint32_t source_height_max, DirectResolveTextureReject* reject_out) {
+  std::array<VulkanTexture*, kMaxDirectResolveTextures> textures;
+  std::array<DirectResolveTextureRows, kMaxDirectResolveTextures> rows;
+  return GatherDirectResolveTextures(dest, source_width_max, source_height_max,
+                                     textures, reject_out, &rows);
+}
+
+void VulkanTextureCache::CaptureDirectResolvePartialValidity(
+    const DirectResolveDest& dest, uint32_t source_width_max,
+    uint32_t source_height_max) {
+  // Whatever was captured for the previous resolve is not valid anymore.
+  ++direct_resolve_partial_serial_;
+  if (dest.transfer == DirectResolveTransfer::kImageCopy ||
+      !cvars::vulkan_direct_rt_to_texture_blit_resolve ||
+      !(cvars::vulkan_direct_rt_to_texture_blit_extended & (1 << 4))) {
+    return;
+  }
+  // The textures gathered now are those up to date at this point (nothing
+  // has the current serial yet).
+  std::array<VulkanTexture*, kMaxDirectResolveTextures> textures;
+  std::array<DirectResolveTextureRows, kMaxDirectResolveTextures> rows;
+  uint32_t texture_count = GatherDirectResolveTextures(
+      dest, source_width_max, source_height_max, textures, nullptr, &rows);
+  for (uint32_t i = 0; i < texture_count; ++i) {
+    textures[i]->direct_resolve_partial_valid_serial_ =
+        direct_resolve_partial_serial_;
+  }
+}
+
+bool VulkanTextureCache::IsAnyOtherTextureInRange(
+    uint32_t start, uint32_t end, VulkanTexture* const* excluded,
+    uint32_t excluded_count) const {
+  if (start >= end) {
+    return false;
+  }
+  auto is_excluded = [&](const VulkanTexture* texture) {
+    for (uint32_t i = 0; i < excluded_count; ++i) {
+      if (excluded[i] == texture) {
+        return true;
+      }
+    }
+    return false;
+  };
+  uint32_t start_page = start >> 12;
+  uint32_t end_page = (end - 1) >> 12;
+  // Base levels.
+  {
+    uint32_t lookback_page =
+        start_page - std::min(start_page, direct_resolve_max_base_span_pages_);
+    for (auto it = direct_resolve_textures_.lower_bound(lookback_page);
+         it != direct_resolve_textures_.end() && it->first <= end_page; ++it) {
+      const VulkanTexture* texture = it->second;
+      uint32_t texture_start = it->first << 12;
+      uint32_t texture_size = texture->GetGuestBaseSize();
+      if (!texture_size) {
+        // Unknown extent - be conservative.
+        texture_size = 1;
+      }
+      uint64_t texture_end = uint64_t(texture_start) + texture_size;
+      if (texture_start < end && texture_end > start && !is_excluded(texture)) {
+        return true;
+      }
+    }
+  }
+  // Separately stored mips (a texture whose mips overlap is never one of the
+  // directly updated ones, those have no mips).
+  {
+    uint32_t lookback_page =
+        start_page - std::min(start_page, direct_resolve_max_mips_span_pages_);
+    for (auto it = direct_resolve_mip_textures_.lower_bound(lookback_page);
+         it != direct_resolve_mip_textures_.end() && it->first <= end_page;
+         ++it) {
+      const VulkanTexture* texture = it->second;
+      uint32_t texture_start = it->first << 12;
+      uint64_t texture_end =
+          uint64_t(texture_start) + std::max(texture->GetGuestMipsSize(), 1u);
+      if (texture_start < end && texture_end > start) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+VulkanTextureCache::DirectResolveSkipCheck
+VulkanTextureCache::CheckDirectResolveSkip(const DirectResolveDest& dest,
+                                           uint32_t extent_start,
+                                           uint32_t extent_length,
+                                           uint32_t source_width_max,
+                                           uint32_t source_height_max) {
+  extent_start &= 0x1FFFFFFF;
+  if (direct_resolve_skip_blocked_keys_.count(
+          GetDirectResolveSkipBlockKey(dest))) {
+    return DirectResolveSkipCheck::kBlockedPage;
+  }
+  std::array<VulkanTexture*, kMaxDirectResolveTextures> textures;
+  std::array<DirectResolveTextureRows, kMaxDirectResolveTextures> rows;
+  uint32_t texture_count = GatherDirectResolveTextures(
+      dest, source_width_max, source_height_max, textures, nullptr, &rows);
+  if (!texture_count) {
+    return DirectResolveSkipCheck::kNoTexture;
+  }
+  // Every texture that may read the memory written by the resolve must be one
+  // of the directly updated ones - otherwise it would be invalidated and
+  // reloaded from the memory not written by the resolve.
+  // With vulkan_direct_rt_to_texture_resolve_skip_allow_overlap, the other
+  // textures are not a reason not to skip - games reuse scratch addresses for
+  // resolves in different formats within a frame, leaving textures of the
+  // other formats in the cache that are not sampled until their own resolve
+  // rewrites the range. They are invalidated as usual (MarkRangeAsResolved),
+  // and if one is actually loaded from the range before it is rewritten,
+  // CheckLoadAgainstSkippedResolves counts a stale load of the page and the
+  // format of the resolve (blocking them from being skipped again at
+  // vulkan_direct_rt_to_texture_resolve_skip_stale_limit).
+  uint32_t extent_end = uint32_t(std::min(
+      uint64_t(extent_start) + extent_length, uint64_t(0x20000000)));
+  bool other_textures_overlap = IsAnyOtherTextureInRange(
+      extent_start, extent_end, textures.data(), texture_count);
+  if (other_textures_overlap &&
+      !cvars::vulkan_direct_rt_to_texture_resolve_skip_allow_overlap) {
+    return DirectResolveSkipCheck::kOverlap;
+  }
+  // The skipped range must be trackable (otherwise a later stale load would
+  // not be detected).
+  if (direct_resolve_skipped_ranges_.size() >= kMaxSkippedResolveRanges) {
+    bool already_tracked = false;
+    for (const SkippedResolveRange& range : direct_resolve_skipped_ranges_) {
+      if (range.start <= extent_start && range.end >= extent_end) {
+        already_tracked = true;
+        break;
+      }
+    }
+    if (!already_tracked) {
+      return DirectResolveSkipCheck::kRingFull;
+    }
+  }
+  return other_textures_overlap ? DirectResolveSkipCheck::kAllowedWithOverlap
+                                : DirectResolveSkipCheck::kAllowed;
+}
+
+void VulkanTextureCache::RecordSkippedResolveMemoryWrite(
+    uint32_t start, uint32_t length, const DirectResolveDest& dest) {
+  uint32_t block_key = GetDirectResolveSkipBlockKey(dest);
+  start &= 0x1FFFFFFF;
+  uint32_t end =
+      uint32_t(std::min(uint64_t(start) + length, uint64_t(0x20000000)));
+  if (start >= end) {
+    return;
+  }
+  for (SkippedResolveRange& range : direct_resolve_skipped_ranges_) {
+    if (range.start <= start && range.end >= end) {
+      // Already stale there (keep the original block key as well - a load
+      // will count for it, the new one is recorded below if it differs).
+      if (range.block_key == block_key) {
+        return;
+      }
+    }
+  }
+  // The parts of the older ranges within the new one are superseded by it
+  // (the memory there is stale either way, and a load from it must count only
+  // for the latest resolve, whose data is the one missing in the memory - not
+  // also for the resolves of the other formats that have left larger or
+  // overlapping ranges at the same scratch address earlier, which would block
+  // them along with the one actually conflicting with the load; if an older
+  // resolve keeps causing stale loads in what remains of its range, it will
+  // be blocked on its own). This also keeps the list from growing when the
+  // same scratch addresses are resolved to with different extents every
+  // frame.
+  SubtractFromSkippedResolveRanges(start, end);
+  if (direct_resolve_skipped_ranges_.size() >= kMaxSkippedResolveRanges) {
+    // Checked by CheckDirectResolveSkip - only possible if already covered by
+    // an entry with a different block key. Be conservative: block this one.
+    direct_resolve_skip_blocked_keys_.insert(block_key);
+    return;
+  }
+  direct_resolve_skipped_ranges_.push_back({start, end, block_key});
+}
+
+void VulkanTextureCache::NoteResolveMemoryWritten(uint32_t start,
+                                                  uint32_t length) {
+  if (direct_resolve_skipped_ranges_.empty() || !length) {
+    return;
+  }
+  start &= 0x1FFFFFFF;
+  uint32_t end =
+      uint32_t(std::min(uint64_t(start) + length, uint64_t(0x20000000)));
+  if (start >= end) {
+    return;
+  }
+  // The written bytes are up to date again - trim them from the skipped
+  // ranges (a resolve of one format to a scratch address usually rewrites
+  // only a part of what a skipped resolve of a larger format has left stale
+  // there, and a load of exactly the rewritten part must not be treated as
+  // stale).
+  SubtractFromSkippedResolveRanges(start, end);
+}
+
+void VulkanTextureCache::SubtractFromSkippedResolveRanges(uint32_t start,
+                                                          uint32_t end) {
+  size_t range_count = direct_resolve_skipped_ranges_.size();
+  for (size_t i = 0; i < range_count;) {
+    uint32_t range_start = direct_resolve_skipped_ranges_[i].start;
+    uint32_t range_end = direct_resolve_skipped_ranges_[i].end;
+    if (range_end <= start || range_start >= end) {
+      ++i;
+      continue;
+    }
+    if (range_start >= start && range_end <= end) {
+      // Fully rewritten. The order does not matter - move the last range
+      // (possibly a tail appended below, which does not overlap the written
+      // range) here, and check it too if it is one of the original ranges.
+      direct_resolve_skipped_ranges_[i] = direct_resolve_skipped_ranges_.back();
+      direct_resolve_skipped_ranges_.pop_back();
+      range_count = std::min(range_count, direct_resolve_skipped_ranges_.size());
+      continue;
+    }
+    if (range_start < start && range_end > end) {
+      // Removed in the middle - two stale parts remain. If the second one
+      // can not be tracked, conservatively keep the range whole.
+      if (direct_resolve_skipped_ranges_.size() < kMaxSkippedResolveRanges) {
+        uint32_t range_block_key =
+            direct_resolve_skipped_ranges_[i].block_key;
+        direct_resolve_skipped_ranges_[i].end = start;
+        direct_resolve_skipped_ranges_.push_back(
+            {end, range_end, range_block_key});
+      }
+      ++i;
+      continue;
+    }
+    if (range_start < start) {
+      direct_resolve_skipped_ranges_[i].end = start;
+    } else {
+      direct_resolve_skipped_ranges_[i].start = end;
+    }
+    ++i;
+  }
+}
+
+void VulkanTextureCache::CheckLoadAgainstSkippedResolves(
+    const VulkanTexture& texture, bool load_base, bool load_mips) {
+  const TextureKey& key = texture.key();
+  std::pair<uint32_t, uint32_t> load_ranges[2];
+  uint32_t load_range_count = 0;
+  if (load_base) {
+    uint32_t base_start = uint32_t(key.base_page) << 12;
+    load_ranges[load_range_count++] = std::make_pair(
+        base_start, std::max(texture.GetGuestBaseSize(), 1u));
+  }
+  if (load_mips && key.mip_max_level) {
+    uint32_t mips_start = uint32_t(key.mip_page) << 12;
+    if (texture.GetGuestMipsSize()) {
+      load_ranges[load_range_count++] =
+          std::make_pair(mips_start, texture.GetGuestMipsSize());
+    }
+  }
+  for (uint32_t i = 0; i < load_range_count; ++i) {
+    uint64_t load_start = load_ranges[i].first;
+    uint64_t load_end = load_start + load_ranges[i].second;
+    for (auto it = direct_resolve_skipped_ranges_.begin();
+         it != direct_resolve_skipped_ranges_.end();) {
+      if (it->start < load_end && it->end > load_start) {
+        ++direct_resolve_skip_stale_loads_;
+        // The texture gets the previous contents of the memory once. If it
+        // has just been created (a cold cache after the first skipped resolve
+        // to its address), the next resolves will update it directly, and
+        // there will be no more stale loads - so the resolve (its base page
+        // and format) is blocked from skipping only when the stale loads
+        // repeat (a real aliasing conflict hits the limit on the next frame).
+        const uint32_t block_key = it->block_key;
+        const uint32_t stale_limit = std::max(
+            cvars::vulkan_direct_rt_to_texture_resolve_skip_stale_limit,
+            uint32_t(1));
+        uint32_t& stale_count = direct_resolve_skip_stale_counts_[block_key];
+        if (stale_count < UINT32_MAX) {
+          ++stale_count;
+        }
+        const bool blocked = stale_count >= stale_limit;
+        const bool newly_blocked =
+            blocked &&
+            direct_resolve_skip_blocked_keys_.insert(block_key).second;
+        static uint32_t stale_load_log_count = 0;
+        if ((newly_blocked || !blocked) && stale_load_log_count < 96) {
+          ++stale_load_log_count;
+          XELOGW(
+              "DirectResolve skip: texture load base=0x{:08X} fmt={} {}x{} "
+              "mips={} read skipped resolve range [0x{:08X}, 0x{:08X}) of the "
+              "resolve to page 0x{:05X} fmt={} - stale load ({}/{}{})",
+              uint32_t(key.base_page) << 12, uint32_t(key.format),
+              key.GetWidth(), key.GetHeight(), uint32_t(key.mip_max_level),
+              it->start, it->end, block_key >> 8, block_key & 0xFF,
+              std::min(stale_count, stale_limit), stale_limit,
+              blocked ? " - permanently blocked, resolves to this page in "
+                        "this format will always write the shared memory "
+                        "from now on"
+                      : " - still skipped, expected once for a texture "
+                        "created after the resolve");
+        }
+        // The memory stays stale until rewritten - but the range is dropped
+        // to keep the list short (if the resolve is still skipped, the next
+        // one records it again).
+        it = direct_resolve_skipped_ranges_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+}
+
+uint32_t VulkanTextureCache::DirectResolveFromImage(
+    const DirectResolveDest& dest, VkImage source_image, int32_t source_x,
+    int32_t source_y, uint32_t source_width_max, uint32_t source_height_max,
+    const std::function<void()>& prepare_source, bool& copy_failed_out) {
+  copy_failed_out = false;
+  if (source_image == VK_NULL_HANDLE || source_x < 0 || source_y < 0) {
+    return 0;
+  }
+  std::array<VulkanTexture*, kMaxDirectResolveTextures> textures;
+  uint32_t texture_count = GatherDirectResolveTextures(
+      dest, source_width_max, source_height_max, textures, nullptr);
+  if (!texture_count) {
+    return 0;
+  }
+
+  // Copy the source region directly into every texture. The source and the
+  // textures have the same host format holding exactly the guest bits
+  // (checked above), single-sampled, so a raw image to image copy of the texel
+  // blocks is exact.
+  DeferredCommandBuffer& command_buffer =
+      command_processor_.deferred_command_buffer();
+
+  // The source -> TRANSFER_SRC_OPTIMAL barrier is pushed by the caller.
+  prepare_source();
+  // The textures -> TRANSFER_DST_OPTIMAL (the whole single level and layer is
+  // overwritten, so transitioning from UNDEFINED, if not initialized yet, is
+  // fine). The usage is transitioned to sampling when they're bound.
+  for (uint32_t i = 0; i < texture_count; ++i) {
+    VulkanTexture& texture = *textures[i];
+    texture.MarkAsUsed();
+    VulkanTexture::Usage texture_old_usage =
+        texture.SetUsage(VulkanTexture::Usage::kTransferDestination);
+    if (texture_old_usage != VulkanTexture::Usage::kTransferDestination) {
+      VkPipelineStageFlags texture_src_stage_mask, texture_dst_stage_mask;
+      VkAccessFlags texture_src_access_mask, texture_dst_access_mask;
+      VkImageLayout texture_old_layout, texture_new_layout;
+      GetTextureUsageMasks(texture_old_usage, texture_src_stage_mask,
+                           texture_src_access_mask, texture_old_layout);
+      GetTextureUsageMasks(VulkanTexture::Usage::kTransferDestination,
+                           texture_dst_stage_mask, texture_dst_access_mask,
+                           texture_new_layout);
+      command_processor_.PushImageMemoryBarrier(
+          texture.image(), ui::vulkan::util::InitializeSubresourceRange(),
+          texture_src_stage_mask, texture_dst_stage_mask,
+          texture_src_access_mask, texture_dst_access_mask, texture_old_layout,
+          texture_new_layout);
+    }
+  }
+  command_processor_.SubmitBarriers(true);
+  for (uint32_t i = 0; i < texture_count; ++i) {
+    VulkanTexture& texture = *textures[i];
+    const TextureKey& key = texture.key();
+    VkImageCopy texture_copy_region;
+    texture_copy_region.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    texture_copy_region.srcSubresource.mipLevel = 0;
+    texture_copy_region.srcSubresource.baseArrayLayer = 0;
+    texture_copy_region.srcSubresource.layerCount = 1;
+    texture_copy_region.srcOffset.x = source_x;
+    texture_copy_region.srcOffset.y = source_y;
+    texture_copy_region.srcOffset.z = 0;
+    texture_copy_region.dstSubresource = texture_copy_region.srcSubresource;
+    texture_copy_region.dstOffset.x = 0;
+    texture_copy_region.dstOffset.y = 0;
+    texture_copy_region.dstOffset.z = 0;
+    texture_copy_region.extent.width = key.GetWidth();
+    texture_copy_region.extent.height = key.GetHeight();
+    texture_copy_region.extent.depth = 1;
+    command_buffer.CmdVkCopyImage(
+        source_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, texture.image(),
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &texture_copy_region);
+  }
+
+  // The base level now has the data of the resolve - make it up to date and
+  // watch the memory again, as LoadTextureData does after loading.
+  {
+    auto global_lock = xe::global_critical_region::Acquire();
+    for (uint32_t i = 0; i < texture_count; ++i) {
+      textures[i]->MakeUpToDateAndWatch(global_lock);
+    }
+  }
+  for (uint32_t i = 0; i < texture_count; ++i) {
+    textures[i]->LogAction("Direct-resolved");
+  }
+  return texture_count;
+}
+
+// Host formats a direct resolve blit can draw to (the unsigned host formats
+// of k_8_8_8_8, k_2_10_10_10, k_16_16 and k_16_16_16_16 and their float16
+// fallbacks, the float16 of k_16_16_16_16_FLOAT, and the float32 that k_24_8
+// and k_24_8_FLOAT are converted to).
+static bool IsDirectResolveBlitTargetFormat(VkFormat format) {
+  switch (format) {
+    case VK_FORMAT_R32_SFLOAT:
+    case VK_FORMAT_R8G8B8A8_UNORM:
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+    case VK_FORMAT_R16G16_UNORM:
+    case VK_FORMAT_R16G16B16A16_UNORM:
+    case VK_FORMAT_R16G16_SFLOAT:
+    case VK_FORMAT_R16G16B16A16_SFLOAT:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool VulkanTextureCache::GetDirectResolveBlitEncoding(
+    const VulkanTexture& texture, const DirectResolveDest& dest,
+    DirectResolveBlitEncoding& encoding_out) const {
+  if (!texture.supports_direct_blit_attachment_) {
+    return false;
+  }
+  const TextureKey& key = texture.key();
+  // The image is created in the unsigned format when the texture is not a
+  // separate signed one (checked by the caller), and the base is loaded with
+  // the unsigned load shader.
+  const HostFormat& host_format = GetHostFormatPair(key).format_unsigned;
+  if (host_format.block_compressed) {
+    return false;
+  }
+  switch (dest.transfer) {
+    case DirectResolveTransfer::kBlitUNormTexels:
+      // The memory would contain the texels of the source host format, loaded
+      // back as they are - writing the same normalized values to the same
+      // UNORM format gives the same texels.
+      if (host_format.load_shader != kLoadShaderIndex32bpb ||
+          host_format.format != dest.source_format ||
+          (host_format.format != VK_FORMAT_R8G8B8A8_UNORM &&
+           host_format.format != VK_FORMAT_A2B10G10R10_UNORM_PACK32)) {
+        return false;
+      }
+      encoding_out = DirectResolveBlitEncoding::kUNorm;
+      return true;
+    case DirectResolveTransfer::kBlitUNorm16:
+      switch (key.format) {
+        case xenos::TextureFormat::k_16_16:
+          if (host_format.load_shader == kLoadShaderIndex32bpb &&
+              host_format.format == VK_FORMAT_R16G16_UNORM) {
+            encoding_out = DirectResolveBlitEncoding::kUNorm;
+            return true;
+          }
+          if (host_format.load_shader == kLoadShaderIndexRG16UNormToFloat &&
+              host_format.format == VK_FORMAT_R16G16_SFLOAT) {
+            encoding_out = DirectResolveBlitEncoding::kUNorm16ToHalf;
+            return true;
+          }
+          return false;
+        case xenos::TextureFormat::k_16_16_16_16:
+          if (host_format.load_shader == kLoadShaderIndex64bpb &&
+              host_format.format == VK_FORMAT_R16G16B16A16_UNORM) {
+            encoding_out = DirectResolveBlitEncoding::kUNorm;
+            return true;
+          }
+          if (host_format.load_shader == kLoadShaderIndexRGBA16UNormToFloat &&
+              host_format.format == VK_FORMAT_R16G16B16A16_SFLOAT) {
+#if XE_PLATFORM_ANDROID
+            // The diagnostic pattern load shader replaces the loaded data
+            // (rgba16_safe_texture_load does the same conversion as the
+            // normal one).
+            if (GetAndroidHaloExperiment().rgba16_texture_pattern) {
+              return false;
+            }
+#endif
+            encoding_out = DirectResolveBlitEncoding::kUNorm16ToHalf;
+            return true;
+          }
+          return false;
+        default:
+          return false;
+      }
+    case DirectResolveTransfer::kBlitDepth:
+      // The memory would contain the depth in the upper 24 bits, converted to
+      // float32 by the load shader of the format of the texture (checked by
+      // the caller to be the destination format of the resolve) - the
+      // fragment shader writes the result of the same conversion.
+      if (host_format.format != VK_FORMAT_R32_SFLOAT) {
+        return false;
+      }
+      if (!((key.format == xenos::TextureFormat::k_24_8 &&
+             host_format.load_shader == kLoadShaderIndexDepthUnorm) ||
+            (key.format == xenos::TextureFormat::k_24_8_FLOAT &&
+             host_format.load_shader == kLoadShaderIndexDepthFloat))) {
+        return false;
+      }
+      encoding_out = DirectResolveBlitEncoding::kUNorm;
+      return true;
+    case DirectResolveTransfer::kBlitFloat16:
+      // The memory would contain the float16 components packed by the
+      // resolve, loaded back as they are (a raw 64bpb copy with the endian
+      // swap of the resolve undone) to the float16 host format - the fragment
+      // shader writes the same float16 values.
+      if (key.format != xenos::TextureFormat::k_16_16_16_16_FLOAT ||
+          host_format.load_shader != kLoadShaderIndex64bpb ||
+          host_format.format != VK_FORMAT_R16G16B16A16_SFLOAT) {
+        return false;
+      }
+      encoding_out = DirectResolveBlitEncoding::kUNorm;
+      return true;
+    default:
+      return false;
+  }
+}
+
+VkRenderPass VulkanTextureCache::GetDirectResolveBlitRenderPass(
+    VkFormat format, bool preserve) {
+  std::unordered_map<uint32_t, VkRenderPass>& render_passes =
+      preserve ? direct_blit_preserve_render_passes_
+               : direct_blit_render_passes_;
+  auto render_pass_it = render_passes.find(uint32_t(format));
+  if (render_pass_it != render_passes.end()) {
+    return render_pass_it->second;
+  }
+  const ui::vulkan::VulkanDevice* const vulkan_device =
+      command_processor_.GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+  // The whole texture is overwritten - nothing to load (no tile loads on
+  // tile-based GPUs), and the previous contents and layout don't matter. The
+  // image is left ready for sampling.
+  VkAttachmentDescription attachment = {};
+  attachment.format = format;
+  attachment.samples = VK_SAMPLE_COUNT_1_BIT;
+  attachment.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+  attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+  attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+  attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+  attachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  attachment.finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  if (preserve) {
+    // Only a part of the rows is overwritten (the render area) - the rest of
+    // the texture, which DirectResolveBlit transitions to the layout for
+    // sampling if needed, must be kept.
+    attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    attachment.initialLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  }
+  VkAttachmentReference color_attachment;
+  color_attachment.attachment = 0;
+  color_attachment.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+  VkSubpassDescription subpass = {};
+  subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+  subpass.colorAttachmentCount = 1;
+  subpass.pColorAttachments = &color_attachment;
+  // Explicit dependencies instead of image memory barriers around the pass:
+  // wait for any previous usage of the texture (VulkanTexture::Usage -
+  // sampling by guest draws or by the presentation, or a transfer write by
+  // loading or a direct resolve copy), and make the sampling by guest draws
+  // (the usage the texture is left in) wait for the attachment writes.
+  VkSubpassDependency dependencies[2];
+  dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+  dependencies[0].dstSubpass = 0;
+  dependencies[0].srcStageMask = guest_shader_pipeline_stages_ |
+                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT;
+  dependencies[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+  dependencies[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT |
+                                  VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                  VK_ACCESS_TRANSFER_WRITE_BIT;
+  dependencies[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+  if (preserve) {
+    dependencies[0].dstAccessMask |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
+  }
+  dependencies[0].dependencyFlags = 0;
+  dependencies[1].srcSubpass = 0;
+  dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+  dependencies[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+  dependencies[1].dstStageMask =
+      guest_shader_pipeline_stages_ | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+  dependencies[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+  dependencies[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+  dependencies[1].dependencyFlags = 0;
+  VkRenderPassCreateInfo render_pass_create_info = {};
+  render_pass_create_info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+  render_pass_create_info.attachmentCount = 1;
+  render_pass_create_info.pAttachments = &attachment;
+  render_pass_create_info.subpassCount = 1;
+  render_pass_create_info.pSubpasses = &subpass;
+  render_pass_create_info.dependencyCount =
+      uint32_t(xe::countof(dependencies));
+  render_pass_create_info.pDependencies = dependencies;
+  VkRenderPass render_pass = VK_NULL_HANDLE;
+  if (dfn.vkCreateRenderPass(device, &render_pass_create_info, nullptr,
+                             &render_pass) != VK_SUCCESS) {
+    XELOGE(
+        "VulkanTextureCache: Failed to create the direct resolve blit render "
+        "pass for Vulkan format {} (preserve {})",
+        uint32_t(format), uint32_t(preserve));
+    render_pass = VK_NULL_HANDLE;
+  }
+  // Stored even if failed not to try to create it again.
+  render_passes.emplace(uint32_t(format), render_pass);
+  return render_pass;
+}
+
+uint32_t VulkanTextureCache::DirectResolveBlit(
+    const DirectResolveDest& dest, uint32_t source_width_max,
+    uint32_t source_height_max,
+    const std::function<bool(const DirectResolveBlitTarget&)>& draw,
+    bool& blit_failed_out) {
+  blit_failed_out = false;
+  if (dest.transfer == DirectResolveTransfer::kImageCopy) {
+    return 0;
+  }
+  std::array<VulkanTexture*, kMaxDirectResolveTextures> textures;
+  std::array<DirectResolveTextureRows, kMaxDirectResolveTextures> texture_rows;
+  uint32_t texture_count = GatherDirectResolveTextures(
+      dest, source_width_max, source_height_max, textures, nullptr,
+      &texture_rows);
+  // The validity captured by CaptureDirectResolvePartialValidity for this
+  // resolve has been used to gather the textures - don't let it be used for
+  // anything else.
+  ++direct_resolve_partial_serial_;
+  if (!texture_count) {
+    return 0;
+  }
+
+  const ui::vulkan::VulkanDevice* const vulkan_device =
+      command_processor_.GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+
+  std::array<VulkanTexture*, kMaxDirectResolveTextures> textures_updated;
+  uint32_t texture_updated_count = 0;
+  for (uint32_t i = 0; i < texture_count; ++i) {
+    VulkanTexture& texture = *textures[i];
+    const TextureKey& key = texture.key();
+    DirectResolveBlitTarget target;
+    if (!GetDirectResolveBlitEncoding(texture, dest, target.encoding)) {
+      blit_failed_out = true;
+      continue;
+    }
+    target.format = GetHostFormatPair(key).format_unsigned.format;
+    target.width = key.GetWidth();
+    target.height = key.GetHeight();
+    target.row_first = texture_rows[i].first;
+    target.row_count = texture_rows[i].count;
+    target.col_count = texture_rows[i].col_count;
+    // Whether only a part of the texture is written, and the rest of the
+    // texture (up to date before the resolve) must be preserved.
+    const bool preserve = target.row_first != 0 ||
+                          target.row_count != target.height ||
+                          target.col_count != target.width;
+    target.preserve = preserve;
+    target.render_pass =
+        GetDirectResolveBlitRenderPass(target.format, preserve);
+    if (target.render_pass == VK_NULL_HANDLE) {
+      blit_failed_out = true;
+      continue;
+    }
+    if (texture.direct_blit_view_ == VK_NULL_HANDLE) {
+      VkImageViewCreateInfo view_create_info = {};
+      view_create_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+      view_create_info.image = texture.image();
+      view_create_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+      view_create_info.format = target.format;
+      view_create_info.components.r = VK_COMPONENT_SWIZZLE_IDENTITY;
+      view_create_info.components.g = VK_COMPONENT_SWIZZLE_IDENTITY;
+      view_create_info.components.b = VK_COMPONENT_SWIZZLE_IDENTITY;
+      view_create_info.components.a = VK_COMPONENT_SWIZZLE_IDENTITY;
+      view_create_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+      view_create_info.subresourceRange.baseMipLevel = 0;
+      view_create_info.subresourceRange.levelCount = 1;
+      view_create_info.subresourceRange.baseArrayLayer = 0;
+      view_create_info.subresourceRange.layerCount = 1;
+      if (dfn.vkCreateImageView(device, &view_create_info, nullptr,
+                                &texture.direct_blit_view_) != VK_SUCCESS) {
+        XELOGE(
+            "VulkanTextureCache: Failed to create a direct resolve blit "
+            "attachment view for Vulkan format {}",
+            uint32_t(target.format));
+        texture.direct_blit_view_ = VK_NULL_HANDLE;
+        blit_failed_out = true;
+        continue;
+      }
+    }
+    // The two render pass variants are not compatible with each other - a
+    // framebuffer for each.
+    VkFramebuffer& texture_framebuffer =
+        preserve ? texture.direct_blit_preserve_framebuffer_
+                 : texture.direct_blit_framebuffer_;
+    if (texture_framebuffer == VK_NULL_HANDLE) {
+      VkFramebufferCreateInfo framebuffer_create_info = {};
+      framebuffer_create_info.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+      framebuffer_create_info.renderPass = target.render_pass;
+      framebuffer_create_info.attachmentCount = 1;
+      framebuffer_create_info.pAttachments = &texture.direct_blit_view_;
+      framebuffer_create_info.width = target.width;
+      framebuffer_create_info.height = target.height;
+      framebuffer_create_info.layers = 1;
+      if (dfn.vkCreateFramebuffer(device, &framebuffer_create_info, nullptr,
+                                  &texture_framebuffer) != VK_SUCCESS) {
+        XELOGE(
+            "VulkanTextureCache: Failed to create a {}x{} direct resolve blit "
+            "framebuffer for Vulkan format {}",
+            target.width, target.height, uint32_t(target.format));
+        texture_framebuffer = VK_NULL_HANDLE;
+        blit_failed_out = true;
+        continue;
+      }
+    }
+    target.framebuffer = texture_framebuffer;
+    texture.MarkAsUsed();
+    if (preserve) {
+      // The render pass loads the texture from the layout for sampling -
+      // transition to it from the transfer destination usage left by loading
+      // (the barrier is submitted by the draw callback before the render
+      // pass, whose dependency makes the attachment access wait for the
+      // sampling). An up to date texture has been loaded, so its usage can't
+      // be undefined.
+      VulkanTexture::Usage old_usage =
+          texture.SetUsage(VulkanTexture::Usage::kGuestShaderSampled);
+      if (old_usage == VulkanTexture::Usage::kUndefined) {
+        texture.SetUsage(old_usage);
+        blit_failed_out = true;
+        continue;
+      }
+      if (old_usage == VulkanTexture::Usage::kTransferDestination) {
+        VkPipelineStageFlags src_stage_mask, dst_stage_mask;
+        VkAccessFlags src_access_mask, dst_access_mask;
+        VkImageLayout old_layout, new_layout;
+        GetTextureUsageMasks(old_usage, src_stage_mask, src_access_mask,
+                             old_layout);
+        GetTextureUsageMasks(VulkanTexture::Usage::kGuestShaderSampled,
+                             dst_stage_mask, dst_access_mask, new_layout);
+        command_processor_.PushImageMemoryBarrier(
+            texture.image(), ui::vulkan::util::InitializeSubresourceRange(),
+            src_stage_mask, dst_stage_mask, src_access_mask, dst_access_mask,
+            old_layout, new_layout);
+      }
+    }
+    if (!draw(target)) {
+      blit_failed_out = true;
+      continue;
+    }
+    // The render pass has left the image in SHADER_READ_ONLY_OPTIMAL, with a
+    // dependency making the guest shader stages wait for the attachment
+    // writes - exactly the synchronization state of the sampled usage (the
+    // previous usage has been handled by the render pass dependency and the
+    // UNDEFINED initial layout, no barrier is needed).
+    texture.SetUsage(VulkanTexture::Usage::kGuestShaderSampled);
+    textures_updated[texture_updated_count++] = &texture;
+  }
+
+  // The base level now has the data of the resolve - make it up to date and
+  // watch the memory again, as LoadTextureData does after loading.
+  if (texture_updated_count) {
+    auto global_lock = xe::global_critical_region::Acquire();
+    for (uint32_t i = 0; i < texture_updated_count; ++i) {
+      textures_updated[i]->MakeUpToDateAndWatch(global_lock);
+    }
+  }
+  for (uint32_t i = 0; i < texture_updated_count; ++i) {
+    textures_updated[i]->LogAction("Direct-resolved (blit)");
+  }
+  return texture_updated_count;
+}
+
 bool VulkanTextureCache::IsScaledResolveSupportedForFormat(
     TextureKey key) const {
   // Check if the format has a valid host format pair, meaning we can handle it
@@ -1465,6 +2499,13 @@ bool VulkanTextureCache::DumpAndroidCpuSwapTexture(
     uint32_t request_index, const TextureKey& key,
     const VulkanTexture& texture, uint32_t fetch_swizzle) {
 #if XE_PLATFORM_ANDROID
+  // Only run this CPU untile/hash dump when explicitly enabled. Running it
+  // unconditionally with dump_files=0 stalled the GPU command-processor thread
+  // for ~45 ms every 300 frames (every 10 seconds at 30 FPS).
+  if (!GetAndroidHaloExperiment().dump_files &&
+      !cvars::halo_android_gpu_frame_dumps) {
+    return false;
+  }
   // Fire at the early checkpoints, then every 300 swaps forever so dumps can
   // be captured at any later game state (menus, difficulty screen, gameplay).
   if (request_index != 120 && request_index != 240 && request_index != 360 &&
@@ -2065,6 +3106,43 @@ std::unique_ptr<TextureCache::Texture> VulkanTextureCache::CreateTexture(
   if (key.scaled_resolve && key.mip_max_level > 0) {
     image_create_info.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
   }
+  // vulkan_direct_rt_to_texture_blit_resolve: the textures that
+  // GatherDirectResolveTextures may select (2D, tiled, unscaled, a single
+  // level, not a separate signed one) in the formats direct resolve blits
+  // write are created as color attachments, so resolves needing a conversion
+  // can be drawn to them directly. The color attachment usage is used rather
+  // than the storage one because the storage usage disables the framebuffer
+  // compression (UBWC) of the image for all its later sampling on Qualcomm
+  // Adreno. With a mutable format, the other format must be attachable too,
+  // unless the usage of its views can be limited to sampling.
+  bool direct_blit_attachment = false;
+  if (cvars::vulkan_direct_rt_to_texture_blit_resolve &&
+      key.dimension == xenos::DataDimension::k2DOrStacked &&
+      depth_or_array_size == 1 && key.tiled && !key.scaled_resolve &&
+      !key.signed_separate && key.mip_max_level == 0 &&
+      (key.format == xenos::TextureFormat::k_8_8_8_8 ||
+       key.format == xenos::TextureFormat::k_2_10_10_10 ||
+       key.format == xenos::TextureFormat::k_16_16 ||
+       key.format == xenos::TextureFormat::k_16_16_16_16 ||
+       // vulkan_direct_rt_to_texture_blit_extended: 2_10_10_10_FLOAT to
+       // 16_16_16_16_FLOAT resolve destinations.
+       ((cvars::vulkan_direct_rt_to_texture_blit_extended & (1 << 2)) &&
+        key.format == xenos::TextureFormat::k_16_16_16_16_FLOAT) ||
+       // vulkan_direct_rt_to_texture_blit_depth: depth resolve destinations
+       // (float32 on the host).
+       (cvars::vulkan_direct_rt_to_texture_blit_depth &&
+        (key.format == xenos::TextureFormat::k_24_8 ||
+         key.format == xenos::TextureFormat::k_24_8_FLOAT))) &&
+      !host_format.format_unsigned.block_compressed &&
+      formats[0] == host_format.format_unsigned.format &&
+      IsDirectResolveBlitTargetFormat(formats[0]) &&
+      IsDirectBlitColorAttachmentFormat(formats[0]) &&
+      (formats[1] == VK_FORMAT_UNDEFINED ||
+       IsDirectBlitColorAttachmentFormat(formats[1]) ||
+       direct_blit_view_usage_supported_)) {
+    image_create_info.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    direct_blit_attachment = true;
+  }
   image_create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   image_create_info.queueFamilyIndexCount = 0;
   image_create_info.pQueueFamilyIndices = nullptr;
@@ -2089,11 +3167,47 @@ std::unique_ptr<TextureCache::Texture> VulkanTextureCache::CreateTexture(
   VmaAllocation allocation;
   if (vmaCreateImage(vma_allocator_, &image_create_info,
                      &allocation_create_info, &image, &allocation, nullptr)) {
-    return nullptr;
+    if (!direct_blit_attachment) {
+      return nullptr;
+    }
+    // The color attachment usage is only an optimization - don't lose the
+    // texture if the image can't be created with it.
+    image_create_info.usage &= ~VkImageUsageFlags(
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+    direct_blit_attachment = false;
+    if (vmaCreateImage(vma_allocator_, &image_create_info,
+                       &allocation_create_info, &image, &allocation,
+                       nullptr)) {
+      return nullptr;
+    }
+    static uint32_t direct_blit_attachment_failure_log_count = 0;
+    if (direct_blit_attachment_failure_log_count < 16) {
+      ++direct_blit_attachment_failure_log_count;
+      XELOGW(
+          "VulkanTextureCache: Failed to create a {}x{} texture of Vulkan "
+          "format {} with the color attachment usage for direct resolve "
+          "blits, created without it",
+          image_create_info.extent.width, image_create_info.extent.height,
+          uint32_t(image_create_info.format));
+    }
   }
 
-  return std::unique_ptr<Texture>(
-      new VulkanTexture(*this, key, image, allocation));
+  VulkanTexture* vulkan_texture =
+      new VulkanTexture(*this, key, image, allocation);
+  vulkan_texture->supports_direct_blit_attachment_ = direct_blit_attachment;
+  direct_resolve_textures_.emplace(uint32_t(key.base_page), vulkan_texture);
+  direct_resolve_max_base_span_pages_ =
+      std::max(direct_resolve_max_base_span_pages_,
+               (vulkan_texture->GetGuestBaseSize() + 0xFFF) >> 12);
+  if (key.mip_max_level && vulkan_texture->GetGuestMipsSize()) {
+    direct_resolve_mip_textures_.emplace(uint32_t(key.mip_page),
+                                         vulkan_texture);
+    direct_resolve_max_mips_span_pages_ =
+        std::max(direct_resolve_max_mips_span_pages_,
+                 (vulkan_texture->GetGuestMipsSize() + 0xFFF) >> 12);
+  }
+  vulkan_texture->direct_resolve_indexed_ = true;
+  return std::unique_ptr<Texture>(vulkan_texture);
 }
 
 bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
@@ -2101,6 +3215,10 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
                                                                bool load_mips) {
   VulkanTexture& vulkan_texture = static_cast<VulkanTexture&>(texture);
   TextureKey texture_key = vulkan_texture.key();
+
+  if (!direct_resolve_skipped_ranges_.empty()) {
+    CheckLoadAgainstSkippedResolves(vulkan_texture, load_base, load_mips);
+  }
 
   // Get the pipeline.
   const HostFormatPair& host_format_pair = GetHostFormatPair(texture_key);
@@ -3013,12 +4131,47 @@ VulkanTextureCache::VulkanTexture::VulkanTexture(
 }
 
 VulkanTextureCache::VulkanTexture::~VulkanTexture() {
+  if (direct_resolve_indexed_) {
+    VulkanTextureCache& indexing_texture_cache =
+        static_cast<VulkanTextureCache&>(texture_cache());
+    auto indexed_range =
+        indexing_texture_cache.direct_resolve_textures_.equal_range(
+            uint32_t(key().base_page));
+    for (auto it = indexed_range.first; it != indexed_range.second; ++it) {
+      if (it->second == this) {
+        indexing_texture_cache.direct_resolve_textures_.erase(it);
+        break;
+      }
+    }
+    // Not conditional on the mip page being indexed - the search is cheap and
+    // nothing else may be left pointing to this texture.
+    auto indexed_mip_range =
+        indexing_texture_cache.direct_resolve_mip_textures_.equal_range(
+            uint32_t(key().mip_page));
+    for (auto it = indexed_mip_range.first; it != indexed_mip_range.second;
+         ++it) {
+      if (it->second == this) {
+        indexing_texture_cache.direct_resolve_mip_textures_.erase(it);
+        break;
+      }
+    }
+  }
   const VulkanTextureCache& vulkan_texture_cache =
       static_cast<const VulkanTextureCache&>(texture_cache());
   const ui::vulkan::VulkanDevice* const vulkan_device =
       vulkan_texture_cache.command_processor_.GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
+  if (direct_blit_framebuffer_ != VK_NULL_HANDLE) {
+    dfn.vkDestroyFramebuffer(device, direct_blit_framebuffer_, nullptr);
+  }
+  if (direct_blit_preserve_framebuffer_ != VK_NULL_HANDLE) {
+    dfn.vkDestroyFramebuffer(device, direct_blit_preserve_framebuffer_,
+                             nullptr);
+  }
+  if (direct_blit_view_ != VK_NULL_HANDLE) {
+    dfn.vkDestroyImageView(device, direct_blit_view_, nullptr);
+  }
   for (const auto& view_pair : views_) {
     dfn.vkDestroyImageView(device, view_pair.second, nullptr);
   }
@@ -3111,6 +4264,19 @@ VkImageView VulkanTextureCache::VulkanTexture::GetView(bool is_signed,
         view_create_info.subresourceRange.layerCount = 1;
       }
       break;
+  }
+  // The image of a direct resolve blit target has the color attachment usage,
+  // which a view inherits, but a view in the format of the other signedness
+  // may be only sampled, and its format may be not attachable.
+  VkImageViewUsageCreateInfo view_usage_create_info;
+  if (supports_direct_blit_attachment_ &&
+      vulkan_texture_cache.direct_blit_view_usage_supported_ &&
+      !vulkan_texture_cache.IsDirectBlitColorAttachmentFormat(format)) {
+    view_usage_create_info.sType =
+        VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
+    view_usage_create_info.pNext = nullptr;
+    view_usage_create_info.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+    view_create_info.pNext = &view_usage_create_info;
   }
   VkImageView view;
   if (dfn.vkCreateImageView(device, &view_create_info, nullptr, &view) !=
@@ -3309,6 +4475,26 @@ VulkanTextureCache::GetAllocatorMemoryUsage() const {
     result.heap_usage_bytes += budget.usage;
     result.heap_budget_bytes += budget.budget;
   }
+#if XE_PLATFORM_ANDROID
+  static const uint64_t physical_memory = []() -> uint64_t {
+    const long pages = sysconf(_SC_PHYS_PAGES);
+    const long page_size = sysconf(_SC_PAGESIZE);
+    return pages > 0 && page_size > 0 ? uint64_t(pages) * page_size : 0;
+  }();
+  const auto& properties = command_processor_.GetVulkanDevice()->properties();
+  if (UseAndroidAllocatorUsage(properties.deviceName, physical_memory,
+                               result.heap_usage_bytes)) {
+    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+    if (!logged.test_and_set(std::memory_order_relaxed)) {
+      XELOGW(
+          "Vulkan heap estimate {} MiB exceeds virtual device RAM {} MiB "
+          "on {}. Using VMA block usage for memory pressure.",
+          result.heap_usage_bytes >> 20, physical_memory >> 20,
+          properties.deviceName);
+    }
+    result.heap_usage_bytes = result.block_bytes;
+  }
+#endif
   return result;
 }
 
@@ -3335,6 +4521,50 @@ bool VulkanTextureCache::Initialize() {
   // Initialize to the best formats.
   for (size_t i = 0; i < xe::countof(host_formats_); ++i) {
     host_formats_[i] = kBestHostFormats[i];
+  }
+
+  // vulkan_direct_rt_to_texture_blit_resolve: which of the host formats of
+  // the possible direct resolve blit targets (and of the views of the other
+  // signedness of their mutable format images) can be color attachments.
+  {
+    static const VkFormat kDirectBlitFormats[] = {
+        VK_FORMAT_R8G8B8A8_UNORM,           VK_FORMAT_R8G8B8A8_SNORM,
+        VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_A2B10G10R10_SNORM_PACK32,
+        VK_FORMAT_R16G16_UNORM,             VK_FORMAT_R16G16_SNORM,
+        VK_FORMAT_R16G16B16A16_UNORM,       VK_FORMAT_R16G16B16A16_SNORM,
+        VK_FORMAT_R16G16_SFLOAT,            VK_FORMAT_R16G16B16A16_SFLOAT,
+        VK_FORMAT_R32_SFLOAT,
+    };
+    uint32_t direct_blit_formats_supported = 0;
+    for (size_t i = 0; i < xe::countof(kDirectBlitFormats); ++i) {
+      VkFormatProperties direct_blit_format_properties;
+      ifn.vkGetPhysicalDeviceFormatProperties(physical_device,
+                                              kDirectBlitFormats[i],
+                                              &direct_blit_format_properties);
+      bool direct_blit_format_supported =
+          (direct_blit_format_properties.optimalTilingFeatures &
+           VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0;
+      direct_blit_color_attachment_formats_[uint32_t(kDirectBlitFormats[i])] =
+          direct_blit_format_supported;
+      direct_blit_formats_supported |= uint32_t(direct_blit_format_supported)
+                                       << uint32_t(i);
+    }
+    direct_blit_view_usage_supported_ =
+        device_properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 1, 0);
+    XELOGI(
+        "VulkanTextureCache: direct resolve blit color attachment formats "
+        "(RGBA8 UNORM, SNORM, A2BGR10 UNORM, SNORM, RG16 UNORM, SNORM, RGBA16 "
+        "UNORM, SNORM, RG16 SFLOAT, RGBA16 SFLOAT, R32 SFLOAT) supported mask "
+        "0x{:03X}, view usage {}, enabled {}, depth (R32 SFLOAT) enabled {}, "
+        "extended mask 0x{:X}",
+        direct_blit_formats_supported,
+        uint32_t(direct_blit_view_usage_supported_),
+        uint32_t(cvars::vulkan_direct_rt_to_texture_blit_resolve),
+        uint32_t(cvars::vulkan_direct_rt_to_texture_blit_resolve &&
+                 cvars::vulkan_direct_rt_to_texture_blit_depth),
+        cvars::vulkan_direct_rt_to_texture_blit_resolve
+            ? cvars::vulkan_direct_rt_to_texture_blit_extended
+            : 0u);
   }
 
   // Check format support and switch to fallbacks if needed.
@@ -3427,6 +4657,7 @@ bool VulkanTextureCache::Initialize() {
 #if XE_PLATFORM_ANDROID
       android_force_dxt_fallback ||
 #endif
+      cvars::vulkan_force_dxt_fallback ||
       (format_properties.optimalTilingFeatures & kLinearFilterFeatures) !=
           kLinearFilterFeatures) {
     host_format_dxt1.format_unsigned.load_shader = kLoadShaderIndexDXT1ToRGBA8;
@@ -3445,6 +4676,7 @@ bool VulkanTextureCache::Initialize() {
 #if XE_PLATFORM_ANDROID
       android_force_dxt_fallback ||
 #endif
+      cvars::vulkan_force_dxt_fallback ||
       (format_properties.optimalTilingFeatures & kLinearFilterFeatures) !=
           kLinearFilterFeatures) {
     host_format_dxt2_3.format_unsigned.load_shader =
@@ -3464,6 +4696,7 @@ bool VulkanTextureCache::Initialize() {
 #if XE_PLATFORM_ANDROID
       android_force_dxt_fallback ||
 #endif
+      cvars::vulkan_force_dxt_fallback ||
       (format_properties.optimalTilingFeatures & kLinearFilterFeatures) !=
           kLinearFilterFeatures) {
     host_format_dxt4_5.format_unsigned.load_shader =
@@ -3483,6 +4716,7 @@ bool VulkanTextureCache::Initialize() {
 #if XE_PLATFORM_ANDROID
       android_force_dxt_fallback ||
 #endif
+      cvars::vulkan_force_dxt_fallback ||
       (format_properties.optimalTilingFeatures & kLinearFilterFeatures) !=
           kLinearFilterFeatures) {
     host_format_dxn.format_unsigned.load_shader = kLoadShaderIndexDXNToRG8;
@@ -3499,6 +4733,7 @@ bool VulkanTextureCache::Initialize() {
 #if XE_PLATFORM_ANDROID
       android_force_dxt_fallback ||
 #endif
+      cvars::vulkan_force_dxt_fallback ||
       (format_properties.optimalTilingFeatures & kLinearFilterFeatures) !=
           kLinearFilterFeatures) {
     host_format_dxt5a.format_unsigned.load_shader = kLoadShaderIndexDXT5AToR8;
@@ -3558,6 +4793,7 @@ bool VulkanTextureCache::Initialize() {
 #if XE_PLATFORM_ANDROID
       android_force_rgba16_fixed_float_fallback ||
 #endif
+      cvars::vulkan_rgba16_fixed_float_fallback ||
       (r16g16_snorm_properties.optimalTilingFeatures &
        norm16_required_features) != norm16_required_features) {
     host_format_16_16.format_signed.load_shader =
@@ -3582,6 +4818,7 @@ bool VulkanTextureCache::Initialize() {
 #if XE_PLATFORM_ANDROID
       android_force_rgba16_fixed_float_fallback ||
 #endif
+      cvars::vulkan_rgba16_fixed_float_fallback ||
       (r16g16b16a16_unorm_properties.optimalTilingFeatures &
        rgba16_required_features) != rgba16_required_features) {
     host_format_16_16_16_16.format_unsigned.load_shader =
@@ -3595,6 +4832,7 @@ bool VulkanTextureCache::Initialize() {
 #if XE_PLATFORM_ANDROID
       android_force_rgba16_fixed_float_fallback ||
 #endif
+      cvars::vulkan_rgba16_fixed_float_fallback ||
       (r16g16b16a16_snorm_properties.optimalTilingFeatures &
        rgba16_required_features) != rgba16_required_features) {
     host_format_16_16_16_16.format_signed.load_shader =
@@ -4334,10 +5572,10 @@ void VulkanTextureCache::GetTextureUsageMasks(VulkanTexture::Usage usage,
       layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
       break;
     case VulkanTexture::Usage::kSwapSampled:
-      // The swap texture is likely to be used only for the presentation
-      // fragment shader, and not during emulation, where it'd be used in other
-      // stages.
-      stage_mask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+      // The swap texture is sampled by the presentation gamma compute shader
+      // (and potentially a presentation fragment shader).
+      stage_mask = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                   VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
       access_mask = VK_ACCESS_SHADER_READ_BIT;
       layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
       break;

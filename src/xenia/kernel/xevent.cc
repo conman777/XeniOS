@@ -24,6 +24,7 @@ void XEvent::Initialize(bool manual_reset, bool initial_state) {
   assert_false(event_);
 
   this->CreateNative<X_KEVENT>();
+  manual_reset_ = manual_reset;
 
   if (manual_reset) {
     event_ = xe::threading::Event::CreateManualResetEvent(initial_state);
@@ -58,19 +59,14 @@ void XEvent::InitializeNative(void* native_ptr, X_DISPATCH_HEADER* header) {
 }
 
 int32_t XEvent::Set(uint32_t priority_increment, bool wait) {
-  event_->Set();
-  return 1;
+  return event_->Set();
 }
 
 int32_t XEvent::Pulse(uint32_t priority_increment, bool wait) {
-  event_->Pulse();
-  return 1;
+  return event_->Pulse();
 }
 
-int32_t XEvent::Reset() {
-  event_->Reset();
-  return 1;
-}
+int32_t XEvent::Reset() { return event_->Reset(); }
 void XEvent::Query(uint32_t* out_type, uint32_t* out_state) {
   auto [type, state] = event_->Query();
 
@@ -83,22 +79,8 @@ bool XEvent::Save(ByteStream* stream) {
   XELOGD("XEvent {:08X} ({})", handle(), manual_reset_ ? "manual" : "auto");
   SaveObject(stream);
 
-  bool signaled = true;
-  auto result =
-      xe::threading::Wait(event_.get(), false, std::chrono::milliseconds(0));
-  if (result == xe::threading::WaitResult::kSuccess) {
-    signaled = true;
-  } else if (result == xe::threading::WaitResult::kTimeout) {
-    signaled = false;
-  } else {
-    assert_always();
-  }
-
-  if (signaled) {
-    // Reset the event in-case it's an auto-reset.
-    event_->Set();
-  }
-
+  // Save a snapshot without consuming or re-signaling an auto-reset event.
+  const bool signaled = event_->Query().state != 0;
   stream->Write<bool>(signaled);
   stream->Write<bool>(manual_reset_);
 

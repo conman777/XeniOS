@@ -10,6 +10,7 @@
 #include "xenia/gpu/draw_extent_estimator.h"
 
 #include <cfloat>
+#include <cmath>
 
 #include "xenia/base/assert.h"
 #include "xenia/base/cvar.h"
@@ -264,6 +265,285 @@ uint32_t DrawExtentEstimator::EstimateVertexMaxY(const Shader& vertex_shader) {
           ((rb_surface_info.msaa_samples == xenos::MsaaSamples::k1X) ? 127
                                                                      : 255)) >>
          8;
+}
+
+void DrawExtentEstimator::PositionExportSink::Export(
+    ucode::ExportRegister export_register, const float* value,
+    uint32_t value_mask) {
+  if (export_register == ucode::ExportRegister::kVSPosition) {
+    for (uint32_t i = 0; i < 4; ++i) {
+      if (value_mask & (uint32_t(1) << i)) {
+        position_[i] = value[i];
+      }
+    }
+    position_written_ |= value_mask & 0b1111;
+  } else if (export_register ==
+             ucode::ExportRegister::kVSPointSizeEdgeFlagKillVertex) {
+    if (value_mask & 0b0100) {
+      vertex_kill_ = xe::memory::Reinterpret<uint32_t>(value[2]);
+    }
+  }
+}
+
+bool DrawExtentEstimator::EstimateSingleRectangleCoveredPixels(
+    const Shader& vertex_shader, int32_t& left_out, int32_t& top_out,
+    int32_t& right_out, int32_t& bottom_out, float* z_out,
+    bool* exact_pixel_aligned_out) {
+  SCOPE_profile_cpu_f("gpu");
+
+  const RegisterFile& regs = register_file_;
+
+  // Exactly one rectangle, with the vertices that can be obtained here.
+  constexpr uint32_t kVertexCount = 3;
+  auto vgt_draw_initiator = regs.Get<reg::VGT_DRAW_INITIATOR>();
+  if (vgt_draw_initiator.prim_type != xenos::PrimitiveType::kRectangleList ||
+      vgt_draw_initiator.num_indices != kVertexCount) {
+    return false;
+  }
+  if (vgt_draw_initiator.source_select != xenos::SourceSelect::kDMA &&
+      vgt_draw_initiator.source_select != xenos::SourceSelect::kAutoIndex) {
+    return false;
+  }
+  // Not reproducing tessellation.
+  if (xenos::IsMajorModeExplicit(vgt_draw_initiator.major_mode,
+                                 vgt_draw_initiator.prim_type) &&
+      regs.Get<reg::VGT_OUTPUT_PATH_CNTL>().path_select ==
+          xenos::VGTOutputPath::kTessellationEnable) {
+    return false;
+  }
+  // User clip planes may cut or cull the rectangle.
+  if (regs.Get<reg::PA_CL_CLIP_CNTL>().ucp_ena) {
+    return false;
+  }
+
+  assert_true(vertex_shader.type() == xenos::ShaderType::kVertex);
+  assert_true(vertex_shader.is_ucode_analyzed());
+  if (!ShaderInterpreter::CanInterpretShader(vertex_shader)) {
+    return false;
+  }
+
+  // Indices, the same way as in EstimateVertexMaxY.
+  auto vgt_dma_size = regs.Get<reg::VGT_DMA_SIZE>();
+  union {
+    const void* index_buffer;
+    const uint16_t* index_buffer_16;
+    const uint32_t* index_buffer_32;
+  };
+  index_buffer = nullptr;
+  xenos::Endian index_endian = vgt_dma_size.swap_mode;
+  if (vgt_draw_initiator.source_select == xenos::SourceSelect::kDMA) {
+    if (vgt_dma_size.num_words < kVertexCount) {
+      return false;
+    }
+    uint32_t index_buffer_base = regs[XE_GPU_REG_VGT_DMA_BASE];
+    if (vgt_draw_initiator.index_size == xenos::IndexFormat::kInt16) {
+      // Handle the index endianness to same way as the PrimitiveProcessor.
+      if (index_endian == xenos::Endian::k8in32) {
+        index_endian = xenos::Endian::k8in16;
+      } else if (index_endian == xenos::Endian::k16in32) {
+        index_endian = xenos::Endian::kNone;
+      }
+      index_buffer_base &= ~uint32_t(sizeof(uint16_t) - 1);
+      if (trace_writer_) {
+        trace_writer_->WriteMemoryRead(index_buffer_base,
+                                       sizeof(uint16_t) * kVertexCount);
+      }
+    } else {
+      assert_true(vgt_draw_initiator.index_size == xenos::IndexFormat::kInt32);
+      index_buffer_base &= ~uint32_t(sizeof(uint32_t) - 1);
+      if (trace_writer_) {
+        trace_writer_->WriteMemoryRead(index_buffer_base,
+                                       sizeof(uint32_t) * kVertexCount);
+      }
+    }
+    index_buffer = memory_.TranslatePhysical(index_buffer_base);
+    if (!index_buffer) {
+      return false;
+    }
+  }
+  auto pa_su_sc_mode_cntl = regs.Get<reg::PA_SU_SC_MODE_CNTL>();
+  uint32_t reset_index =
+      regs.Get<reg::VGT_MULTI_PRIM_IB_RESET_INDX>().reset_indx;
+  uint32_t index_offset = regs.Get<reg::VGT_INDX_OFFSET>().indx_offset;
+  uint32_t min_index = regs.Get<reg::VGT_MIN_VTX_INDX>().min_indx;
+  uint32_t max_index = regs.Get<reg::VGT_MAX_VTX_INDX>().max_indx;
+
+  auto pa_cl_vte_cntl = regs.Get<reg::PA_CL_VTE_CNTL>();
+  // Division by W is done below only if W is not already its reciprocal.
+  if ((!pa_cl_vte_cntl.vtx_xy_fmt || !pa_cl_vte_cntl.vtx_z_fmt) &&
+      !pa_cl_vte_cntl.vtx_w0_fmt) {
+    return false;
+  }
+  float viewport_scale[2] = {
+      pa_cl_vte_cntl.vport_x_scale_ena
+          ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_XSCALE)
+          : 1.0f,
+      pa_cl_vte_cntl.vport_y_scale_ena
+          ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YSCALE)
+          : 1.0f,
+  };
+  float viewport_offset[2] = {
+      pa_cl_vte_cntl.vport_x_offset_ena
+          ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_XOFFSET)
+          : 0.0f,
+      pa_cl_vte_cntl.vport_y_offset_ena
+          ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YOFFSET)
+          : 0.0f,
+  };
+
+  // Screen-space vertex positions as 24.8 fixed-point, in the coordinate
+  // system where the pixel N occupies [N, N + 1) - converted the same way as
+  // in EstimateVertexMaxY.
+  int32_t window_offset_24p8[2] = {0, 0};
+  if (regs.Get<reg::PA_SU_VTX_CNTL>().pix_center ==
+      xenos::PixelCenter::kD3DZero) {
+    window_offset_24p8[0] += 128;
+    window_offset_24p8[1] += 128;
+  }
+  if (pa_su_sc_mode_cntl.vtx_window_offset_enable) {
+    auto pa_sc_window_offset = regs.Get<reg::PA_SC_WINDOW_OFFSET>();
+    window_offset_24p8[0] += pa_sc_window_offset.window_x_offset * 256;
+    window_offset_24p8[1] += pa_sc_window_offset.window_y_offset * 256;
+  }
+
+  int32_t vertices_24p8[kVertexCount][2];
+  float vertices_z[kVertexCount];
+  float vertices_w[kVertexCount];
+
+  shader_interpreter_.SetShader(vertex_shader);
+  PositionExportSink position_export_sink;
+  shader_interpreter_.SetExportSink(&position_export_sink);
+  bool vertices_valid = true;
+  for (uint32_t i = 0; i < kVertexCount; ++i) {
+    uint32_t vertex_index;
+    if (vgt_draw_initiator.source_select == xenos::SourceSelect::kDMA) {
+      if (vgt_draw_initiator.index_size == xenos::IndexFormat::kInt16) {
+        vertex_index = index_buffer_16[i];
+      } else {
+        vertex_index = index_buffer_32[i];
+      }
+      // The Xenos only uses 24 bits of the index (reset_indx is 24-bit).
+      vertex_index = xenos::GpuSwap(vertex_index, index_endian) & 0xFFFFFF;
+      if (pa_su_sc_mode_cntl.multi_prim_ib_ena && vertex_index == reset_index) {
+        vertices_valid = false;
+        break;
+      }
+    } else {
+      vertex_index = i;
+    }
+    vertex_index =
+        std::min(max_index,
+                 std::max(min_index, (vertex_index + index_offset) & 0xFFFFFF));
+
+    position_export_sink.Reset();
+    shader_interpreter_.temp_registers()[0] = float(vertex_index);
+    shader_interpreter_.Execute();
+
+    if (position_export_sink.vertex_kill().has_value() &&
+        (position_export_sink.vertex_kill().value() & ~(UINT32_C(1) << 31))) {
+      vertices_valid = false;
+      break;
+    }
+    // All the components must be known.
+    if (position_export_sink.position_written() != 0b1111) {
+      vertices_valid = false;
+      break;
+    }
+    float x = position_export_sink.position()[0];
+    float y = position_export_sink.position()[1];
+    float z = position_export_sink.position()[2];
+    float w = position_export_sink.position()[3];
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
+        !std::isfinite(w) || !(w > 0.0f)) {
+      vertices_valid = false;
+      break;
+    }
+    if (!pa_cl_vte_cntl.vtx_xy_fmt) {
+      x /= w;
+      y /= w;
+    }
+    if (!pa_cl_vte_cntl.vtx_z_fmt) {
+      z /= w;
+    }
+    // Within the clip space depth range in all conventions, so the rectangle
+    // can't be cut by Z clipping on the guest or on the host.
+    if (!(z >= 0.0f && z <= 1.0f)) {
+      vertices_valid = false;
+      break;
+    }
+    x = x * viewport_scale[0] + viewport_offset[0];
+    y = y * viewport_scale[1] + viewport_offset[1];
+    // The 16.8 conversion below saturates at +-32768 - coordinates beyond
+    // that would lose the difference between them, so the corner check
+    // wouldn't be done for the actual positions.
+    constexpr float kMaxCoordinate = 32000.0f;
+    if (!(x > -kMaxCoordinate && x < kMaxCoordinate && y > -kMaxCoordinate &&
+          y < kMaxCoordinate)) {
+      vertices_valid = false;
+      break;
+    }
+    vertices_24p8[i][0] = ui::FloatToD3D11Fixed16p8(x) + window_offset_24p8[0];
+    vertices_24p8[i][1] = ui::FloatToD3D11Fixed16p8(y) + window_offset_24p8[1];
+    vertices_z[i] = z;
+    vertices_w[i] = w;
+  }
+  shader_interpreter_.SetExportSink(nullptr);
+  if (!vertices_valid) {
+    return false;
+  }
+
+  // The same depth and W in all vertices, so the fourth vertex has them too.
+  if (vertices_z[1] != vertices_z[0] || vertices_z[2] != vertices_z[0] ||
+      vertices_w[1] != vertices_w[0] || vertices_w[2] != vertices_w[0]) {
+    return false;
+  }
+
+  // Three different corners of an axis-aligned rectangle - the fourth vertex
+  // (mirroring the corner between the two sides across the diagonal) is the
+  // remaining corner in this case.
+  int32_t bounds_min[2], bounds_max[2];
+  for (uint32_t i = 0; i < 2; ++i) {
+    bounds_min[i] = std::min(
+        vertices_24p8[0][i], std::min(vertices_24p8[1][i], vertices_24p8[2][i]));
+    bounds_max[i] = std::max(
+        vertices_24p8[0][i], std::max(vertices_24p8[1][i], vertices_24p8[2][i]));
+    if (bounds_min[i] >= bounds_max[i]) {
+      return false;
+    }
+  }
+  uint32_t corners_used = 0;
+  for (uint32_t i = 0; i < kVertexCount; ++i) {
+    uint32_t corner = 0;
+    for (uint32_t j = 0; j < 2; ++j) {
+      if (vertices_24p8[i][j] == bounds_max[j]) {
+        corner |= uint32_t(1) << j;
+      } else if (vertices_24p8[i][j] != bounds_min[j]) {
+        return false;
+      }
+    }
+    if (corners_used & (uint32_t(1) << corner)) {
+      return false;
+    }
+    corners_used |= uint32_t(1) << corner;
+  }
+
+  // Pixels entirely inside the rectangle (the first whose left / top edge is
+  // not before the rectangle's, the last whose right / bottom edge is not
+  // after the rectangle's) - arithmetic shifts round towards negative
+  // infinity.
+  left_out = (bounds_min[0] + 255) >> 8;
+  top_out = (bounds_min[1] + 255) >> 8;
+  right_out = bounds_max[0] >> 8;
+  bottom_out = bounds_max[1] >> 8;
+  if (z_out) {
+    *z_out = vertices_z[0];
+  }
+  if (exact_pixel_aligned_out) {
+    *exact_pixel_aligned_out =
+        ((bounds_min[0] | bounds_min[1] | bounds_max[0] | bounds_max[1]) &
+         0xFF) == 0;
+  }
+  return left_out < right_out && top_out < bottom_out;
 }
 
 uint32_t DrawExtentEstimator::EstimateMaxY(bool try_to_estimate_vertex_max_y,

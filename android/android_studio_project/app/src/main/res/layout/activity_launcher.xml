@@ -18,6 +18,54 @@
             android:text="@string/launcher_status_missing_game"
             android:textAppearance="?android:attr/textAppearanceMedium" />
 
+        <TextView
+            android:id="@+id/launcher_game_path"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:textAppearance="?android:attr/textAppearanceSmall" />
+
+        <Button
+            android:id="@+id/launch_game_button"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:enabled="false"
+            android:onClick="onLaunchDetectedGameClick"
+            android:text="@string/activity_label_emulator" />
+
+        <Button
+            android:id="@+id/choose_game_button"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/launcher_choose_game"
+            android:visibility="gone" />
+
+        <Button
+            android:id="@+id/frame_limit_button"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:visibility="gone" />
+
+        <Button
+            android:id="@+id/shading_button"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:visibility="gone" />
+
+        <Button
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:onClick="onPickGameClick"
+            android:text="@string/launcher_button_pick_game" />
+
+        <Button
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:onClick="onRescanGamesClick"
+            android:text="@string/launcher_button_rescan" />
+
         <LinearLayout
             android:id="@+id/debug_checkpoint_panel"
             android:layout_width="match_parent"
@@ -64,36 +112,6 @@
                 android:text="@string/checkpoint_restore_button" />
 
         </LinearLayout>
-
-        <TextView
-            android:id="@+id/launcher_game_path"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
-            android:textAppearance="?android:attr/textAppearanceSmall" />
-
-        <Button
-            android:id="@+id/launch_game_button"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="16dp"
-            android:enabled="false"
-            android:onClick="onLaunchDetectedGameClick"
-            android:text="@string/activity_label_emulator" />
-
-        <Button
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:onClick="onPickGameClick"
-            android:text="@string/launcher_button_pick_game" />
-
-        <Button
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:onClick="onRescanGamesClick"
-            android:text="@string/launcher_button_rescan" />
 
         <Button
             android:layout_width="match_parent"

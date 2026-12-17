@@ -11,6 +11,7 @@
 
 #include "xenia/base/byte_stream.h"
 #include "xenia/base/logging.h"
+#include "xenia/kernel/xfile.h"
 #include "xenia/kernel/xobject.h"
 #include "xenia/kernel/xthread.h"
 
@@ -363,6 +364,12 @@ XObject* ObjectTable::LookupObject(X_HANDLE handle, bool already_locked) {
   }
 
   // Retain the object pointer.
+  // A diagnostic restore can retain a handle after its host file is gone.
+  // Reserve the slot until the guest closes it, but reject I/O on it.
+  if (object && object->type() == XObject::Type::File &&
+      !static_cast<XFile*>(object)->file()) {
+    object = nullptr;
+  }
   if (object) {
     object->Retain();
   }

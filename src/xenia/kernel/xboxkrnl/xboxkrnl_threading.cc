@@ -235,9 +235,8 @@ dword_result_t NtSuspendThread_entry(dword_t handle,
   auto thread = kernel_state()->object_table()->LookupObject<XThread>(handle);
   if (thread) {
     if (thread->type() == XObject::Type::Thread) {
-      auto current_pcr = context->TranslateVirtualGPR<X_KPCR*>(context->r[13]);
-
 #if XE_PLATFORM_WIN32
+      auto current_pcr = context->TranslateVirtualGPR<X_KPCR*>(context->r[13]);
       if (current_pcr->prcb_data.current_thread == thread->guest_object() ||
           !thread->guest_object<X_KTHREAD>()->terminated) {
         result = thread->Suspend(&suspend_count);
@@ -245,22 +244,7 @@ dword_result_t NtSuspendThread_entry(dword_t handle,
         return X_STATUS_THREAD_IS_TERMINATING;
       }
 #elif XE_PLATFORM_LINUX || XE_PLATFORM_APPLE
-      // Handle self-suspension specially to avoid deadlock.
-      if (!thread->guest_object<X_KTHREAD>()->terminated) {
-        bool is_self_suspend =
-            (current_pcr->prcb_data.current_thread == thread->guest_object());
-
-        if (is_self_suspend) {
-          XELOGD("Thread {:X} self-suspending", thread->handle());
-          suspend_count = thread->SelfSuspend();
-          result = X_STATUS_SUCCESS;
-          XELOGD("Thread {:X} resumed", thread->handle());
-        } else {
-          result = thread->Suspend(&suspend_count);
-        }
-      } else {
-        return X_STATUS_THREAD_IS_TERMINATING;
-      }
+      result = thread->Suspend(&suspend_count);
 #else
 #error "Unsupported platform"
 #endif
@@ -286,10 +270,7 @@ dword_result_t KeSuspendThread_entry(pointer_t<X_KTHREAD> kthread,
   uint32_t suspend_count_out = 0;
 
   if (thread) {
-    suspend_count_out = thread->suspend_count();
-
-    uint32_t discarded_new_suspend_count = 0;
-    thread->Suspend(&discarded_new_suspend_count);
+    thread->Suspend(&suspend_count_out);
   }
 
   return suspend_count_out;
@@ -427,7 +408,8 @@ uint32_t KeDelayExecutionThread(uint32_t processor_mode, uint32_t alertable,
       return stat;
     }
   }
-  X_STATUS result = thread->Delay(processor_mode, alertable, *interval_ptr);
+  X_STATUS result = thread->Delay(processor_mode, alertable,
+                                  interval_ptr ? *interval_ptr : 0);
 
   if (result == X_STATUS_USER_APC) {
     xeProcessUserApcs(ctx);
@@ -1009,9 +991,9 @@ dword_result_t KeWaitForMultipleObjects_entry(
     dword_t count, lpdword_t objects_ptr, dword_t wait_type,
     dword_t wait_reason, dword_t processor_mode, dword_t alertable,
     lpqword_t timeout_ptr, lpvoid_t wait_block_array_ptr) {
-  assert_true(wait_type <= 1);
-
-  assert_true(count <= 64);
+  if (!count || count > 64 || wait_type > 1 || !objects_ptr) {
+    return X_STATUS_INVALID_PARAMETER;
+  }
   object_ref<XObject> objects[64];
   {
     auto crit = global_critical_region::AcquireDirect();
@@ -1028,8 +1010,8 @@ dword_result_t KeWaitForMultipleObjects_entry(
   }
   uint64_t timeout = timeout_ptr ? static_cast<uint64_t>(*timeout_ptr) : 0u;
   X_STATUS result = XObject::WaitMultiple(
-      uint32_t(count), reinterpret_cast<XObject**>(&objects[0]), wait_type,
-      wait_reason, processor_mode, alertable, timeout_ptr ? &timeout : nullptr);
+      uint32_t(count), objects, wait_type, wait_reason, processor_mode,
+      alertable, timeout_ptr ? &timeout : nullptr);
   if (alertable) {
     if (result == X_STATUS_USER_APC) {
       xeProcessUserApcs(nullptr);
@@ -1044,9 +1026,9 @@ uint32_t xeNtWaitForMultipleObjectsEx(uint32_t count, xe::be<uint32_t>* handles,
                                       uint32_t wait_type, uint32_t wait_mode,
                                       uint32_t alertable,
                                       uint64_t* timeout_ptr) {
-  assert_true(wait_type <= 1);
-
-  assert_true(count <= 64);
+  if (!count || count > 64 || wait_type > 1 || !handles) {
+    return X_STATUS_INVALID_PARAMETER;
+  }
   object_ref<XObject> objects[64];
 
   /*
@@ -1071,9 +1053,8 @@ uint32_t xeNtWaitForMultipleObjectsEx(uint32_t count, xe::be<uint32_t>* handles,
     }
   }
 
-  auto result =
-      XObject::WaitMultiple(count, reinterpret_cast<XObject**>(&objects[0]),
-                            wait_type, 6, wait_mode, alertable, timeout_ptr);
+  auto result = XObject::WaitMultiple(count, objects, wait_type, 6, wait_mode,
+                                      alertable, timeout_ptr);
   if (alertable) {
     if (result == X_STATUS_USER_APC) {
       xeProcessUserApcs(nullptr);
@@ -1301,9 +1282,10 @@ uint32_t xeNtQueueApcThread(uint32_t thread_handle, uint32_t apc_routine,
     memory->SystemHeapFree(apc_ptr);
     return X_STATUS_UNSUCCESSFUL;
   }
-  // no-op, just meant to awaken a sleeping alertable thread to process real
-  // apcs
+#if !XE_PLATFORM_ANDROID
+  // Wake an alertable thread so it processes the guest APCs.
   thread->thread()->QueueUserCallback([]() {});
+#endif
   return X_STATUS_SUCCESS;
 }
 dword_result_t NtQueueApcThread_entry(dword_t thread_handle,
@@ -1352,6 +1334,12 @@ X_STATUS xeProcessUserApcs(PPCContext* ctx) {
     util::XeRemoveEntryList(&apc->list_entry, ctx);
     apc->enqueued = 0;
     apc_admission.RecordDequeued();
+#if XE_PLATFORM_ANDROID
+    if (user_apc_queue.empty(ctx)) {
+      // Clear before calling guest code, which may enter a nested wait.
+      xe::threading::Thread::GetCurrentThread()->SetGuestApcPending(false);
+    }
+#endif
 
     xeKeKfReleaseSpinLock(ctx, &current_thread->apc_lock, unlocked_irql);
     alert_status = X_STATUS_USER_APC;
@@ -1410,8 +1398,16 @@ static void YankApcList(PPCContext* ctx, X_KTHREAD* current_thread,
       ++removed_count;
     }
     util::XeRemoveEntryList(&user_apc_queue, ctx);
+    // The removed entries form their own circular list for rundown. The
+    // original head must not retain links to entries about to be freed.
+    user_apc_queue.Initialize(ctx);
     apc_admission.RecordDequeued(removed_count);
   }
+#if XE_PLATFORM_ANDROID
+  if (apc_mode == 1) {
+    xe::threading::Thread::GetCurrentThread()->SetGuestApcPending(false);
+  }
+#endif
 
   xeKeKfReleaseSpinLock(ctx, &current_thread->apc_lock, unlocked_irql);
 
@@ -1488,6 +1484,13 @@ uint32_t xeKeInsertQueueApc(XAPC* apc, uint32_t arg1, uint32_t arg2,
     return 0;
   }
   auto target_thread = context->TranslateVirtual<X_KTHREAD*>(apc->thread_ptr);
+#if XE_PLATFORM_ANDROID
+  // Resolve the host thread before acquiring the guest spin lock.
+  auto recipient =
+      apc->apc_mode == 1
+          ? context->kernel_state->GetThreadByID(target_thread->thread_id)
+          : object_ref<XThread>();
+#endif
   auto old_irql = xeKeKfAcquireSpinLock(context, &target_thread->apc_lock);
   uint32_t result;
   if (!target_thread->may_queue_apcs || apc->enqueued) {
@@ -1519,10 +1522,14 @@ uint32_t xeKeInsertQueueApc(XAPC* apc, uint32_t arg1, uint32_t arg2,
     apc->enqueued = 1;
     apc_admission.RecordEnqueued();
 
-    /*
-        todo: this is incomplete, a ton of other logic happens here, i believe
-       for waking the target thread if its alertable
-    */
+#if XE_PLATFORM_ANDROID
+    // Publish the list state under the APC lock so removal or delivery
+    // cannot race this notification and leave a spurious wakeup behind.
+    if (recipient && recipient->guest_object() == thread_guest_pointer &&
+        recipient->thread()) {
+      recipient->thread()->SetGuestApcPending(true);
+    }
+#endif
     result = 1;
   }
   xeKeKfReleaseSpinLock(context, &target_thread->apc_lock, old_irql);
@@ -1548,6 +1555,13 @@ dword_result_t KeRemoveQueueApc_entry(pointer_t<XAPC> apc,
     return 0;
   }
   auto target_thread = context->TranslateVirtual<X_KTHREAD*>(apc->thread_ptr);
+#if XE_PLATFORM_ANDROID
+  // Resolve the host thread before acquiring the guest spin lock.
+  auto recipient =
+      apc->apc_mode == 1
+          ? context->kernel_state->GetThreadByID(target_thread->thread_id)
+          : object_ref<XThread>();
+#endif
   auto old_irql = xeKeKfAcquireSpinLock(context, &target_thread->apc_lock);
 
   if (apc->enqueued) {
@@ -1555,7 +1569,12 @@ dword_result_t KeRemoveQueueApc_entry(pointer_t<XAPC> apc,
     apc->enqueued = 0;
     util::XeRemoveEntryList(&apc->list_entry, context);
     apc_admission.RecordDequeued();
-    // todo: this is incomplete, there is more logic here in actual kernel
+#if XE_PLATFORM_ANDROID
+    if (recipient && recipient->guest_object() == thread_guest_pointer &&
+        recipient->thread() && target_thread->apc_lists[1].empty(context)) {
+      recipient->thread()->SetGuestApcPending(false);
+    }
+#endif
   }
   xeKeKfReleaseSpinLock(context, &target_thread->apc_lock, old_irql);
 

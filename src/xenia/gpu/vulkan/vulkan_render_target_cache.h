@@ -21,6 +21,7 @@
 #include "xenia/base/xxhash.h"
 #include "xenia/gpu/render_target_cache.h"
 #include "xenia/gpu/vulkan/android_halo_experiment.h"
+#include "xenia/gpu/vulkan/vulkan_direct_resolve_blit_key.h"
 #include "xenia/gpu/vulkan/vulkan_shared_memory.h"
 #include "xenia/gpu/vulkan/vulkan_texture_cache.h"
 #include "xenia/gpu/xenos.h"
@@ -90,9 +91,13 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   struct Framebuffer {
     VkFramebuffer framebuffer = VK_NULL_HANDLE;
     VkExtent2D host_extent{};
+    VkImage depth_image = VK_NULL_HANDLE;
     Framebuffer() = default;
-    Framebuffer(VkFramebuffer framebuffer, const VkExtent2D& host_extent)
-        : framebuffer(framebuffer), host_extent(host_extent) {}
+    Framebuffer(VkFramebuffer framebuffer, const VkExtent2D& host_extent,
+                VkImage depth_image = VK_NULL_HANDLE)
+        : framebuffer(framebuffer),
+          host_extent(host_extent),
+          depth_image(depth_image) {}
   };
 
   VulkanRenderTargetCache(const RegisterFile& register_file,
@@ -142,6 +147,210 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
                VulkanTextureCache& texture_cache, uint32_t& written_address_out,
                uint32_t& written_length_out);
 
+  // Cumulative vulkan_skip_zero_stencil_transfers statistics (for per-swap
+  // logging, differences between snapshots are used).
+  struct ZeroStencilTransferCounts {
+    // Depth to depth transfers whose stencil bit draws were replaced by only
+    // the stencil clear, as the source stencil was known to be 0.
+    uint64_t skipped = 0;
+    // Transfer rectangles in them (each costing 8 draws per sample pipeline).
+    uint64_t skipped_rectangles = 0;
+    // Transfers still drawn bit by bit (source stencil not known to be 0).
+    uint64_t drawn_depth_source = 0;
+    uint64_t drawn_color_source = 0;
+  };
+  static ZeroStencilTransferCounts& zero_stencil_transfer_counts();
+
+  // Cumulative vulkan_direct_rt_to_texture_resolve statistics (for per-swap
+  // logging, differences between snapshots are used).
+  struct DirectResolveCounts {
+    // Resolves that updated at least one texture directly from the render
+    // target (the texture won't be reloaded from memory).
+    uint64_t hit = 0;
+    // Textures updated directly.
+    uint64_t textures = 0;
+    // The part of hit / textures done with a
+    // vulkan_direct_rt_to_texture_blit_resolve draw (a conversion in a
+    // fragment shader) rather than with an image copy.
+    uint64_t blit_hit = 0;
+    uint64_t blit_textures = 0;
+    // Resolves not eligible, by the first failed precondition.
+    uint64_t miss_shader = 0;        // Not a 32bpp 1x/2x fast copy.
+    uint64_t miss_android = 0;       // Android Halo compatibility override.
+    uint64_t miss_resolve = 0;       // Dest offset, exp bias, sample, etc.
+    uint64_t miss_owner = 0;         // Not a single exactly matching 1x owner.
+    uint64_t miss_format = 0;        // Not a bit-identical format.
+    uint64_t miss_no_texture = 0;    // No existing texture matching exactly.
+    uint64_t miss_copy_failed = 0;   // Scratch buffer unavailable.
+    // Round 3B split of the misses that a raw image copy can never handle
+    // (before Round 3B, depth was in miss_format, the swap in miss_resolve,
+    // and kFull* in miss_shader - miss_shader now only counts fast 4x MSAA).
+    uint64_t miss_depth = 0;  // Depth resolve (different host encoding).
+    uint64_t miss_full = 0;   // kFull* shader (exp bias / conversion / avg).
+    uint64_t miss_msaa = 0;   // 2x MSAA source with a fast 1x/2x shader.
+    uint64_t miss_swap = 0;   // Red / blue swap in the resolve.
+    // vulkan_direct_rt_to_texture_resolve_skip_shared_memory: resolves done
+    // only as direct copies to textures, without the EDRAM dump and the
+    // resolve compute dispatch writing the shared memory.
+    uint64_t skip_dump = 0;
+    // The part of skip_dump allowed by
+    // vulkan_direct_rt_to_texture_resolve_skip_allow_overlap with other
+    // textures overlapping the destination.
+    uint64_t skip_dump_overlap = 0;
+    // Direct resolve candidates that still had to write the shared memory,
+    // by the first failed skip invariant.
+    uint64_t skip_block_readback = 0;  // CPU readback would read the memory.
+    uint64_t skip_block_page = 0;      // Page blocked by an unmatched load.
+    uint64_t skip_block_overlap = 0;   // Another texture overlaps the range.
+    uint64_t skip_block_ring = 0;      // Skipped range tracking full.
+    uint64_t skip_block_other = 0;     // Trace dumping, copy fell through.
+    // Texture loads that read a range whose resolve memory write was skipped
+    // (vulkan_direct_rt_to_texture_resolve_skip_stale_limit of them block the
+    // resolve's page and format from being skipped again).
+    uint64_t skip_stale_loads = 0;
+    // Round 5B. The part of hit done by a
+    // vulkan_direct_rt_to_texture_blit_depth draw.
+    uint64_t blit_depth_hit = 0;
+    // miss_owner by DirectResolveOwnerMiss (index 0 is not used).
+    uint64_t miss_owner_detail[8] = {};
+  };
+  static DirectResolveCounts& direct_resolve_counts();
+
+  // Ownership transfer draws actually issued by
+  // PerformTransfersAndResolveClears (the GpuXfer pass timing also counts
+  // guest draws that continue in the same render pass after the transfers).
+  struct TransferDrawCounts {
+    uint64_t passes = 0;        // Destinations with at least one transfer.
+    uint64_t groups = 0;        // Merged (one-mesh) transfer groups.
+    uint64_t draws = 0;         // CmdVkDraw calls for transfers.
+    uint64_t rectangles = 0;    // Rectangles in the meshes.
+    uint64_t depth_dest_draws = 0;
+    uint64_t stencil_bit_draws = 0;
+  };
+  static TransferDrawCounts& transfer_draw_counts();
+
+  // vulkan_transfer_skip_overwritten_by_clear_draw: what is known about the
+  // draw the next Update is done for, and then about its transfers to the
+  // depth render target.
+  enum class DepthOverwriteState : uint32_t {
+    // Not checked (the option is disabled, or the Update is not for a draw
+    // the check was done for).
+    kNotEvaluated,
+    // The draw state is that of a clear overwriting both depth and stencil
+    // with a single rectangle - the transfers to the depth render target may
+    // be deferred until the draw is about to be recorded.
+    kCandidate,
+    // The draw state is that of a depth-only clear (z_enable, z_write, ALWAYS,
+    // stencil_enable=false) overwriting depth with a single rectangle. Deferred
+    // only when all depth transfer sources are color render targets or depth
+    // targets with stencil_known_zero.
+    kCandidateDepthOnly,
+    // The draw also writes color (or is not a regular color / depth draw).
+    kRejectColorOrPixelShader,
+    // No color writes, but the pixel shader is needed (it may discard pixels
+    // or write depth), or the draw exports to memory.
+    kRejectPixelShaderNeeded,
+    // Not a single rectangle of a rectangle list.
+    kRejectPrimitive,
+    // Depth is not written unconditionally (test not ALWAYS, or no writing).
+    kRejectDepthNotOverwritten,
+    // Stencil is not replaced unconditionally in all bits.
+    kRejectStencilNotOverwritten,
+    // Draw resolution scaling or a diagnostic option changing what is drawn.
+    kRejectHostState,
+    // The vertices can't be obtained on the CPU, or they are not three corners
+    // of an axis-aligned rectangle within the depth clipping range.
+    kRejectGeometry,
+    // The rectangle (within the scissor and the viewport) doesn't cover any
+    // transferred pixels.
+    kRejectNoCoverage,
+    // The draw was not recorded (skipped or failed after the Update) - the
+    // transfers were performed in full later.
+    kRejectDrawNotRecorded,
+    kCount,
+  };
+  struct DepthOverwriteCounts {
+    // Updates with transfers to the depth render target.
+    uint64_t updates_with_depth_transfers = 0;
+    // Of them, with the transfers deferred to the draw.
+    uint64_t deferred = 0;
+    // Deferred, and all the transfers were skipped as fully overwritten.
+    uint64_t applied_full = 0;
+    // Deferred, and a part of the transferred area was skipped.
+    uint64_t applied_partial = 0;
+    // Destination pixels not transferred, and transferred after the cutout in
+    // the Updates where it was applied.
+    uint64_t skipped_pixels = 0;
+    uint64_t remaining_pixels = 0;
+    // Updates with transfers to the depth render target where nothing was
+    // skipped, by reason.
+    uint64_t rejected[size_t(DepthOverwriteState::kCount)] = {};
+  };
+  static DepthOverwriteCounts& depth_overwrite_counts();
+  static const char* GetDepthOverwriteStateName(DepthOverwriteState state);
+  // To be called before Update for a draw (the state is reset by Update).
+  void SetNextUpdateDepthOverwriteState(DepthOverwriteState state) {
+    next_update_depth_overwrite_state_ = state;
+  }
+  // Whether the transfers to the depth render target of the last Update have
+  // been deferred until EncodePendingDepthOverwriteTransfers (or, if the draw
+  // is not recorded, until FlushPendingDrawPassTransfers).
+  bool HasPendingDepthOverwriteTransfers() const {
+    return pending_depth_overwrite_render_target_ != nullptr;
+  }
+  const RenderTarget* pending_depth_overwrite_render_target() const {
+    return pending_depth_overwrite_render_target_;
+  }
+  // An area of a render target in guest pixels.
+  struct DepthOverwriteRectangle {
+    uint32_t x_pixels;
+    uint32_t y_pixels;
+    uint32_t width_pixels;
+    uint32_t height_pixels;
+  };
+  // Performs the deferred transfers to the depth render target. To be called
+  // only when the draw they were deferred for is going to be recorded right
+  // after. overwritten_rectangle, if not null, is the area of the render
+  // target (aligned to 8 pixels) where every sample of both depth and stencil
+  // will be overwritten by that draw regardless of the previous contents -
+  // it's not transferred. If it's null, reject_state is the reason.
+  void EncodePendingDepthOverwriteTransfers(
+      const DepthOverwriteRectangle* overwritten_rectangle,
+      DepthOverwriteState reject_state);
+  // vulkan_clear_draw_load_elision: if the render pass of the last Update has
+  // only the depth attachment, and guest draws write all of its host samples,
+  // returns the variant of that render pass not loading the attachment,
+  // otherwise (or if failed to create it) VK_NULL_HANDLE.
+  VkRenderPass GetLastUpdateDepthOnlyNoLoadRenderPass();
+  // Cumulative: clear draws whose render pass was made a load elision
+  // candidate with their rectangle reported as overwritten (whether the load
+  // is actually skipped is in the load elision statistics).
+  struct ClearDrawLoadElisionCounts {
+    uint64_t reported = 0;
+  };
+  static ClearDrawLoadElisionCounts& clear_draw_load_elision_counts();
+
+  // vulkan_fast_clear_msaa_depth_alias: redirects a 2x/4x MSAA pure
+  // depth/stencil constant-clear rectangle draw directly onto an existing 1x
+  // MSAA depth render target that already owns the full EDRAM tile range,
+  // avoiding a 1x -> MSAA -> 1x ownership transfer round-trip.
+  struct FastClearMsaaDepthAliasCounts {
+    uint64_t hits = 0;
+    uint64_t in_pass_hits = 0;
+    uint64_t depth_only_hits = 0;
+    uint64_t stencil_only_hits = 0;
+    uint64_t depth_stencil_hits = 0;
+  };
+  static FastClearMsaaDepthAliasCounts& fast_clear_msaa_depth_alias_counts();
+  bool TryFastClearDepthAlias1x(uint32_t base_tiles,
+                                uint32_t pitch_tiles_at_32bpp,
+                                xenos::DepthRenderTargetFormat depth_format,
+                                uint32_t x_1x, uint32_t y_1x, uint32_t width_1x,
+                                uint32_t height_1x, bool writes_depth,
+                                float depth_value, bool writes_stencil,
+                                uint32_t stencil_value,
+                                uint64_t vertex_shader_hash);
+
   bool Update(bool is_rasterization_done,
               reg::RB_DEPTHCONTROL normalized_depth_control,
               uint32_t normalized_color_mask,
@@ -161,6 +370,10 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   }
   bool EncodePendingDrawPassTransfers();
   bool FlushPendingDrawPassTransfers();
+  // vulkan_defer_resolve_clears: executes any deferred standalone resolve
+  // clears attached to the current draw render pass's framebuffer inline.
+  void EncodePendingResolveClearsInCurrentRenderPass(bool render_pass_fresh);
+  void FlushAllPendingResolveClears();
 
   // For VK_KHR_dynamic_rendering: fills in attachment info structures.
   // Returns the number of color attachments (may be less than max if trailing
@@ -234,7 +447,20 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   // Returns the render pass object, or VK_NULL_HANDLE if failed to create.
   // A render pass managed by the render target cache may be ended and resumed
   // at any time (to allow for things like copying and texture loading).
-  VkRenderPass GetHostRenderTargetsRenderPass(RenderPassKey key);
+  VkRenderPass GetHostRenderTargetsRenderPass(RenderPassKey key) {
+    return GetOrCreateHostRenderTargetsRenderPass(key, 0);
+  }
+  // A variant of GetHostRenderTargetsRenderPass(key) with
+  // VK_ATTACHMENT_LOAD_OP_DONT_CARE (for depth / stencil, both aspects) for
+  // the attachments in dont_care_load_mask (bits like
+  // depth_and_color_used). Differs only in load operations, so it's
+  // compatible with the framebuffers and pipelines created for the original
+  // render pass. Returns the original render pass if the mask has no used
+  // attachments, or VK_NULL_HANDLE if failed to create.
+  VkRenderPass GetHostRenderTargetsRenderPassNoLoad(
+      RenderPassKey key, uint32_t dont_care_load_mask) {
+    return GetOrCreateHostRenderTargetsRenderPass(key, dont_care_load_mask);
+  }
   VkRenderPass GetFragmentShaderInterlockRenderPass() const {
     assert_true(GetPath() == Path::kPixelShaderInterlock);
     return fsi_render_pass_;
@@ -260,6 +486,143 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   void RequestPixelShaderInterlockBarrier() override;
 
  private:
+  // vulkan_direct_rt_to_texture_resolve: after a fast 32bpp resolve from host
+  // render targets has been written to the shared memory (and has invalidated
+  // the textures there), if the resolved area is a bit-identical copy of a
+  // single 1x render target region, copies that region directly into the
+  // existing textures at the destination that are exactly covered by the
+  // resolve, and marks them as up to date, so they are not reloaded and
+  // untiled from the shared memory (possibly in the middle of a render pass).
+  // The shared memory is still written by the resolve as usual, unless
+  // vulkan_direct_rt_to_texture_resolve_skip_shared_memory skips it when it's
+  // proven that nothing else will read it (TrySkipResolveMemoryWrite).
+  // Eligible: fast 1x shaders (32bpp and 64bpp), a source format whose host
+  // render target texels hold exactly the guest bits (so the dump and the fast
+  // resolve only move bits), and textures loading those bits with a raw copy.
+  enum class DirectResolveMiss : uint32_t {
+    kNone,
+    kDepth,
+    kFull,
+    kShader,
+    kAndroid,
+    kMsaa,
+    kSwap,
+    kResolve,
+    kOwner,
+    kFormat,
+    kNoTexture,
+    kCopyFailed,
+  };
+  // Why the render targets in the span read by the resolve can't be the
+  // source of a direct resolve - the low 4 bits of the detail of
+  // DirectResolveMiss::kOwner (kAndroidSpan is reported with kAndroid), see
+  // MakeDirectResolveOwnerDetail for the rest.
+  enum class DirectResolveOwnerMiss : uint32_t {
+    kNone,
+    // GetSingleOwnerOfResolveSpan - multiple owners, or a part not owned.
+    kNotSingle,
+    // Depth, sample count, 32bpp / 64bpp, pitch or base tile mismatch.
+    kLayout,
+    // The owner stores a different EDRAM format than the resolve reads, and
+    // the reinterpretation is not one that is reproduced.
+    kFormat,
+    // The resolved area starts outside the owner.
+    kBounds,
+    // The dump of the Android Halo presentable color span may be replaced.
+    kAndroidSpan,
+  };
+  // Bits of the detail after the DirectResolveOwnerMiss: the first render
+  // target in the span (4:9 resource format, 10:11 MSAA samples log2, 12 depth,
+  // 13 64bpp, 14:24 pitch in tiles), 25:28 the mismatch for kLayout (1 depth,
+  // 2 samples, 4 32bpp / 64bpp, 8 pitch or base) or the number of dump
+  // rectangles for kNotSingle (saturated).
+  static uint32_t MakeDirectResolveOwnerDetail(DirectResolveOwnerMiss miss,
+                                               const RenderTarget* owner,
+                                               uint32_t extra);
+  // Defined in the .cc (holds the owner render target and the texture cache
+  // destination description).
+  struct DirectResolvePlan;
+  // CPU-only checks, done before the dump. On kNone, plan_out is filled.
+  // Otherwise, detail_out is an additional code for the miss diagnostics (for
+  // kOwner, see DirectResolveOwnerMiss).
+  DirectResolveMiss PrepareDirectResolve(
+      const draw_util::ResolveInfo& resolve_info,
+      draw_util::ResolveCopyShaderIndex copy_shader,
+      bool direct_android_override, uint32_t dump_base,
+      uint32_t dump_row_length_used, uint32_t dump_rows, uint32_t dump_pitch,
+      uint32_t copy_width, uint32_t copy_height, DirectResolvePlan& plan_out,
+      uint32_t& detail_out);
+  // vulkan_direct_rt_to_texture_blit_depth: PrepareDirectResolve for depth
+  // resolves. The detail of DirectResolveMiss::kDepth: 1 - disabled, 2 - not a
+  // fast copy of sample 0 of 1x (or, with
+  // vulkan_direct_rt_to_texture_blit_extended, of one selected sample of 2x
+  // or 4x MSAA), 3 - not to k_24_8 / k_24_8_FLOAT or with a red /
+  // blue swap, 4 - destination layout, 6 and above - DirectResolveOwnerMiss
+  // plus 5 in the low 4 bits (with the rest of the owner detail).
+  DirectResolveMiss PrepareDirectResolveDepth(
+      const draw_util::ResolveInfo& resolve_info,
+      draw_util::ResolveCopyShaderIndex copy_shader,
+      bool direct_android_override, uint32_t dump_base,
+      uint32_t dump_row_length_used, uint32_t dump_rows, uint32_t dump_pitch,
+      uint32_t copy_width, uint32_t copy_height, DirectResolvePlan& plan_out,
+      uint32_t& detail_out);
+  // Copies the planned region into the matching textures (after the
+  // destination range has been marked as resolved). Returns the number of
+  // textures updated.
+  uint32_t ExecuteDirectResolve(const DirectResolvePlan& plan,
+                                VulkanTextureCache& texture_cache,
+                                bool& copy_failed_out);
+
+  // vulkan_direct_rt_to_texture_blit_resolve: resolves that are not a raw
+  // copy (a red / blue swap, or a conversion with an exponent bias and
+  // possibly a 4x MSAA average) are drawn to the textures used as color
+  // attachments, with a fragment shader computing, from the host render
+  // target, exactly what the dump to the EDRAM buffer, the resolve to the
+  // memory and the texture load would produce together.
+  // The description of the fragment shader (DirectResolveBlitSource,
+  // DirectResolveBlitShaderKey) and its push constants
+  // (DirectResolveBlitConstants) are in vulkan_direct_resolve_blit_key.h.
+  // What the shaders depend on other than the key.
+  DirectResolveBlitShaderEnvironment GetDirectResolveBlitShaderEnvironment()
+      const;
+  // Creates the vertex shader and the pipeline layouts if needed.
+  bool EnsureDirectResolveBlitResources();
+  // VK_NULL_HANDLE if failed to create.
+  VkShaderModule GetDirectResolveBlitShader(DirectResolveBlitShaderKey key);
+  // preserve is whether render_pass is the variant for partial coverage,
+  // which is not compatible with the normal one.
+  VkPipeline GetDirectResolveBlitPipeline(DirectResolveBlitShaderKey key,
+                                          VkFormat format,
+                                          VkRenderPass render_pass,
+                                          bool preserve);
+  // The blit counterpart of the image copy done by ExecuteDirectResolve.
+  uint32_t ExecuteDirectResolveBlit(const DirectResolvePlan& plan,
+                                    VulkanTextureCache& texture_cache,
+                                    bool& blit_failed_out);
+  // Counts and (with halo_android_diagnostics, first distinct signatures
+  // only) logs a direct resolve miss.
+  void RecordDirectResolveMiss(DirectResolveMiss miss,
+                               const draw_util::ResolveInfo& resolve_info,
+                               draw_util::ResolveCopyShaderIndex copy_shader,
+                               uint32_t copy_width, uint32_t copy_height,
+                               uint32_t detail);
+  // Counts a direct resolve done by ExecuteDirectResolve.
+  static void CountDirectResolveHit(const DirectResolvePlan& plan,
+                                    uint32_t texture_count);
+  // vulkan_direct_rt_to_texture_resolve_skip_shared_memory: if every skip
+  // invariant holds, marks the destination as resolved and copies the planned
+  // region into the textures without writing the shared memory, and returns
+  // true (the dump and the resolve dispatch must then be skipped). Returns
+  // false, with nothing done that the normal resolve path wouldn't redo, if
+  // the resolve must write the shared memory.
+  bool TrySkipResolveMemoryWrite(const draw_util::ResolveInfo& resolve_info,
+                                 const DirectResolvePlan& plan,
+                                 VulkanSharedMemory& shared_memory,
+                                 VulkanTextureCache& texture_cache);
+  // Periodic logging of the fast path statistics (zero_stencil_transfer_counts
+  // and direct_resolve_counts) when the respective options are enabled.
+  void MaybeLogFastPathStats();
+
   enum class EdramBufferUsage {
     // There's no need for combined fragment and compute usages.
     // With host render targets, the usual usage sequence is as follows:
@@ -470,6 +833,25 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
       current_layout_ = layout;
     }
 
+    struct PendingResolveClear {
+      bool active = false;
+      VkClearAttachment attachment = {};
+      VkClearRect rect = {};
+    };
+    bool has_pending_resolve_clear() const {
+      return pending_resolve_clear_.active;
+    }
+    const PendingResolveClear& pending_resolve_clear() const {
+      return pending_resolve_clear_;
+    }
+    void SetPendingResolveClear(const VkClearAttachment& attachment,
+                                const VkClearRect& rect) {
+      pending_resolve_clear_.active = true;
+      pending_resolve_clear_.attachment = attachment;
+      pending_resolve_clear_.rect = rect;
+    }
+    void ClearPendingResolveClear() { pending_resolve_clear_.active = false; }
+
     uint32_t temporary_sort_index() const { return temporary_sort_index_; }
     void SetTemporarySortIndex(uint32_t index) {
       temporary_sort_index_ = index;
@@ -499,6 +881,8 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
 
     // Temporary storage for indices in operations like transfers and dumps.
     uint32_t temporary_sort_index_ = 0;
+
+    PendingResolveClear pending_resolve_clear_;
   };
 
   struct FramebufferKey {
@@ -769,6 +1153,16 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
       if (source_index != other_source_index) {
         return source_index < other_source_index;
       }
+      // CanBeMergedIntoOneDraw also requires the same host depth source, so
+      // keep the invocations with the same one adjacent (the order of the
+      // transfers into one destination doesn't matter, their ranges don't
+      // overlap).
+      if (transfer.host_depth_source !=
+          other_invocation.transfer.host_depth_source) {
+        return std::less<const RenderTarget*>()(
+            transfer.host_depth_source,
+            other_invocation.transfer.host_depth_source);
+      }
       return transfer.start_tiles < other_invocation.transfer.start_tiles;
     }
     bool CanBeMergedIntoOneDraw(
@@ -953,9 +1347,18 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
       const std::vector<Transfer>* render_target_transfers,
       const uint64_t* render_target_resolve_clear_values = nullptr,
       const Transfer::Rectangle* resolve_clear_rectangle = nullptr,
-      bool in_current_render_pass = false);
+      bool in_current_render_pass = false,
+      const Transfer::Rectangle* draw_overwritten_rectangle = nullptr);
 
   void ClearPendingDrawPassTransfers();
+  void FlushPendingResolveClear(VulkanRenderTarget* rt);
+  void UnregisterPendingResolveClear(VulkanRenderTarget* rt);
+  void ClearPendingResolveClears();
+  // Returns whether any transfers were performed.
+  bool PerformPendingDepthOverwriteTransfers(
+      const Transfer::Rectangle* overwritten_rectangle,
+      DepthOverwriteState reject_state);
+  void FlushPendingDepthOverwriteTransfers();
   bool CanQueueDrawPassTransfers(uint32_t render_target_index,
                                  RenderTarget* const* render_targets,
                                  const std::vector<Transfer>& transfers) const;
@@ -1073,6 +1476,12 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   // VK_NULL_HANDLE if failed to create.
   std::unordered_map<RenderPassKey, VkRenderPass, RenderPassKey::Hasher>
       render_passes_;
+  // Variants of render_passes_ not loading some attachments, keyed by
+  // RenderPassKey::key | (load-skipping attachment mask << 32).
+  // VK_NULL_HANDLE if failed to create.
+  std::unordered_map<uint64_t, VkRenderPass> render_passes_no_load_;
+  VkRenderPass GetOrCreateHostRenderTargetsRenderPass(
+      RenderPassKey key, uint32_t dont_care_load_mask);
 
   std::unordered_map<FramebufferKey, Framebuffer, FramebufferKey::Hasher>
       framebuffers_;
@@ -1104,6 +1513,23 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
                      TransferPipelineKey::Hasher>
       transfer_pipelines_;
 
+  // vulkan_direct_rt_to_texture_blit_resolve.
+  VkShaderModule direct_resolve_blit_vertex_shader_ = VK_NULL_HANDLE;
+  // Set 0 - the source render target sampled image (the ownership transfer
+  // source descriptor set), DirectResolveBlitConstants push constants.
+  VkPipelineLayout direct_resolve_blit_pipeline_layout_ = VK_NULL_HANDLE;
+  // Same, but with the depth / stencil ownership transfer source descriptor
+  // set (two sampled images, only the depth one is used), for
+  // DirectResolveBlitSource::kDepth.
+  VkPipelineLayout direct_resolve_blit_depth_pipeline_layout_ = VK_NULL_HANDLE;
+  bool direct_resolve_blit_resources_failed_ = false;
+  // VK_NULL_HANDLE if failed to create.
+  std::unordered_map<uint32_t, VkShaderModule> direct_resolve_blit_shaders_;
+  // By (preserve << 63) | (VkFormat << 32) | DirectResolveBlitShaderKey.
+  // VK_NULL_HANDLE if failed
+  // to create.
+  std::unordered_map<uint64_t, VkPipeline> direct_resolve_blit_pipelines_;
+
   VkPipelineLayout dump_pipeline_layout_color_ = VK_NULL_HANDLE;
   VkPipelineLayout dump_pipeline_layout_depth_ = VK_NULL_HANDLE;
   // Compute pipelines for copying host render target contents to the EDRAM
@@ -1121,6 +1547,21 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   std::array<std::vector<Transfer>, 1 + xenos::kMaxColorRenderTargets>
       pending_draw_pass_transfers_;
   uint32_t pending_draw_pass_transfer_mask_ = 0;
+
+  // vulkan_transfer_skip_overwritten_by_clear_draw.
+  DepthOverwriteState next_update_depth_overwrite_state_ =
+      DepthOverwriteState::kNotEvaluated;
+  RenderTarget* pending_depth_overwrite_render_target_ = nullptr;
+  bool pending_depth_overwrite_depth_only_ = false;
+  std::vector<Transfer> pending_depth_overwrite_transfers_;
+  // Temporary storage for EncodePendingDepthOverwriteTransfers.
+  std::vector<Transfer> depth_overwrite_remaining_transfers_;
+
+  // vulkan_defer_resolve_clears: render targets holding a deferred standalone
+  // resolve clear waiting to merge into their next draw render pass.
+  std::array<VulkanRenderTarget*, 1 + xenos::kMaxColorRenderTargets>
+      last_update_vulkan_render_targets_ = {};
+  std::vector<VulkanRenderTarget*> pending_resolve_clear_rts_;
 
   // Temporary storage for DumpRenderTargets.
   std::vector<ResolveCopyDumpRectangle> dump_rectangles_;

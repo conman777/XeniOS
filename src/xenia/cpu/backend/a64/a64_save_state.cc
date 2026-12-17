@@ -101,6 +101,7 @@ StateProviderResult CaptureThread(const GuestThreadBinding& binding,
   captured.xer_ca = context->xer_ca;
   captured.xer_ov = context->xer_ov;
   captured.xer_so = context->xer_so;
+  captured.xer_bc = context->xer_bc;
   captured.vscr_sat = context->vscr_sat;
   captured.njm_enabled = uint8_t(backend_context->njm_enabled);
   captured.stackpoints.reserve(backend_context->current_stackpoint_depth);

@@ -8,6 +8,9 @@
  */
 
 #include "xenia/vfs/devices/xcontent_devices/stfs_container_device.h"
+
+#include <unordered_set>
+
 #include "xenia/base/logging.h"
 #include "xenia/kernel/xam/content_manager.h"
 #include "xenia/vfs/devices/xcontent_devices/stfs_container_entry.h"
@@ -57,17 +60,19 @@ StfsContainerDevice::Result StfsContainerDevice::Read() {
 
   std::vector<StfsContainerEntry*> all_entries;
 
-  // Load all listings.
-  StfsDirectoryBlock directory;
-
-  auto& descriptor =
+  const auto& descriptor =
       GetContainerHeader()->content_metadata.volume_descriptor.stfs;
   uint32_t table_block_index = descriptor.file_table_block_number();
-  size_t n = 0;
-  for (n = 0; n < descriptor.file_table_block_count; n++) {
+  std::unordered_set<uint32_t> table_blocks;
+  for (size_t n = 0; n < descriptor.file_table_block_count; ++n) {
     const size_t offset = BlockToOffset(table_block_index);
-    directory = *reinterpret_cast<StfsDirectoryBlock*>(data_->data() + offset);
-
+    if (!table_blocks.insert(table_block_index).second ||
+        offset > data_->size() ||
+        sizeof(StfsDirectoryBlock) > data_->size() - offset) {
+      return Result::kDamagedFile;
+    }
+    const auto& directory =
+        *reinterpret_cast<const StfsDirectoryBlock*>(data_->data() + offset);
     for (size_t m = 0; m < kEntriesPerDirectoryBlock; m++) {
       const StfsDirectoryEntry& dir_entry = directory.entries[m];
 
@@ -76,28 +81,35 @@ StfsContainerDevice::Result StfsContainerDevice::Read() {
         break;
       }
 
-      StfsContainerEntry* parent_entry =
-          dir_entry.directory_index == 0xFFFF
-              ? root_entry
-              : all_entries[dir_entry.directory_index];
-
-      std::unique_ptr<StfsContainerEntry> entry =
-          ReadEntry(parent_entry, &dir_entry);
+      if (dir_entry.flags.name_length == 0 ||
+          dir_entry.flags.name_length > sizeof(dir_entry.name)) {
+        return Result::kDamagedFile;
+      }
+      auto* parent_entry = root_entry;
+      const uint16_t parent_index = dir_entry.directory_index;
+      if (parent_index != 0xFFFF) {
+        if (parent_index >= all_entries.size() ||
+            !(all_entries[parent_index]->attributes() &
+              kFileAttributeDirectory)) {
+          return Result::kDamagedFile;
+        }
+        parent_entry = all_entries[parent_index];
+      }
+      auto entry = ReadEntry(parent_entry, &dir_entry);
+      if (!entry) {
+        return Result::kDamagedFile;
+      }
       all_entries.push_back(entry.get());
       parent_entry->children_.emplace_back(std::move(entry));
     }
 
-    const StfsHashEntry* block_hash = GetBlockHash(table_block_index);
-    table_block_index = block_hash->level0_next_block();
-    if (table_block_index == kEndOfChain) {
-      break;
+    if (n + 1 < descriptor.file_table_block_count) {
+      const StfsHashEntry* block_hash = GetBlockHash(table_block_index);
+      if (!block_hash || block_hash->level0_next_block() == kEndOfChain) {
+        return Result::kDamagedFile;
+      }
+      table_block_index = block_hash->level0_next_block();
     }
-  }
-
-  if (n + 1 != descriptor.file_table_block_count) {
-    XELOGW("STFS read {} file table blocks, but STFS headers expected {}!",
-           n + 1, descriptor.file_table_block_count);
-    assert_always();
   }
 
   return Result::kSuccess;
@@ -125,7 +137,7 @@ std::unique_ptr<StfsContainerEntry> StfsContainerDevice::ReadEntry(
     entry->data_size_ = dir_entry->length;
   }
   entry->size_ = dir_entry->length;
-  entry->allocation_size_ = xe::round_up(dir_entry->length, kBlockSize);
+  entry->allocation_size_ = xe::round_up(entry->size_, kBlockSize);
 
   entry->create_timestamp_ =
       decode_fat_timestamp(dir_entry->create_date, dir_entry->create_time);
@@ -133,42 +145,35 @@ std::unique_ptr<StfsContainerEntry> StfsContainerDevice::ReadEntry(
       decode_fat_timestamp(dir_entry->modified_date, dir_entry->modified_time);
   entry->access_timestamp_ = entry->write_timestamp_;
 
-  // Fill in all block records.
-  // It's easier to do this now and just look them up later, at the cost
-  // of some memory. Nasty chain walk.
-  // TODO(benvanik): optimize if flags.contiguous is set.
+  // Contiguous data needs only one record per run, even for large titles.
   if (entry->attributes() & X_FILE_ATTRIBUTE_NORMAL) {
     uint32_t block_index = dir_entry->start_block_number();
-    size_t remaining_size = dir_entry->length;
-    while (remaining_size && block_index != kEndOfChain) {
-      size_t block_size =
-          std::min(static_cast<size_t>(kBlockSize), remaining_size);
-      size_t offset = BlockToOffset(block_index);
-      entry->block_list_.push_back({0, offset, block_size});
-      remaining_size -= block_size;
-      auto block_hash = GetBlockHash(block_index);
-      block_index = block_hash->level0_next_block();
+    size_t remaining = dir_entry->length;
+    if (remaining > data_->size()) {
+      return nullptr;
     }
-
-    if (remaining_size) {
-      // Loop above must have exited prematurely, bad hash tables?
-      XELOGW(
-          "STFS file {} only found {} bytes for file, expected {} ({} "
-          "bytes missing)",
-          name, dir_entry->length.get() - remaining_size,
-          dir_entry->length.get(), remaining_size);
-      assert_always();
-    }
-
-    // Check that the number of blocks retrieved from hash entries matches
-    // the block count read from the file entry
-    if (entry->block_list_.size() != dir_entry->allocated_data_blocks()) {
-      XELOGW(
-          "STFS failed to read correct block-chain for entry {}, read {} "
-          "blocks, expected {}",
-          entry->name_, entry->block_list_.size(),
-          dir_entry->allocated_data_blocks());
-      assert_always();
+    while (remaining) {
+      const size_t length = std::min<size_t>(kBlockSize, remaining);
+      const size_t offset = BlockToOffset(block_index);
+      if (block_index == kEndOfChain || offset > data_->size() ||
+          length > data_->size() - offset) {
+        return nullptr;
+      }
+      auto& records = entry->block_list_;
+      if (!records.empty() &&
+          records.back().offset + records.back().length == offset) {
+        records.back().length += length;
+      } else {
+        records.push_back({0, offset, length});
+      }
+      remaining -= length;
+      if (remaining) {
+        const auto* hash = GetBlockHash(block_index);
+        if (!hash || hash->level0_next_block() == block_index) {
+          return nullptr;
+        }
+        block_index = hash->level0_next_block();
+      }
     }
   }
 
@@ -190,7 +195,7 @@ size_t StfsContainerDevice::BlockToOffset(uint64_t block_index) const {
     }
   }
 
-  return xe::round_up(GetContainerHeader()->content_header.header_size,
+  return xe::round_up(size_t(header_->content_header.header_size.get()),
                       kBlockSize) +
          (block << 12);
 }
@@ -223,7 +228,8 @@ uint32_t StfsContainerDevice::BlockToHashBlockNumber(
 size_t StfsContainerDevice::BlockToHashBlockOffset(uint32_t block_index,
                                                    uint32_t hash_level) const {
   const uint64_t block = BlockToHashBlockNumber(block_index, hash_level);
-  return xe::round_up(header_->content_header.header_size, kBlockSize) +
+  return xe::round_up(size_t(header_->content_header.header_size.get()),
+                      kBlockSize) +
          (block << 12);
 }
 
@@ -239,57 +245,36 @@ const uint8_t StfsContainerDevice::GetAmountOfHashLevelsToCheck(
   return 0;
 }
 
-void StfsContainerDevice::UpdateCachedHashTable(
-    uint32_t block_index, uint8_t hash_level,
-    uint32_t& secondary_table_offset) {
-  const size_t hash_offset = BlockToHashBlockOffset(block_index, hash_level);
-  // Do nothing. It's already there.
-  if (!cached_hash_tables_.count(hash_offset)) {
-    cached_hash_tables_[hash_offset] = *reinterpret_cast<StfsHashTable*>(
-        data_->data() + hash_offset + secondary_table_offset);
+const StfsHashEntry* StfsContainerDevice::GetBlockHash(
+    uint32_t block_index) const {
+  const auto& descriptor = header_->content_metadata.volume_descriptor.stfs;
+  const bool read_only = header_->is_package_readonly();
+  const int highest =
+      read_only ? 0
+                : GetAmountOfHashLevelsToCheck(descriptor.total_block_count);
+  size_t secondary =
+      !read_only && descriptor.flags.bits.root_active_index ? kBlockSize : 0;
+
+  // The mapping is read-only and already lives for the entire mount. Walk
+  // directly through the selected tables without copying every hash page.
+  for (int level = highest; level >= 0; --level) {
+    const size_t offset =
+        BlockToHashBlockOffset(block_index, level) + secondary;
+    if (offset > data_->size() ||
+        sizeof(StfsHashTable) > data_->size() - offset) {
+      return nullptr;
+    }
+    const auto* table =
+        reinterpret_cast<const StfsHashTable*>(data_->data() + offset);
+    const uint32_t divisor = level ? kBlocksPerHashLevel[level - 1] : 1;
+    const auto* record =
+        &table->entries[(block_index / divisor) % kBlocksPerHashLevel[0]];
+    if (!level) {
+      return record;
+    }
+    secondary = record->levelN_active_index() ? kBlockSize : 0;
   }
-
-  uint32_t record = block_index % kBlocksPerHashLevel[0];
-  if (hash_level >= 1) {
-    record = (block_index / kBlocksPerHashLevel[hash_level - 1]) %
-             kBlocksPerHashLevel[0];
-  }
-  const StfsHashEntry* record_data =
-      &cached_hash_tables_[hash_offset].entries[record];
-  secondary_table_offset = record_data->levelN_active_index() ? kBlockSize : 0;
-}
-
-void StfsContainerDevice::UpdateCachedHashTables(
-    uint32_t block_index, uint8_t highest_hash_level_to_update,
-    uint32_t& secondary_table_offset) {
-  for (int8_t level = highest_hash_level_to_update; level >= 0; level--) {
-    UpdateCachedHashTable(block_index, level, secondary_table_offset);
-  }
-}
-
-const StfsHashEntry* StfsContainerDevice::GetBlockHash(uint32_t block_index) {
-  const StfsVolumeDescriptor& descriptor =
-      header_->content_metadata.volume_descriptor.stfs;
-
-  // Offset for selecting the secondary hash block, in packages that have them
-  uint32_t secondary_table_offset =
-      descriptor.flags.bits.root_active_index ? kBlockSize : 0;
-
-  uint8_t hash_levels_to_process =
-      GetAmountOfHashLevelsToCheck(descriptor.total_block_count);
-
-  if (header_->is_package_readonly()) {
-    secondary_table_offset = 0;
-    // Because we have read only package we only need to check first hash level.
-    hash_levels_to_process = 0;
-  }
-
-  UpdateCachedHashTables(block_index, hash_levels_to_process,
-                         secondary_table_offset);
-
-  const size_t hash_offset = BlockToHashBlockOffset(block_index, 0);
-  const uint32_t record = block_index % kBlocksPerHashLevel[0];
-  return &cached_hash_tables_[hash_offset].entries[record];
+  return nullptr;
 }
 
 const uint8_t StfsContainerDevice::GetBlocksPerHashTableFromContainerHeader()

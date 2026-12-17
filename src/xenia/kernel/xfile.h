@@ -197,6 +197,8 @@ class XFile : public XObject {
 
   vfs::File* file_ = nullptr;
   std::string absolute_path_;
+  uint32_t unavailable_access_ = 0;
+  bool unavailable_is_directory_ = false;
   std::unique_ptr<threading::Event> async_event_ = nullptr;
 
   std::mutex file_lock_;

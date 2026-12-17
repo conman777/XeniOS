@@ -1123,7 +1123,7 @@ void A64CodeCache::AddIndirection64(uint32_t guest_address,
   uint32_t* indirection_slot =
       reinterpret_cast<uint32_t*>(indirection_table_base_ + guest_offset);
   const uint32_t encoded_target = EncodeIndirectionTarget(host_address);
-  *indirection_slot = encoded_target;
+  __atomic_store_n(indirection_slot, encoded_target, __ATOMIC_RELEASE);
 
   if (ShouldLogIndirectionTable()) {
     XELOGI(

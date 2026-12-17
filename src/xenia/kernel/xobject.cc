@@ -9,7 +9,11 @@
 
 #include "xenia/kernel/xobject.h"
 
+#include <algorithm>
+#include <cmath>
+
 #include "xenia/base/byte_stream.h"
+#include "xenia/base/clock.h"
 #include "xenia/cpu/processor.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/shim_utils.h"
@@ -238,16 +242,37 @@ void XObject::SetAttributes(uint32_t obj_attributes_ptr) {
   }
 }
 
-uint32_t XObject::TimeoutTicksToMs(int64_t timeout_ticks) {
+std::chrono::microseconds XObject::TimeoutDuration(int64_t timeout_ticks) {
+  // Positive NT deadlines use the guest FILETIME epoch. Negative values
+  // are relative 100 ns ticks. Subtract as unsigned to handle INT64_MIN.
+  uint64_t ticks;
   if (timeout_ticks > 0) {
-    // NetDll_WSAWaitForMultipleEvents provides timeout in form of MS.
-    return (uint32_t)timeout_ticks;
-  } else if (timeout_ticks < 0) {
-    // Relative time.
-    return (uint32_t)(-timeout_ticks / 10000);  // Ticks -> MS
+    const uint64_t now = Clock::QueryGuestSystemTime();
+    const uint64_t deadline = static_cast<uint64_t>(timeout_ticks);
+    ticks = deadline > now ? deadline - now : 0;
   } else {
-    return 0;
+    ticks = uint64_t(0) - static_cast<uint64_t>(timeout_ticks);
   }
+  // A faster guest clock shortens the corresponding host wait. Keep short
+  // sleeps precise and reserve 0xFFFFFFFF milliseconds for infinite waits.
+  constexpr uint64_t kMaxUs = uint64_t(0xFFFFFFFEu) * 1000;
+  uint64_t us = (ticks + 9) / 10;
+  const double rate = Clock::guest_time_scalar();
+  if (!cvars::clock_no_scaling && rate != 1.0 && rate > 0.0) {
+    us = uint64_t(std::min<double>(std::ceil(double(ticks) / (10.0 * rate)),
+                                   double(kMaxUs)));
+  }
+  return std::chrono::microseconds(std::min(us, kMaxUs));
+}
+
+uint32_t XObject::TimeoutTicksToMs(int64_t timeout_ticks) {
+  return uint32_t((TimeoutDuration(timeout_ticks).count() + 999) / 1000);
+}
+
+std::chrono::milliseconds XObject::WaitTimeout(const uint64_t* timeout) {
+  return timeout ? std::chrono::milliseconds(
+                       TimeoutTicksToMs(static_cast<int64_t>(*timeout)))
+                 : std::chrono::milliseconds::max();
 }
 
 X_STATUS XObject::Wait(uint32_t wait_reason, uint32_t processor_mode,
@@ -260,10 +285,7 @@ X_STATUS XObject::Wait(uint32_t wait_reason, uint32_t processor_mode,
     return X_STATUS_SUCCESS;
   }
 
-  auto timeout_ms =
-      opt_timeout ? std::chrono::milliseconds(Clock::ScaleGuestDurationMillis(
-                        TimeoutTicksToMs(*opt_timeout)))
-                  : std::chrono::milliseconds::max();
+  const auto timeout_ms = WaitTimeout(opt_timeout);
 
   SaveStateGuestWaitScope save_state_wait_scope;
   auto result =
@@ -291,10 +313,7 @@ X_STATUS XObject::SignalAndWait(XObject* signal_object, XObject* wait_object,
   auto wait_admission =
       wait_object->kernel_state()->AcquireSaveStateKernelAsyncAdmission(
           save_state::KernelAsyncDomain::kWait);
-  auto timeout_ms =
-      opt_timeout ? std::chrono::milliseconds(Clock::ScaleGuestDurationMillis(
-                        TimeoutTicksToMs(*opt_timeout)))
-                  : std::chrono::milliseconds::max();
+  const auto timeout_ms = WaitTimeout(opt_timeout);
 
   SaveStateGuestWaitScope save_state_wait_scope;
   auto result = xe::threading::SignalAndWait(
@@ -317,27 +336,29 @@ X_STATUS XObject::SignalAndWait(XObject* signal_object, XObject* wait_object,
   }
 }
 
-X_STATUS XObject::WaitMultiple(uint32_t count, XObject** objects,
+X_STATUS XObject::WaitMultiple(uint32_t count,
+                               const object_ref<XObject>* objects,
                                uint32_t wait_type, uint32_t wait_reason,
                                uint32_t processor_mode, uint32_t alertable,
                                uint64_t* opt_timeout) {
-  save_state::KernelAsyncAdmissionBoundary::Operation wait_admission;
-  if (count && objects[0]) {
-    wait_admission =
-        objects[0]->kernel_state()->AcquireSaveStateKernelAsyncAdmission(
-            save_state::KernelAsyncDomain::kWait);
+  if (!count || count > 64 || !objects || wait_type > 1 || !objects[0]) {
+    return X_STATUS_INVALID_PARAMETER;
   }
+  auto wait_admission =
+      objects[0]->kernel_state()->AcquireSaveStateKernelAsyncAdmission(
+          save_state::KernelAsyncDomain::kWait);
   xe::threading::WaitHandle* wait_handles[64];
-
   for (size_t i = 0; i < count; ++i) {
+    if (!objects[i]) {
+      return X_STATUS_INVALID_PARAMETER;
+    }
     wait_handles[i] = objects[i]->GetWaitHandle();
-    assert_not_null(wait_handles[i]);
+    if (!wait_handles[i]) {
+      return X_STATUS_OBJECT_TYPE_MISMATCH;
+    }
   }
 
-  auto timeout_ms =
-      opt_timeout ? std::chrono::milliseconds(Clock::ScaleGuestDurationMillis(
-                        TimeoutTicksToMs(*opt_timeout)))
-                  : std::chrono::milliseconds::max();
+  const auto timeout_ms = WaitTimeout(opt_timeout);
 
   SaveStateGuestWaitScope save_state_wait_scope;
   if (wait_type) {

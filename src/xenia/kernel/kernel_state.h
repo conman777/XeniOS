@@ -265,6 +265,10 @@ class KernelState {
   // This DOES NOT RETURN if called from a guest thread!
   void TerminateTitle(bool preserve_guest_memory_for_restore = false);
 
+  void StartDispatchThread();
+  // Run work that needs a guest CPU context on the kernel dispatch thread.
+  void QueueDispatch(std::function<void()> callback);
+
   // Gracefully stops the dispatch thread. Call before force-terminating
   // threads to avoid corrupting the CV it's blocked on.
   void ShutdownDispatchThread();
@@ -436,10 +440,11 @@ class KernelState {
   object_ref<XHostThread> dispatch_thread_;
   // Must be guarded by the global critical region.
   util::NativeList dpc_list_;
-  std::condition_variable_any dispatch_cond_;
+  // Protect the queue, pause request and acknowledgement with the same lock.
+  std::mutex dispatch_mutex_;
+  std::condition_variable dispatch_cond_;
   std::list<std::function<void()>> dispatch_queue_;
-  std::atomic<bool> dispatch_save_state_pause_requested_ = false;
-  std::mutex dispatch_save_state_mutex_;
+  bool dispatch_save_state_pause_requested_ = false;
   std::condition_variable dispatch_save_state_condition_;
   bool dispatch_save_state_paused_ = false;
 

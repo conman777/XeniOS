@@ -1,19 +1,39 @@
 # Android development
 
-Current status (2026-09-24): **experimental; Halo Reach plays its campaign
-with correct lighting and colours on the tested Odin2 Portal**. Menus, input,
-the intro cinematic and first-person gameplay with HUD render like the PC
-reference at about 15 fps in gameplay (optimized native build); see
-[Performance](#performance-2026-09-25). A successful build or a visible menu does not establish game
-compatibility.
-
-See [Verified state](#verified-state-2026-09-24) for what was measured, and
-[Trace diff](#trace-diff-finding-rendering-bugs) for how rendering bugs are
-located.
-
 This guide is the entry point for Android work in this checkout. Historical
 work orders and AI reports describe past experiments; their conclusions need
 current source and device evidence before reuse.
+
+## Current Android checks (December 2026)
+
+**Experimental.** Halo Reach and Silent Hill Downpour reached controllable
+campaign scenes on an x86-64 Android virtual device. This covers two game
+builds and particular scenes. There is no catalog-wide pass and no current
+physical ARM64 gameplay measurement. The Odin2 Portal measurements later in
+this guide describe earlier builds. Compare two APKs on the same device,
+graphics driver, scene, resolution, cap, shader-cache state and thermal profile.
+
+The launcher remembers **Frame limit** and **3D shading** for each game path.
+Choose **Use profile** to remove that override. The Android frame limit defaults
+to 60 FPS. A 30 FPS title can still render at 30, and changing this setting
+does not change the guest vblank rate. **Faster, softer detail** requests
+coarse shading on supported Vulkan hardware. Check the applied rate and
+`coarse_draws` before attributing a performance change to this setting. The
+virtual GPU used here did not support the Odin's coarse shading path.
+
+The internal profile copied by older launchers may contain a 30 FPS limit
+and Halo-specific options. The loader recognizes the exact unedited old
+template and uses current defaults without replacing the file. Edited
+profiles and external overrides still apply. Check the effective startup
+log when changing settings. Back up both profiles, the config, ordinary
+saves and diagnostic slots before any installation or profile experiment.
+
+To find a compatibility regression, record the title ID, guest executable
+version, container format, Android ABI, page size, GPU driver, effective
+settings and last working stage. Distinguish discovery, loading, first
+presented frame, menu input, gameplay, correct rendering and save/reload.
+A matching frame in a trace replay establishes a regression check for the
+renderer only. The trace skips the CPU, file I/O and guest scheduling.
 
 ## Source and device
 
@@ -23,7 +43,8 @@ artifacts and backups. Its `cleanroom-x360` subdirectory is a separate project.
 
 Test device: Odin2 Portal, serial `adf63ecd`, ARM64, 4 KB pages, about 7 GiB
 usable physical RAM. Debug package: `jp.xenios.emulator.github.debug`.
-The current test game is Halo Reach. Other games are unverified by this audit.
+The physical device results below cover Halo Reach. The virtual device checks
+are recorded separately.
 
 ## Build and checks
 
@@ -57,6 +78,26 @@ The single-ABI build is marked test-only and written to
 with `adb install -r -t <apk>`. The Release sections of `build/*.prj.Android.mk`
 are hand-maintained. If a source file is added only to the Debug section, the
 optimized link fails with undefined symbols; copy the `LOCAL_SRC_FILES` list.
+
+To produce the optimized two-ABI debug APK and run the launcher tests, use
+the same JDK and SDK as above from `android/android_studio_project`.
+
+```powershell
+.\gradlew.bat --offline --no-daemon "-Pandroid.aapt2FromMavenOverride=$env:LOCALAPPDATA\Android\Sdk\build-tools\33.0.2\aapt2.exe" "-PxeniaNativeConfig=Release" assembleGithubDebug testGithubDebugUnitTest
+```
+
+After that build, run the following from the source root. Without
+`-Serial`, the native test script builds a standalone binary. Supplying
+a serial runs it under `/data/local/tmp` on the selected Android test
+environment. It does not launch the app or access the app's saves.
+
+```powershell
+python tools/android/test_apk_alignment.py android/android_studio_project/app/build/outputs/apk/github/debug/app-github-debug.apk
+.\tools\android\Test-AndroidNative.ps1 -Abi arm64-v8a -IncludeCpu
+.\tools\android\Test-AndroidNative.ps1 -Abi x86_64 -IncludeCpu
+.\tools\android\Measure-AndroidGameplay.ps1 -SelfTest
+python -B tools/android/test_compare_gameplay.py
+```
 
 Run the targeted cleanup regression checks from the source root:
 
@@ -104,6 +145,55 @@ Retained experiments are unresolved work. Do not add another default-on
 workaround without a reproducible defect, a defined expected result and a
 device comparison. Remove a workaround only when its replacement is verified
 or its lack of effect is established from all callers.
+
+## Optional custom Vulkan driver (Android ARM64)
+
+Stock Vulkan remains the default. On Android 9+ ARM64, set this one line in
+the existing UTF-8 external files/xenios_android_profile.txt (preserve its
+other settings), then restart the emulator process:
+
+~~~ini
+vulkan_custom_driver=/sdcard/Android/data/jp.xenios.emulator.github.debug/files/gpu_drivers/turnip-mainline-v32/libvulkan_freedreno.so
+~~~
+
+For example, upload the separately obtained driver with these PowerShell
+commands (the APK does not bundle Mesa drivers):
+
+~~~powershell
+$driverDir = '/sdcard/Android/data/jp.xenios.emulator.github.debug/files/gpu_drivers/turnip-mainline-v32'
+adb shell mkdir -p $driverDir
+adb push E:\xbox360emu-build\gpu-drivers\turnip-mainline-v32\libvulkan_freedreno.so "$driverDir/libvulkan_freedreno.so"
+~~~
+
+The selected file is copied on startup to the app-private
+files/gpu_drivers/active/ directory before loading, since external storage
+cannot be used for executable mappings. No manual private-storage copy is
+needed. Set vulkan_custom_driver= to return to stock (also overriding a
+value in the internal profile). Restart between driver changes.
+
+WindowedAppActivity supplies the extracted native library directory, a
+code-cache temp subdirectory, and the private driver staging directory before
+native initialization, including the debug --es target entry point.
+ApplyAndroidProfileFileOverrides runs before emulator/graphics setup.
+Custom loading or instance initialization failures log the reason and retry
+stock. A successfully initialized loader logs VulkanDriver: stock or
+VulkanDriver: custom <source path> (private copy: <directory>).
+Confirm the actual implementation using the existing device driverName and
+driverInfo logs: libadrenotools may internally fall back to a vendor driver.
+Device creation/game compatibility still require device testing.
+
+Gradle invokes android/build-adrenotools.ps1 to build ARM64 API-28 shared
+helper libraries with SDK CMake 3.22.1 and NDK 25.0.8775105; generated files
+stay in app/build/adrenotools. The separate clone at
+third_party/libadrenotools must include its lib/linkernsbypass submodule.
+The script verifies libadrenotools revision
+8fae8ce254dfc1344527e05301e43f37dea2df80 and linkernsbypass revision
+aa3975893d83ef1bc84c321ec60c65fbf1287887. The upstream BSD license files
+remain in that tree. Both manifest extraction and legacy JNI packaging are
+enabled so the hook libraries exist in ApplicationInfo.nativeLibraryDir;
+this follows the upstream API contract and
+[AdrenoToolsTest packaging](https://github.com/darksylinc/AdrenoToolsTest/blob/master/app/build.gradle.kts).
+Android 7/8 and other architectures continue to use stock Vulkan.
 
 ## Saves and repeatable device checks
 
@@ -314,6 +404,16 @@ Profile gotchas:
   need no rebuild.
 - `files/xenios_android_profile.txt` on external storage loads after the
   internal one and overrides the keys it contains.
+- Per-title settings go after the global profile and before the GPU is
+  created: first the built-in defaults in `kAndroidTitleProfiles`
+  (`xenia_main.cc`; `5454082B` Red Dead Redemption: `readback_resolve=none`,
+  `vulkan_direct_rt_to_texture_blit_extended=31`; `4D53085B` Halo: Reach:
+  `readback_resolve=fast`, `vulkan_direct_rt_to_texture_blit_extended=15`),
+  then `files/titles/<TITLEID>.txt` (8 uppercase hex digits, the same UTF-8
+  `key=value` format; internal first, then external, later wins). Keep
+  title-specific keys out of the global file, and check the single
+  `Android per-title profile applied for <TITLEID>: ...` log line, which also
+  names the `titles/` file that was loaded.
 - `xenios.config.toml` stores every cvar's value when it's written, so a
   changed code default doesn't apply to an install that already saved the
   old value. Delete the line to get the new default.
@@ -503,9 +603,9 @@ slot hashes were verified unchanged.
 
 The bundled profile uses `readback_resolve=fast` and asynchronous shader
 compilation, and leaves memory budgets to the native Android defaults. It is
-copied only on first launch. Updating the APK preserves existing internal and
-external profiles; it does not migrate their settings. Back up both profiles
-and `xenios.config.toml` before adjusting an existing install. The September 26
+copied only on first launch. The unmodified legacy internal template is
+recognized in memory as described above. Back up both profiles and
+`xenios.config.toml` before adjusting an existing install. The September 26
 Odin tests already used fast readback, so the bundled-profile correction is
 not a newly measured speedup on that device.
 
@@ -515,10 +615,53 @@ configuration. Restore the same diagnostic scene, let shaders finish compiling,
 confirm input and new game frames, then collect at least two minutes:
 
 ```powershell
-.\tools\android\Measure-AndroidGameplay.ps1 -Serial adf63ecd -Seconds 120 -OutputRoot C:\captures\xenios-perf
+.\tools\android\Measure-AndroidGameplay.ps1 -Serial adf63ecd -Seconds 120 -Scene "Reach stationary checkpoint 30" -IncludePresentation -OutputRoot C:\captures\xenios-perf
 ```
 
-Each unique bundle contains the installed APK(s) and SHA-256 hashes, both
+The command above records both the internal counters and Android's presentation
+timestamps. Use the same scene name for every capture in a comparison.
+Alternate builds A, B, B, A with the same title update, checkpoint, camera,
+driver, resolution, frame cap, power profile and warm caches. Recheck the
+screen and effective settings in each capture. Pause background work and
+record thermal conditions. Use a new launch for each independent trial.
+
+Pass each timestamped capture directory to the comparison tool.
+
+```powershell
+python tools/android/compare_gameplay.py --before C:\captures\A1 C:\captures\A2 --after C:\captures\B1 C:\captures\B2
+python -B tools/android/test_compare_gameplay.py
+```
+
+The default calculation divides the total number of frame intervals by
+their total time. Percentiles pool those intervals within each build and
+exclude time between captures. The tool checks device identity, display,
+page size, app ABI, package, scene label, process continuity, installed
+hashes and timestamp coverage. It cannot verify matching camera position,
+settings or thermal conditions. Inspect the per-run results for drift.
+
+Some system images return no per-surface timestamps. Omit
+`-IncludePresentation` for those images and use `--metric refreshed` for
+both groups of captures. Refreshed-output FPS measures successful emulator
+refreshes, which may differ from the frames visible on the display.
+
+For Android presentation timing, including a build with no log output, run
+the following against an already visible scene.
+
+```powershell
+.\tools\android\Measure-AndroidGameplay.ps1 -Serial adf63ecd -Seconds 120 -PresentationOnly -OutputRoot C:\captures\xenios-present
+```
+
+This mode samples the game SurfaceView's actual presentation timestamps,
+checks overlapping samples and reports presented FPS and the median, 95th
+and 99th percentile frame times. It cannot distinguish newly rendered
+content from an identical frame submitted again. See Android's
+[FrameTracker timestamp order](https://android.googlesource.com/platform/frameworks/native/+/master/services/surfaceflinger/FrameTracker.cpp).
+Measure multiple windows in both build orders. For a performance claim
+about a handheld, compare both builds on that handheld. Host GPU speed,
+binary translation and a different shading mode prevent a trustworthy
+conversion from virtual-device FPS.
+
+In the normal diagnostics mode each unique bundle contains the installed APK(s) and SHA-256 hashes, both
 profile locations, saved config, startup and continuous logs, GPU clock/busy
 samples, memory information and a final screenshot. `summary.json` reports
 elapsed-time-weighted swap and refreshed-output FPS, frame-weighted GPU time

@@ -23,9 +23,16 @@ void SvodContainerFile::Destroy() { delete this; }
 
 size_t SvodContainerFile::Read(std::span<uint8_t> buffer, size_t offset,
                                size_t record_file) {
-  auto& file = entry_->files()->at(record_file);
-  xe::filesystem::Seek(file, offset, SEEK_SET);
-  return fread(buffer.data(), 1, buffer.size(), file);
+  const auto& files = *entry_->files();
+  if (record_file >= files.size()) {
+    return 0;
+  }
+  // Entries share a fragment. Positional reads keep concurrent game streams
+  // independent, even when they read different sectors of the same file.
+  size_t bytes_read = 0;
+  files[record_file].file->Read(offset, buffer.data(), buffer.size(),
+                                &bytes_read);
+  return bytes_read;
 }
 
 }  // namespace vfs

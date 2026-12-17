@@ -237,6 +237,9 @@ bool PPCTranslator::Translate(GuestFunction* function,
 
   // Emit function.
   uint32_t emit_flags = 0;
+  if (scanner_->reads_fpscr()) {
+    emit_flags |= PPCHIRBuilder::EMIT_FP_STATUS;
+  }
   if (debug_info) {
     emit_flags |= PPCHIRBuilder::EMIT_DEBUG_COMMENTS;
   }

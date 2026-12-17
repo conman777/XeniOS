@@ -141,8 +141,8 @@ $shutdown = Read-Prefix $source 'void VulkanRenderTargetCache::Shutdown(' '  con
 # work represented by a content read. A skipped draw must not leave stale data.
 $clearStart = $source.IndexOf('void VulkanRenderTargetCache::ClearPendingDrawPassTransfers(')
 $clearEnd = $source.IndexOf('bool VulkanRenderTargetCache::BuildTransferRectanglePlans(', $clearStart)
-$flushStart = $source.IndexOf('bool VulkanRenderTargetCache::FlushPendingDrawPassTransfers(')
-$flushEnd = $source.IndexOf('VkRenderPass VulkanRenderTargetCache::GetHostRenderTargetsRenderPass(', $flushStart)
+$flushStart = $source.IndexOf('void VulkanRenderTargetCache::FlushPendingDepthOverwriteTransfers(')
+$flushEnd = $source.IndexOf('VkRenderPass VulkanRenderTargetCache::GetOrCreateHostRenderTargetsRenderPass(', $flushStart)
 if ($clearStart -lt 0 -or $clearEnd -lt $clearStart -or $flushStart -lt 0 -or $flushEnd -lt $flushStart) {
   throw 'Cannot locate queue draining functions'
 }
@@ -157,18 +157,44 @@ constexpr unsigned VK_NULL_HANDLE = 0;
 struct VulkanRenderTargetCache {
   std::array<std::vector<int>, 5> pending_draw_pass_transfers_;
   std::array<void*, 5> pending_draw_pass_render_targets_ = {};
+  enum class DepthOverwriteState { kNotEvaluated, kCandidate, kRejectDrawNotRecorded };
+  DepthOverwriteState next_update_depth_overwrite_state_ = DepthOverwriteState::kNotEvaluated;
+  void* pending_depth_overwrite_render_target_ = nullptr;
+  bool pending_depth_overwrite_depth_only_ = false;
+  std::vector<int> pending_depth_overwrite_transfers_;
+  std::array<void*, 5> last_update_vulkan_render_targets_ = {};
+  unsigned resolve_clears_flushed = 0, resolve_clears_cleared = 0;
+  unsigned depth_encoded = 0;
   unsigned pending_draw_pass_transfer_mask_ = 0, encoded = 0, content = 0, saved = 0;
   bool scaled = false;
+  void FlushAllPendingResolveClears() { ++resolve_clears_flushed; }
+  void ClearPendingResolveClears() { ++resolve_clears_cleared; }
   bool HasPendingDrawPassTransfers() { return pending_draw_pass_transfer_mask_ != 0; }
   bool IsDrawResolutionScaled() { return scaled; }
+  void QueueDepth() {
+    pending_depth_overwrite_render_target_ = this;
+    pending_depth_overwrite_transfers_ = {1};
+    next_update_depth_overwrite_state_ = DepthOverwriteState::kCandidate;
+  }
   void Queue() {
+    QueueDepth();
     pending_draw_pass_transfers_[1] = {1};
     pending_draw_pass_render_targets_[1] = this;
     pending_draw_pass_transfer_mask_ = 2;
   }
   void PerformTransfersAndResolveClears(unsigned, void* const*, const std::vector<int>* transfers) {
+    assert(!pending_depth_overwrite_render_target_);
     assert(transfers[1].size() == 1); ++encoded; ++content;
   }
+  void PerformPendingDepthOverwriteTransfers(const void* cutout, DepthOverwriteState reason) {
+    // No recorded draw means the depth transfer must cover the whole region.
+    assert(!cutout && reason == DepthOverwriteState::kRejectDrawNotRecorded);
+    if (!pending_depth_overwrite_render_target_) return;
+    ++depth_encoded;
+    pending_depth_overwrite_render_target_ = nullptr;
+    pending_depth_overwrite_transfers_.clear();
+  }
+  void FlushPendingDepthOverwriteTransfers();
   void ClearPendingDrawPassTransfers();
   bool FlushPendingDrawPassTransfers();
   bool Download(unsigned destination) { @@DOWNLOAD@@ saved = content; return true; }
@@ -188,21 +214,30 @@ int main() {
   VulkanRenderTargetCache cache;
   VulkanCommandProcessor processor{&cache};
   assert(cache.FlushPendingDrawPassTransfers() && !cache.encoded);
+  cache.QueueDepth();
+  assert(cache.FlushPendingDrawPassTransfers() && cache.depth_encoded == 1 && !cache.encoded);
   cache.Queue();
   assert(cache.Download(1) && cache.saved == 1 && !cache.HasPendingDrawPassTransfers());
+  assert(cache.resolve_clears_flushed == 1);
   assert(cache.pending_draw_pass_transfers_[1].empty() && !cache.pending_draw_pass_render_targets_[1]);
   cache.Queue(); uint32_t address = 7, length = 9;
   assert(cache.Resolve(address, length) && cache.saved == 2 && !address && !length);
   cache.Queue();
   assert(processor.EndSubmission(false) && cache.content == 3 && !cache.HasPendingDrawPassTransfers());
   assert(processor.EndSubmission(true) && cache.content == 3);
+  assert(cache.depth_encoded == 4);
   cache.Queue(); processor.submission_open_ = false;
   assert(processor.EndSubmission(false) && cache.HasPendingDrawPassTransfers() && cache.content == 3);
   assert(!cache.Download(VK_NULL_HANDLE) && cache.HasPendingDrawPassTransfers());
   cache.scaled = true;
   assert(!cache.Download(1) && cache.HasPendingDrawPassTransfers());
   cache.Shutdown();
+  assert(cache.resolve_clears_cleared == 1);
+  assert(!cache.pending_depth_overwrite_depth_only_);
   assert(!cache.HasPendingDrawPassTransfers() && cache.content == 3);
+  assert(!cache.pending_depth_overwrite_render_target_ && cache.depth_encoded == 4);
+  assert(cache.pending_depth_overwrite_transfers_.empty());
+  assert(cache.next_update_depth_overwrite_state_ == VulkanRenderTargetCache::DepthOverwriteState::kNotEvaluated);
   assert(cache.pending_draw_pass_transfers_[1].empty() && !cache.pending_draw_pass_render_targets_[1]);
   std::puts("PASS: skipped-draw transfers complete before resolve, save and submission; shutdown discards references");
 }

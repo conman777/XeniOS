@@ -58,6 +58,10 @@ public abstract class WindowedAppActivity extends Activity {
 
     protected abstract String getWindowedAppIdentifier();
 
+    protected boolean validateLaunchArguments(final Bundle arguments) {
+        return true;
+    }
+
     protected boolean isWindowedAppReady() {
         return mAppContext != 0;
     }
@@ -157,6 +161,27 @@ public abstract class WindowedAppActivity extends Activity {
     protected void onCreate(final Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         enterImmersiveMode();
+
+        // Supply these for all entry points, including debug direct launches.
+        Bundle launchArguments = getIntent().getBundleExtra(EXTRA_CVARS);
+        if (launchArguments == null) {
+            launchArguments = new Bundle();
+        }
+        final java.io.File driverTmp = new java.io.File(getCodeCacheDir(), "adrenotools");
+        driverTmp.mkdirs();
+        launchArguments.putString(
+                "android_native_library_dir", getApplicationInfo().nativeLibraryDir);
+        final java.io.File externalFiles = getExternalFilesDir(null);
+        launchArguments.putString("android_external_files_dir",
+                externalFiles == null ? "" : externalFiles.getAbsolutePath());
+        launchArguments.putString("android_adrenotools_tmp_dir", driverTmp.getAbsolutePath());
+        launchArguments.putString("android_custom_driver_dir",
+                new java.io.File(getFilesDir(), "gpu_drivers/active").getAbsolutePath());
+        if (!validateLaunchArguments(launchArguments)) {
+            finish();
+            return;
+        }
+        getIntent().putExtra(EXTRA_CVARS, launchArguments);
 
         final String windowedAppIdentifier = getWindowedAppIdentifier();
         mAppContext = initializeWindowedAppOnCreate(windowedAppIdentifier, getAssets());

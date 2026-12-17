@@ -19,10 +19,12 @@
 // Android builds link SPIRV-Tools only when built with XE_ANDROID_SPIRV_TOOLS
 // (the NDK ships its source; the Vulkan SDK has no Android libraries).
 // Only built for arm64 so far.
+#ifndef XE_SPIRV_TOOLS_STUBBED
 #if XE_PLATFORM_ANDROID && !(defined(XE_ANDROID_SPIRV_TOOLS) && defined(__aarch64__))
 #define XE_SPIRV_TOOLS_STUBBED 1
 #else
 #define XE_SPIRV_TOOLS_STUBBED 0
+#endif
 #endif
 
 #if XE_SPIRV_TOOLS_STUBBED

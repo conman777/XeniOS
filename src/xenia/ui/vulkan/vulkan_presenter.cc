@@ -48,6 +48,16 @@ DEFINE_bool(
     "may present with tearing if frames don't meet the host display refresh "
     "rate.",
     "Vulkan");
+#if XE_PLATFORM_ANDROID
+DEFINE_uint32(
+    android_swapchain_max_height, 0,
+    "If not 0, limit the shorter side of the swapchain images to this many "
+    "pixels (for example, 720 creates 1600x720 images for a 2400x1080 window), "
+    "preserving the aspect ratio of the window, so the final presentation pass "
+    "is drawn at a lower resolution and is upscaled to the window by the "
+    "system compositor. Applied when the swapchain is (re)created.",
+    "Vulkan");
+#endif  // XE_PLATFORM_ANDROID
 
 namespace xe {
 namespace ui {
@@ -994,6 +1004,43 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
   // requirements - the maximum 2D framebuffer size on the specific physical
   // device, and the minimum swap chain size on the whole instance - fail to
   // create until the surface becomes smaller).
+  const uint32_t surface_width = width;
+  const uint32_t surface_height = height;
+#if XE_PLATFORM_ANDROID
+  // Optionally create the swapchain at a lower resolution than the window. The
+  // Android Vulkan WSI sets the dimensions of the buffers of the ANativeWindow
+  // to imageExtent and uses the scale-to-window scaling mode, so the compositor
+  // stretches the buffers to the window. The guest output layout is calculated
+  // in surface pixels and rescaled to the render target size
+  // (Presenter::GetGuestOutputPaintFlow), and the UI coordinate space is scaled
+  // to the render target size by the ImmediateDrawer, so the rest of the
+  // presenter works with any swapchain size. Only shrinking, preserving the
+  // aspect ratio, so this is idempotent if the reduced size is ever reported
+  // back as the surface size.
+  const uint32_t swapchain_max_short_side =
+      cvars::android_swapchain_max_height;
+  if (swapchain_max_short_side && width && height) {
+    if (height <= width) {
+      if (height > swapchain_max_short_side) {
+        width = std::max(
+            uint32_t(1),
+            uint32_t((uint64_t(width) * swapchain_max_short_side +
+                      (height >> 1)) /
+                     height));
+        height = swapchain_max_short_side;
+      }
+    } else {
+      if (width > swapchain_max_short_side) {
+        height = std::max(
+            uint32_t(1),
+            uint32_t((uint64_t(height) * swapchain_max_short_side +
+                      (width >> 1)) /
+                     width));
+        width = swapchain_max_short_side;
+      }
+    }
+  }
+#endif  // XE_PLATFORM_ANDROID
   VkExtent2D max_framebuffer_extent =
       util::GetMax2DFramebufferExtent(vulkan_device->properties());
   VkExtent2D image_extent;
@@ -1312,6 +1359,24 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
       swapchain_create_info.imageExtent.height,
       uint32_t(swapchain_create_info.imageFormat),
       uint32_t(swapchain_create_info.imageColorSpace),
+      uint32_t(swapchain_create_info.presentMode));
+  XELOGI(
+      "SwapchainInfo: surface {}x{}, currentTransform {:#x}, "
+      "supportedTransforms {:#x}, currentExtent {}x{}, minImageExtent {}x{}, "
+      "maxImageExtent {}x{}, imageExtent {}x{}, preTransform {:#x}, "
+      "presentMode {}",
+      surface_width, surface_height,
+      uint32_t(surface_capabilities.currentTransform),
+      uint32_t(surface_capabilities.supportedTransforms),
+      surface_capabilities.currentExtent.width,
+      surface_capabilities.currentExtent.height,
+      surface_capabilities.minImageExtent.width,
+      surface_capabilities.minImageExtent.height,
+      surface_capabilities.maxImageExtent.width,
+      surface_capabilities.maxImageExtent.height,
+      swapchain_create_info.imageExtent.width,
+      swapchain_create_info.imageExtent.height,
+      uint32_t(swapchain_create_info.preTransform),
       uint32_t(swapchain_create_info.presentMode));
 
   present_queue_family_out = queue_family_index_present;

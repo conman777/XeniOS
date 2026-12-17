@@ -111,33 +111,30 @@ void SpirvShaderTranslator::ProcessVertexFetchInstruction(
   // Load the needed words.
   unsigned int word_composite_indices[4] = {};
   spv::Id word_composite_constituents[4];
+  // The word offset from the instruction (signed), plus the offset of the word
+  // within the element, ascending.
+  int32_t word_offsets[4];
   uint32_t word_count = 0;
   uint32_t words_remaining = needed_words;
   uint32_t word_index;
   while (xe::bit_scan_forward(words_remaining, &word_index)) {
     words_remaining &= ~(1 << word_index);
-    spv::Id word_address = address;
-    // Add the word offset from the instruction (signed), plus the offset of the
-    // word within the element.
-    int32_t word_offset = instr.attributes.offset + word_index;
-    if (word_offset) {
-      word_address =
-          builder_->createBinOp(spv::OpIAdd, type_int_, word_address,
-                                builder_->makeIntConstant(int(word_offset)));
-    }
     word_composite_indices[word_index] = word_count;
-    // FIXME(Triang3l): Bound checking is not done here, but haven't encountered
-    // any games relying on out-of-bounds access. On Adreno 200 on Android (LG
-    // P705), however, words (not full elements) out of glBufferData bounds
-    // contain 0.
-    word_composite_constituents[word_count++] =
-        LoadUint32FromSharedMemory(word_address);
+    word_offsets[word_count++] =
+        int32_t(instr.attributes.offset) + int32_t(word_index);
   }
+  // FIXME(Triang3l): Bound checking is not done here, but haven't encountered
+  // any games relying on out-of-bounds access. On Adreno 200 on Android (LG
+  // P705), however, words (not full elements) out of glBufferData bounds
+  // contain 0.
+  // Loaded together so the storage buffer selection (a switch on Adreno, where
+  // shared memory is split into 128 MB buffers) is done once per fetch.
+  LoadUint32sFromSharedMemory(address, word_offsets, word_count,
+                              word_composite_constituents);
   spv::Id words;
   if (word_count > 1) {
-    // Copying from the array to id_vector_temp_ now, not in the loop above,
-    // because of the LoadUint32FromSharedMemory call (potentially using
-    // id_vector_temp_ internally).
+    // Copying from the array to id_vector_temp_ only now because the loads
+    // above may use id_vector_temp_ internally.
     id_vector_temp_.clear();
     id_vector_temp_.insert(id_vector_temp_.cend(), word_composite_constituents,
                            word_composite_constituents + word_count);
@@ -149,24 +146,35 @@ void SpirvShaderTranslator::ProcessVertexFetchInstruction(
 
   // Endian swap the words, getting the endianness from bits 0:1 of the second
   // fetch constant word.
-  uint32_t fetch_constant_word_1_index = fetch_constant_word_0_index + 1;
-  id_vector_temp_.clear();
-  // The only element of the fetch constant buffer.
-  id_vector_temp_.push_back(const_int_0_);
-  // Vector index.
-  id_vector_temp_.push_back(
-      builder_->makeIntConstant(int(fetch_constant_word_1_index >> 2)));
-  // Component index.
-  id_vector_temp_.push_back(
-      builder_->makeIntConstant(int(fetch_constant_word_1_index & 3)));
-  spv::Id fetch_constant_word_1 = builder_->createLoad(
-      builder_->createAccessChain(spv::StorageClassUniform,
-                                  uniform_fetch_constants_, id_vector_temp_),
-      spv::NoPrecision);
-  words = EndianSwap32Uint(
-      words, builder_->createBinOp(spv::OpBitwiseAnd, type_uint_,
-                                   fetch_constant_word_1,
-                                   builder_->makeUintConstant(0b11)));
+  uint32_t common_endian =
+      is_vertex_shader()
+          ? GetSpirvShaderModification().vertex.common_fetch_endian
+          : 0;
+  if (common_endian) {
+    if (common_endian != 1) {
+      words = EndianSwap32Uint(words,
+                               builder_->makeUintConstant(common_endian - 1));
+    }
+  } else {
+    uint32_t fetch_constant_word_1_index = fetch_constant_word_0_index + 1;
+    id_vector_temp_.clear();
+    // The only element of the fetch constant buffer.
+    id_vector_temp_.push_back(const_int_0_);
+    // Vector index.
+    id_vector_temp_.push_back(
+        builder_->makeIntConstant(int(fetch_constant_word_1_index >> 2)));
+    // Component index.
+    id_vector_temp_.push_back(
+        builder_->makeIntConstant(int(fetch_constant_word_1_index & 3)));
+    spv::Id fetch_constant_word_1 = builder_->createLoad(
+        builder_->createAccessChain(spv::StorageClassUniform,
+                                    uniform_fetch_constants_, id_vector_temp_),
+        spv::NoPrecision);
+    words = EndianSwap32Uint(
+        words, builder_->createBinOp(spv::OpBitwiseAnd, type_uint_,
+                                     fetch_constant_word_1,
+                                     builder_->makeUintConstant(0b11)));
+  }
 
   spv::Id result = spv::NoResult;
 
@@ -1570,6 +1578,46 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
                                    uniform_system_constants_, id_vector_temp_),
                                spv::NoPrecision);
       uint32_t swizzled_signs_word_offset = 8 * (fetch_constant_index & 3);
+      // spirv_specialize_texture_sign: with the sign state of this fetch
+      // constant known at pipeline creation, replace the swizzled signs with a
+      // constant (all unsigned / all signed) or make "is signed" constant false
+      // (none signed), so the driver drops the unneeded view sampling, the
+      // sign branches and the selection after specialization. The control flow
+      // and the bindings are not changed - all modifications of the shader
+      // must have the same bindings.
+      spv::Id texture_sign_may_be_signed = spv::NoResult;
+      if (is_pixel_shader() && IsTextureSignSpecializationEnabled() &&
+          fetch_constant_index < kTextureSignStateFetchConstantCount) {
+        spv::Id texture_sign_state = builder_->createTriOp(
+            spv::OpBitFieldUExtract, type_uint_,
+            GetTextureSignStatesSpecConstant(),
+            builder_->makeUintConstant(kTextureSignStateBits *
+                                       fetch_constant_index),
+            builder_->makeUintConstant(kTextureSignStateBits));
+        swizzled_signs_word = builder_->createTriOp(
+            spv::OpSelect, type_uint_,
+            builder_->createBinOp(
+                spv::OpIEqual, type_bool_, texture_sign_state,
+                builder_->makeUintConstant(
+                    uint32_t(TextureSignState::kAllSigned))),
+            builder_->makeUintConstant(uint32_t(xenos::TextureSign::kSigned) *
+                                       UINT32_C(0x55555555)),
+            swizzled_signs_word);
+        swizzled_signs_word = builder_->createTriOp(
+            spv::OpSelect, type_uint_,
+            builder_->createBinOp(
+                spv::OpIEqual, type_bool_, texture_sign_state,
+                builder_->makeUintConstant(
+                    uint32_t(TextureSignState::kAllUnsigned))),
+            builder_->makeUintConstant(
+                uint32_t(xenos::TextureSign::kUnsigned) *
+                UINT32_C(0x55555555)),
+            swizzled_signs_word);
+        texture_sign_may_be_signed = builder_->createBinOp(
+            spv::OpINotEqual, type_bool_, texture_sign_state,
+            builder_->makeUintConstant(
+                uint32_t(TextureSignState::kNoneSigned)));
+      }
 
       spv::Builder::TextureParameters texture_parameters = {};
 
@@ -1586,6 +1634,11 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
                 builder_->makeUintConstant(8)),
             builder_->makeUintConstant(uint32_t(xenos::TextureSign::kSigned) *
                                        0b01010101));
+        if (texture_sign_may_be_signed != spv::NoResult) {
+          swizzled_signs_all_signed = builder_->createBinOp(
+              spv::OpLogicalAnd, type_bool_, swizzled_signs_all_signed,
+              texture_sign_may_be_signed);
+        }
 
         // OpImageQueryLod doesn't need the array layer component.
         // So, 3 coordinate components for 3D cube, 2 in other cases (including
@@ -1670,6 +1723,11 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
             spv::Id is_component_signed = builder_->createBinOp(
                 spv::OpIEqual, type_bool_, result_component_sign,
                 const_uint_sign_signed);
+            if (texture_sign_may_be_signed != spv::NoResult) {
+              is_component_signed = builder_->createBinOp(
+                  spv::OpLogicalAnd, type_bool_, is_component_signed,
+                  texture_sign_may_be_signed);
+            }
             result_is_signed[result_component_index] = is_component_signed;
             if (is_all_signed != spv::NoResult) {
               is_all_signed =
@@ -2531,6 +2589,17 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
     result_vector = result[result_component_index];
   }
   StoreResult(instr.result, result_vector);
+}
+
+spv::Id SpirvShaderTranslator::GetTextureSignStatesSpecConstant() {
+  if (spec_texture_sign_states_ == spv::NoResult) {
+    // Default 0 - TextureSignState::kDynamic for all fetch constants.
+    spec_texture_sign_states_ = builder_->makeUintConstant(0, true);
+    builder_->addDecoration(spec_texture_sign_states_, spv::DecorationSpecId,
+                            int(kSpecConstantTextureSignStates));
+    builder_->addName(spec_texture_sign_states_, "xe_texture_sign_states");
+  }
+  return spec_texture_sign_states_;
 }
 
 size_t SpirvShaderTranslator::FindOrAddTextureBinding(

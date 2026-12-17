@@ -12,6 +12,7 @@
 #include <cstdint>
 
 #include "xenia/base/assert.h"
+#include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/gpu/vulkan/deferred_command_buffer.h"
 #include "xenia/gpu/vulkan/vulkan_command_processor.h"
@@ -19,6 +20,13 @@
 #if XE_PLATFORM_ANDROID
 #include "xenia/gpu/vulkan/android_halo_experiment.h"
 #endif
+
+DEFINE_bool(
+    vulkan_disable_geometry_shaders, false,
+    "Disable geometry-shader primitive expansion in VulkanPrimitiveProcessor, "
+    "using vertex-shader/index conversion fallbacks (matching Android Halo "
+    "compatibility mode).",
+    "Vulkan");
 
 namespace xe {
 namespace gpu {
@@ -31,7 +39,14 @@ bool VulkanPrimitiveProcessor::Initialize() {
       command_processor_.GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Properties& device_properties =
       vulkan_device->properties();
-  bool geometry_shaders_usable = device_properties.geometryShader;
+  bool geometry_shaders_usable =
+      device_properties.geometryShader && !cvars::vulkan_disable_geometry_shaders;
+  if (cvars::vulkan_disable_geometry_shaders) {
+    XELOGI(
+        "VulkanPrimitiveProcessor: geometry shaders disabled by cvar "
+        "(device geometryShader={})",
+        uint32_t(device_properties.geometryShader));
+  }
 #if XE_PLATFORM_ANDROID
   // A/B experiment: Halo's fullscreen composite is a rectangle list (and UI
   // uses point/quad lists), all of which are expanded with geometry shaders

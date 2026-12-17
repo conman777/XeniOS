@@ -29,6 +29,7 @@ XTimer::~XTimer() {
           save_state::KernelAsyncDomain::kTimer);
   // Destroying the host timer while admitted makes callback teardown part of
   // the same reversible boundary.
+  callback_queued_.reset();
   timer_.reset();
   if (save_state_pending_accounted_) {
     timer_admission.RecordDequeued();
@@ -60,8 +61,6 @@ X_STATUS XTimer::SetTimer(int64_t due_time, uint32_t period_ms,
   auto timer_admission =
       kernel_state()->AcquireSaveStateKernelAsyncAdmission(
           save_state::KernelAsyncDomain::kTimer);
-  using xe::chrono::WinSystemClock;
-  using xe::chrono::XSystemClock;
   // Caller is checking for STATUS_TIMER_RESUME_IGNORED.
   if (resume) {
     return X_STATUS_TIMER_RESUME_IGNORED;
@@ -71,58 +70,56 @@ X_STATUS XTimer::SetTimer(int64_t due_time, uint32_t period_ms,
 
   save_state_due_time_ = due_time;
   save_state_period_ms_ = period_ms;
-  period_ms = Clock::ScaleGuestDurationMillis(period_ms);
-  WinSystemClock::time_point due_tp;
-  if (due_time < 0) {
-    // Any timer implementation uses absolute times eventually, convert as early
-    // as possible for increased accuracy
-    auto after = xe::chrono::hundrednanoseconds(-due_time);
-    due_tp = date::clock_cast<WinSystemClock>(XSystemClock::now() + after);
-  } else {
-    due_tp = date::clock_cast<WinSystemClock>(
-        XSystemClock::from_file_time(due_time));
-  }
+  const auto after = TimeoutDuration(due_time);
+  period_ms = TimeoutTicksToMs(-int64_t(period_ms) * 10000);
 
-  // Stash routine for callback.
-  callback_thread_ =
+  XThread* target =
       callback_thread ? callback_thread : XThread::GetCurrentThread();
+  callback_thread_handle_ = target->handle();
   callback_routine_ = routine;
   callback_routine_arg_ = routine_arg;
+  callback_queued_.reset();
 
-  // This callback will only be issued when the timer is fired.
-  // Capture values by value to avoid racing with a future SetTimer() call.
-  std::function<void()> callback = nullptr;
-  if (callback_routine_) {
-    auto cb_thread = callback_thread_;
-    auto cb_routine = callback_routine_;
-    auto cb_routine_arg = callback_routine_arg_;
-    auto* callback_kernel_state = kernel_state();
-    callback = [callback_kernel_state, cb_thread, cb_routine,
-                cb_routine_arg]() {
-      auto timer_fire_admission =
-          callback_kernel_state->AcquireSaveStateKernelAsyncAdmission(
-              save_state::KernelAsyncDomain::kTimer);
+  std::function<void()> callback;
+  if (routine) {
+    callback_queued_ = std::make_shared<std::atomic<bool>>(false);
+    std::weak_ptr<std::atomic<bool>> token = callback_queued_;
+    callback = [kernel = kernel_state(), thread_id = target->thread_id(),
+                handle = callback_thread_handle_, routine, routine_arg, token] {
+      auto timer_fire_admission = kernel->AcquireSaveStateKernelAsyncAdmission(
+          save_state::KernelAsyncDomain::kTimer);
       auto callback_admission =
-          callback_kernel_state
-              ->AcquireSaveStateKernelDispatchTimerAdmission();
-      // Queue APC to call back routine with (arg, low, high).
-      // It'll be executed on the thread that requested the timer.
-      uint64_t time = xe::Clock::QueryGuestSystemTime();
-      uint32_t time_low = static_cast<uint32_t>(time);
-      uint32_t time_high = static_cast<uint32_t>(time >> 32);
-      XELOGI(
-          "XTimer enqueuing timer callback to {:08X}({:08X}, {:08X}, {:08X})",
-          cb_routine, cb_routine_arg, time_low, time_high);
-      cb_thread->EnqueueApc(cb_routine, cb_routine_arg, time_low, time_high);
+          kernel->AcquireSaveStateKernelDispatchTimerAdmission();
+      auto queued = token.lock();
+      if (!queued || queued->exchange(true)) {
+        return;
+      }
+
+      // The host timer service is a std::thread without a guest CPU context.
+      // Use the kernel worker to insert the APC, preserving its firing time.
+      const uint64_t time = Clock::QueryGuestSystemTime();
+      kernel->QueueDispatch(
+          [kernel, thread_id, handle, routine, routine_arg, token, time] {
+            auto pending = token.lock();
+            if (!pending) {
+              return;
+            }
+            auto thread = kernel->GetThreadByID(thread_id);
+            if (thread && thread->handle() == handle) {
+              thread->EnqueueApc(routine, routine_arg, uint32_t(time),
+                                 uint32_t(time >> 32));
+            }
+            pending->store(false);
+          });
     };
   }
 
   bool result;
   if (!period_ms) {
-    result = timer_->SetOnceAt(due_tp, std::move(callback));
+    result = timer_->SetOnceAfter(after, std::move(callback));
   } else {
-    result = timer_->SetRepeatingAt(
-        due_tp, std::chrono::milliseconds(period_ms), std::move(callback));
+    result = timer_->SetRepeatingAfter(
+        after, std::chrono::milliseconds(period_ms), std::move(callback));
   }
   if (result && !save_state_pending_accounted_) {
     timer_admission.RecordEnqueued();
@@ -140,6 +137,9 @@ X_STATUS XTimer::Cancel() {
           save_state::KernelAsyncDomain::kTimer);
   std::lock_guard<std::mutex> lock(timer_lock_);
   const bool result = timer_->Cancel();
+  if (result) {
+    callback_queued_.reset();
+  }
   if (result && save_state_pending_accounted_) {
     timer_admission.RecordDequeued();
     save_state_pending_accounted_ = false;
@@ -159,7 +159,7 @@ bool XTimer::Save(ByteStream* stream) {
   stream->Write(save_state_period_ms_);
   stream->Write(callback_routine_);
   stream->Write(callback_routine_arg_);
-  stream->Write(callback_thread_ ? callback_thread_->handle() : uint32_t(0));
+  stream->Write(callback_thread_handle_);
   return true;
 }
 

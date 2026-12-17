@@ -32,6 +32,11 @@ public class LauncherActivity extends Activity {
     private static final String DEFAULT_PROFILE_FILENAME = "xenios_android_profile.txt";
 
     private Button launchGameButton;
+    private Button chooseGameButton;
+    private Button frameLimitButton;
+    private Button shadingButton;
+    private List<File> installedGames = new ArrayList<>();
+    private int scanGeneration;
     private Button createCheckpointSnapshotButton;
     private Button restoreCheckpointSnapshotButton;
     private TextView gamePathView;
@@ -39,6 +44,7 @@ public class LauncherActivity extends Activity {
     private TextView checkpointStatusView;
     private String detectedGamePath;
     private boolean checkpointOperationRunning;
+    private volatile boolean gameImportRunning;
 
     @Override
     protected void onCreate(final Bundle savedInstanceState) {
@@ -46,11 +52,20 @@ public class LauncherActivity extends Activity {
 
         setContentView(R.layout.activity_launcher);
         launchGameButton = findViewById(R.id.launch_game_button);
+        chooseGameButton = findViewById(R.id.choose_game_button);
+        frameLimitButton = findViewById(R.id.frame_limit_button);
+        chooseGameButton.setOnClickListener(view -> chooseGame());
+        shadingButton = findViewById(R.id.shading_button);
+        frameLimitButton.setOnClickListener(view -> chooseVideoSetting(
+                GameVideoSetting.FRAME_LIMIT, R.string.launcher_limit_dialog,
+                R.array.launcher_frame_limits));
+        shadingButton.setOnClickListener(view -> chooseVideoSetting(
+                GameVideoSetting.SHADING, R.string.launcher_shading_dialog,
+                R.array.launcher_shading_modes));
         gamePathView = findViewById(R.id.launcher_game_path);
         statusView = findViewById(R.id.launcher_status);
         configureCheckpointPanel();
         ensureDefaultProfileInstalled();
-        refreshDetectedGame();
     }
 
     @Override
@@ -92,12 +107,12 @@ public class LauncherActivity extends Activity {
     }
 
     public void onPickGameClick(final View view) {
+        if (gameImportRunning || checkpointOperationRunning) {
+            return;
+        }
         final Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("*/*");
-        intent.putExtra(
-                Intent.EXTRA_MIME_TYPES,
-                new String[] {"application/x-iso9660-image", "application/octet-stream"});
         startActivityForResult(intent, REQUEST_PICK_GAME);
     }
 
@@ -106,7 +121,7 @@ public class LauncherActivity extends Activity {
     }
 
     public void onLaunchDetectedGameClick(final View view) {
-        if (detectedGamePath == null || checkpointOperationRunning) {
+        if (detectedGamePath == null || checkpointOperationRunning || gameImportRunning) {
             return;
         }
         HaloCheckpointSnapshotManager.markEmulatorStartedInThisProcess();
@@ -120,6 +135,54 @@ public class LauncherActivity extends Activity {
 
     public void onRescanGamesClick(final View view) {
         refreshDetectedGame();
+    }
+
+    private void chooseGame() {
+        final List<File> games = installedGames;
+        final String[] labels = new String[games.size()];
+        int selected = -1;
+        for (int i = 0; i < games.size(); ++i) {
+            final File game = games.get(i);
+            labels[i] = game.getName() + "\n" + game.getParent();
+            if (game.getAbsolutePath().equals(detectedGamePath)) {
+                selected = i;
+            }
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.launcher_choose_game)
+                .setSingleChoiceItems(labels, selected, (dialog, index) -> {
+                    rememberLastGamePath(games.get(index).getAbsolutePath());
+                    showSelectedGame();
+                    dialog.dismiss();
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
+    }
+
+    private int videoIndex(GameVideoSetting option, String path) {
+        return option.indexOf(getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .getInt(option.key(path), -1));
+    }
+
+    private int videoValue(GameVideoSetting option, String path) {
+        return option.valueAt(videoIndex(option, path));
+    }
+
+    private void chooseVideoSetting(GameVideoSetting option, int title, int choices) {
+        final String game = detectedGamePath;
+        if (game == null) {
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setSingleChoiceItems(choices, videoIndex(option, game), (dialog, index) -> {
+                    getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                            .putInt(option.key(game), option.valueAt(index)).apply();
+                    showSelectedGame();
+                    dialog.dismiss();
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
     }
 
     public void onCreateCheckpointSnapshotClick(final View view) {
@@ -259,7 +322,7 @@ public class LauncherActivity extends Activity {
 
     private void beginCheckpointOperation() {
         checkpointOperationRunning = true;
-        launchGameButton.setEnabled(false);
+        disableGameControls();
         createCheckpointSnapshotButton.setEnabled(false);
         restoreCheckpointSnapshotButton.setEnabled(false);
         checkpointStatusView.setText(R.string.checkpoint_operation_running);
@@ -279,6 +342,9 @@ public class LauncherActivity extends Activity {
     }
 
     private void importPickedGame(final Uri uri) {
+        if (gameImportRunning) {
+            return;
+        }
         final File gamesDir = getExternalFilesDir("games");
         if (gamesDir == null) {
             Toast.makeText(this, R.string.launcher_import_failed, Toast.LENGTH_LONG).show();
@@ -286,47 +352,80 @@ public class LauncherActivity extends Activity {
         }
         gamesDir.mkdirs();
 
-        String fileName = queryDisplayName(uri);
-        if (fileName == null || fileName.isEmpty()) {
-            fileName = "imported-game.iso";
+        final File destination;
+        final File tempDestination;
+        try {
+            destination = GameFileScanner.importDestination(gamesDir, queryDisplayName(uri));
+            tempDestination = File.createTempFile("xenios-", ".part", gamesDir);
+        } catch (java.io.IOException | SecurityException e) {
+            Toast.makeText(this, getString(R.string.launcher_import_failed_with_reason,
+                    e.getMessage()), Toast.LENGTH_LONG).show();
+            return;
         }
-        if (!GameFileScanner.isGameFile(new File(fileName))) {
-            fileName = fileName + ".iso";
-        }
+        final String fileName = destination.getName();
 
-        final File destination = new File(gamesDir, fileName);
-        try (InputStream inputStream = getContentResolver().openInputStream(uri);
-             OutputStream outputStream = new FileOutputStream(destination)) {
-            if (inputStream == null) {
-                throw new IllegalStateException("Unable to open selected file.");
-            }
-            final byte[] buffer = new byte[1024 * 1024];
-            int read;
-            while ((read = inputStream.read(buffer)) >= 0) {
-                if (read == 0) {
-                    continue;
-                }
-                outputStream.write(buffer, 0, read);
-            }
-            outputStream.flush();
+        gameImportRunning = true;
+        disableGameControls();
+        updateStatusViews("Importing " + fileName + "...", destination.getAbsolutePath());
+
+        new Thread(() -> {
             try {
-                final int takeFlags =
-                        dataFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                getContentResolver().takePersistableUriPermission(uri, takeFlags);
-            } catch (SecurityException ignored) {
-                // Best effort only; copied file is enough to launch.
+                try (InputStream inputStream = getContentResolver().openInputStream(uri);
+                     OutputStream outputStream = new FileOutputStream(tempDestination)) {
+                    if (inputStream == null) {
+                        throw new IllegalStateException("Unable to open selected file.");
+                    }
+                    final byte[] buffer = new byte[1024 * 1024];
+                    long copiedBytes = 0;
+                    long lastUiUpdateMs = 0;
+                    int read;
+                    while ((read = inputStream.read(buffer)) >= 0) {
+                        if (read == 0) {
+                            continue;
+                        }
+                        outputStream.write(buffer, 0, read);
+                        copiedBytes += read;
+                        final long nowMs = android.os.SystemClock.elapsedRealtime();
+                        if (nowMs - lastUiUpdateMs >= 500L) {
+                            lastUiUpdateMs = nowMs;
+                            final long copiedMb = copiedBytes >> 20;
+                            runOnUiThread(() -> {
+                                if (!isFinishing() && !isDestroyed()) {
+                                    statusView.setText("Importing " + fileName + " (" + copiedMb + " MB)...");
+                                }
+                            });
+                        }
+                    }
+                    outputStream.flush();
+                }
+                GameFileScanner.finishImport(tempDestination, destination);
+                rememberLastGamePath(destination.getAbsolutePath());
+                runOnUiThread(() -> {
+                    gameImportRunning = false;
+                    if (!isFinishing() && !isDestroyed()) {
+                        Toast.makeText(
+                                this,
+                                getString(R.string.launcher_import_success, destination.getAbsolutePath()),
+                                Toast.LENGTH_LONG).show();
+                        refreshDetectedGame();
+                    }
+                });
+            } catch (final Exception e) {
+                if (tempDestination.exists()) {
+                    tempDestination.delete();
+                }
+                runOnUiThread(() -> {
+                    gameImportRunning = false;
+                    if (!isFinishing() && !isDestroyed()) {
+                        Toast.makeText(
+                                this,
+                                getString(R.string.launcher_import_failed_with_reason, e.getMessage()),
+                                Toast.LENGTH_LONG).show();
+                        refreshDetectedGame();
+                    }
+                });
             }
-            Toast.makeText(
-                    this,
-                    getString(R.string.launcher_import_success, destination.getAbsolutePath()),
-                    Toast.LENGTH_LONG).show();
-            refreshDetectedGame();
-        } catch (final Exception e) {
-            Toast.makeText(
-                    this,
-                    getString(R.string.launcher_import_failed_with_reason, e.getMessage()),
-                    Toast.LENGTH_LONG).show();
-        }
+        }, "XeniOS game import").start();
     }
 
     private void ensureDefaultProfileInstalled() {
@@ -366,10 +465,6 @@ public class LauncherActivity extends Activity {
                 .edit()
                 .putString(PREF_LAST_GAME_PATH, gamePath)
                 .apply();
-    }
-
-    private static int dataFlags(final int flag) {
-        return flag & Intent.FLAG_GRANT_READ_URI_PERMISSION;
     }
 
     private String queryDisplayName(final Uri uri) {
@@ -414,9 +509,15 @@ public class LauncherActivity extends Activity {
         launchArguments.putBoolean("discord", false);
         launchArguments.putBoolean("a64_fail_fast_on_access_violation", false);
         launchArguments.putBoolean("log_undefined_extern_args", true);
-        launchArguments.putInt("a64_watch_store_address", (int) 0x82BD4128L);
+        final int limit = videoValue(GameVideoSetting.FRAME_LIMIT, targetPath);
+        if (limit >= 0) {
+            launchArguments.putLong("framerate_limit", limit);
+        }
+        final int shading = videoValue(GameVideoSetting.SHADING, targetPath);
+        if (shading >= 0) {
+            launchArguments.putInt("vulkan_coarse_shading", shading);
+        }
         if (isProbablyEmulator()) {
-            launchArguments.putLong("framerate_limit", 30);
             launchArguments.putBoolean("async_shader_compilation", false);
             launchArguments.putInt("vulkan_pipeline_creation_threads", 1);
             launchArguments.putString("xma_decoder", "old");
@@ -424,27 +525,53 @@ public class LauncherActivity extends Activity {
         return launchArguments;
     }
 
+    private void disableGameControls() {
+        ++scanGeneration;
+        launchGameButton.setEnabled(false);
+        chooseGameButton.setEnabled(false);
+        frameLimitButton.setEnabled(false);
+        shadingButton.setEnabled(false);
+    }
+
     private void refreshDetectedGame() {
-        ensureGameDirectories();
-        final File detectedGame = findDetectedGame();
-        if (detectedGame == null) {
-            final String rememberedPath =
-                    getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-                            .getString(PREF_LAST_GAME_PATH, null);
-            if (rememberedPath != null) {
-                final File rememberedGame = new File(rememberedPath);
-                if (rememberedGame.isFile() && GameFileScanner.isGameFile(rememberedGame)) {
-                    detectedGamePath = rememberedGame.getAbsolutePath();
-                    launchGameButton.setEnabled(true);
-                    updateStatusViews(getString(R.string.launcher_status_ready), detectedGamePath);
-                    return;
-                }
-            }
+        if (gameImportRunning || checkpointOperationRunning) {
+            return;
         }
+        disableGameControls();
+        final int generation = scanGeneration;
+        ensureGameDirectories();
+        final List<File> roots = getCandidateRoots();
+        new Thread(() -> {
+            final List<File> games = GameFileScanner.findGames(roots);
+            runOnUiThread(() -> {
+                if (generation == scanGeneration && !isFinishing() && !isDestroyed()) {
+                    installedGames = games;
+                    showSelectedGame();
+                }
+            });
+        }, "XeniOS game scan").start();
+    }
+
+    private void showSelectedGame() {
+        final String rememberedPath = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .getString(PREF_LAST_GAME_PATH, null);
+        final File detectedGame = GameFileScanner.selectGame(installedGames, rememberedPath);
         detectedGamePath = detectedGame != null ? detectedGame.getAbsolutePath() : null;
         launchGameButton.setEnabled(detectedGamePath != null);
+        chooseGameButton.setVisibility(installedGames.size() > 1 ? View.VISIBLE : View.GONE);
+        chooseGameButton.setEnabled(installedGames.size() > 1);
+        frameLimitButton.setVisibility(detectedGame != null ? View.VISIBLE : View.GONE);
+        frameLimitButton.setEnabled(detectedGame != null);
+        shadingButton.setVisibility(detectedGame != null ? View.VISIBLE : View.GONE);
+        shadingButton.setEnabled(detectedGame != null);
 
         if (detectedGamePath != null) {
+            final String limit = getResources().getStringArray(R.array.launcher_frame_limits)
+                    [videoIndex(GameVideoSetting.FRAME_LIMIT, detectedGamePath)];
+            frameLimitButton.setText(getString(R.string.launcher_frame_limit, limit));
+            final String shading = getResources().getStringArray(R.array.launcher_shading_modes)
+                    [videoIndex(GameVideoSetting.SHADING, detectedGamePath)];
+            shadingButton.setText(getString(R.string.launcher_shading, shading));
             updateStatusViews(getString(R.string.launcher_status_ready), detectedGamePath);
         } else {
             updateStatusViews(
@@ -461,10 +588,6 @@ public class LauncherActivity extends Activity {
         status.append(statusText);
         statusView.setText(status.toString().trim());
         gamePathView.setText(gamePathText);
-    }
-
-    private File findDetectedGame() {
-        return GameFileScanner.findNewestGame(getCandidateRoots());
     }
 
     private void ensureGameDirectories() {

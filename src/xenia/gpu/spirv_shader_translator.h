@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -43,7 +44,7 @@ class SpirvShaderTranslator : public ShaderTranslator {
     // TODO(Triang3l): Change to 0xYYYYMMDD once it's out of the rapid
     // prototyping stage (easier to do small granular updates with an
     // incremental counter).
-    static constexpr uint32_t kVersion = 14;
+    static constexpr uint32_t kVersion = 15;
 
     enum class DepthStencilMode : uint32_t {
       kNoModifiers,
@@ -74,6 +75,8 @@ class SpirvShaderTranslator : public ShaderTranslator {
       // If user_clip_plane_count is non-zero, whether they should be cull
       // distances instead of clip distances.
       uint32_t user_clip_plane_cull : 1;
+      // Zero uses the fetch constant at runtime, otherwise 1 + xenos::Endian.
+      uint32_t common_fetch_endian : 3;
     } vertex;
     struct PixelShaderModification {
       // uint32_t 0.
@@ -91,7 +94,11 @@ class SpirvShaderTranslator : public ShaderTranslator {
       // coordinates input, and also effects the flag bits in PsParamGen.
       uint32_t param_gen_point : 1;
       // For host render targets - depth / stencil output mode.
-      DepthStencilMode depth_stencil_mode : 3;
+      DepthStencilMode depth_stencil_mode : 1;
+      // Previously the unused high bit of depth_stencil_mode. Old keys use
+      // dynamic alpha-to-coverage and remain valid.
+      uint32_t no_alpha_to_mask : 1;
+      uint32_t no_alpha_coverage : 1;
       // For host render targets with MIN/MAX blend op - the source blend factor
       // to pre-multiply the shader output by (since Vulkan/D3D12 MIN/MAX
       // ignores blend factors, but Xbox 360 applies them). kOne means no
@@ -207,7 +214,9 @@ class SpirvShaderTranslator : public ShaderTranslator {
     xenos::Endian vertex_index_endian;
     int32_t vertex_base_index;
 
-    float ndc_scale[3];
+    // C++ arrays of floats only have scalar alignment. Start each group
+    // following the five scalar members on a std140 vec4 boundary.
+    alignas(16) float ndc_scale[3];
     float point_vertex_diameter_min;
 
     float ndc_offset[3];
@@ -240,7 +249,7 @@ class SpirvShaderTranslator : public ShaderTranslator {
     // be 1.
     uint32_t alpha_to_mask;
 
-    float color_exp_bias[4];
+    alignas(16) float color_exp_bias[4];
 
     float edram_poly_offset_front_scale;
     float edram_poly_offset_back_scale;
@@ -306,6 +315,180 @@ class SpirvShaderTranslator : public ShaderTranslator {
     uint32_t vertex_index_offset;
     uint32_t vertex_index_min_max[2];
   };
+
+  // Fragment shader specialization constants (pipeline-time, via
+  // VkSpecializationInfo, so the shader module is shared between pipelines).
+  enum SpecConstantId : uint32_t {
+    // spirv_specialize_texture_sign: 2 bits per fetch constant 0..15 with a
+    // TextureSignState, the rest of the fetch constants are always dynamic.
+    // The default (0) is fully dynamic, so pipelines that don't provide the
+    // value behave exactly like without the specialization.
+    kSpecConstantTextureSignStates,
+    // spirv_specialize_memexport (vertex shaders): see
+    // kMemExportFormatSpec*. The default (0) is fully dynamic.
+    kSpecConstantMemExportFormat,
+    // spirv_specialize_memexport (vertex shaders): one constant per memory
+    // export stream slot (kMaxMemExportSpecStreams of them, SpecId
+    // kSpecConstantMemExportStreamBase + slot), see
+    // GetMemExportStreamFormatSpec. The default (0) is fully dynamic.
+    kSpecConstantMemExportStreamBase,
+    // spirv_specialize_memexport (vertex shaders): see
+    // kMemExportFormatMaskSpec* and kMemExportFlagsSpec*. The default
+    // (UINT32_MAX) has everything enabled (fully dynamic).
+    kSpecConstantMemExportFormatMask = kSpecConstantMemExportStreamBase + 16,
+    kSpecConstantMemExportFlags,
+  };
+  static_assert(kSpecConstantMemExportFormat == 1);
+  static_assert(kSpecConstantMemExportStreamBase == 2);
+  static_assert(kSpecConstantMemExportFormatMask == 18);
+  static_assert(kSpecConstantMemExportFlags == 19);
+  // Per-stream memory export specialization (level A). A stream slot is the
+  // index of the stream float constant in the sorted
+  // Shader::memexport_stream_constants() set. At every memory export point
+  // where the eA value is statically known to have been written by the
+  // canonical `mad eA, r#, c_const0100, c#stream` for one specific stream
+  // constant (unconditionally, with only straight-line control flow between
+  // the write and the export), the translated shader uses the exact format of
+  // that stream from the slot's specialization constant, no matter what the
+  // formats of the other streams are.
+  static constexpr uint32_t kMaxMemExportSpecStreams = 16;
+  static_assert(kSpecConstantMemExportFormatMask ==
+                kSpecConstantMemExportStreamBase + kMaxMemExportSpecStreams);
+  static constexpr uint32_t kUnknownMemExportStreamSlot = UINT32_MAX;
+  // The number of the format groups handled by different cases in the memory
+  // export format switch, see GetMemExportFormatCase.
+  static constexpr uint32_t kMemExportFormatCaseCount = 19;
+  // kSpecConstantMemExportFormatMask (level B, for the memory export points
+  // where the stream is not statically known) value layout:
+  // - Bits 0:18 - whether the format switch case (GetMemExportFormatCase) is
+  //   needed by any stream this draw can store to.
+  // - Bit 31 - set whenever the value is provided by the pipeline (so it's
+  //   never 0, which means "not provided" in the pipeline description).
+  static constexpr uint32_t kMemExportFormatMaskSpecActive = UINT32_C(1) << 31;
+  // kSpecConstantMemExportFlags value layout (among the streams this draw can
+  // store to that have a supported format; the numeric format bits only from
+  // the streams with a fixed-point format, as they're ignored for floating-
+  // point formats):
+  static constexpr uint32_t kMemExportFlagsSpecSigned = UINT32_C(1) << 0;
+  static constexpr uint32_t kMemExportFlagsSpecUnsigned = UINT32_C(1) << 1;
+  static constexpr uint32_t kMemExportFlagsSpecNormalized = UINT32_C(1) << 2;
+  static constexpr uint32_t kMemExportFlagsSpecInteger = UINT32_C(1) << 3;
+  static constexpr uint32_t kMemExportFlagsSpecSwapRedBlue = UINT32_C(1) << 4;
+  static constexpr uint32_t kMemExportFlagsSpecNoSwapRedBlue = UINT32_C(1) << 5;
+  // 8 bits - which xenos::Endian128 values (format_info bits 0:2) are used.
+  static constexpr uint32_t kMemExportFlagsSpecEndianShift = 8;
+  // 5 bits - which element sizes (log2 of bytes, 0...4) are stored.
+  static constexpr uint32_t kMemExportFlagsSpecElementSizeShift = 16;
+  static constexpr uint32_t kMemExportFlagsSpecActive = UINT32_C(1) << 31;
+  // kSpecConstantMemExportFormat value layout:
+  // - Bit 31 set: every memexport stream this draw can store to has the
+  //   format_info (eA.z) bits kMemExportFormatInfoMask equal to bits 0:19 of
+  //   the value - the format, numeric format, red/blue swap and endianness
+  //   become constants.
+  // - Bit 31 clear, bit 30 set: multiple formats, but none of them is stored
+  //   as 8 or 16 bits (no read-modify-write atomics needed). Informational -
+  //   the translated shader doesn't read this bit anymore, the element sizes
+  //   (and much more) are removed using kSpecConstantMemExportFormatMask and
+  //   kSpecConstantMemExportFlags instead.
+  // - 0: dynamic.
+  // The translated shader only reads the constant if every eA write in it is
+  // the canonical `mad eA, r#, c_const0100, c#stream` (and so eA.z is the
+  // stream constant's format dword, assuming the multiplier's z is 0, the same
+  // assumption draw_util::AddMemExportRanges is built on), unless
+  // spirv_specialize_memexport_guard is enabled, which compares the actual
+  // eA.z at runtime and falls back to the dynamic path.
+  static constexpr uint32_t kMemExportFormatSpecExact = UINT32_C(1) << 31;
+  static constexpr uint32_t kMemExportFormatSpecNoSubdword = UINT32_C(1) << 30;
+  // Endianness (0:2), format (8:13), signed (16), normalized (17),
+  // red/blue swap (19).
+  static constexpr uint32_t kMemExportFormatInfoMask = 0x000B3F07u;
+  // Whether vertex shaders read kSpecConstantMemExportFormat
+  // (spirv_specialize_memexport).
+  static bool IsMemExportSpecializationEnabled();
+  // log2 of the size of an element stored by memory export for the format, or
+  // UINT32_MAX if memory export to the format is not supported (nothing is
+  // stored).
+  static uint32_t GetMemExportElementBytesLog2(xenos::ColorFormat format);
+  // Computes the kSpecConstantMemExportFormat value from the eA.z (format
+  // dwords) of the memory export streams that may be stored to in the draw
+  // (streams that are guaranteed to fail the translated shader's eA validation
+  // or to store no elements may be omitted).
+  static uint32_t GetMemExportFormatSpec(const uint32_t* stream_format_dwords,
+                                         size_t stream_count);
+  // The index of the case of the memory export format switch handling the
+  // format (0...kMemExportFormatCaseCount - 1), or UINT32_MAX if memory export
+  // to the format is not supported (nothing is stored).
+  static uint32_t GetMemExportFormatCase(xenos::ColorFormat format);
+  // Computes the kSpecConstantMemExportStreamBase + slot value from the eA.z
+  // (format dword) of the stream constant in that slot. The address validation
+  // in the translated shader is not affected by the specialization, and if
+  // the format is not supported, the specialized code doesn't store anything,
+  // just like the dynamic one. 0 (the generic path) must be used instead for
+  // the slots that don't have a stream constant, and should be used for the
+  // streams excluded from GetMemExportFormatSpec.
+  static uint32_t GetMemExportStreamFormatSpec(uint32_t stream_format_dword) {
+    return kMemExportFormatSpecExact |
+           (stream_format_dword & kMemExportFormatInfoMask);
+  }
+  // Computes the kSpecConstantMemExportFormatMask and
+  // kSpecConstantMemExportFlags values from the same streams as
+  // GetMemExportFormatSpec. Both are 0 (not provided - dynamic) if there are
+  // no streams.
+  static void GetMemExportFormatMaskSpec(const uint32_t* stream_format_dwords,
+                                         size_t stream_count,
+                                         uint32_t& format_mask_spec_out,
+                                         uint32_t& flags_spec_out);
+  // For diagnostics - the numbers of the memory export points in the most
+  // recent translation of the vertex shader with the ucode hash that use the
+  // per-stream specialization constants (level A), and of those that use the
+  // draw-wide ones (kSpecConstantMemExportFormat and the format mask), and
+  // whether the draw-wide ones are used at all (not if there are eA writes
+  // not from stream constants). Returns false if the shader hasn't been
+  // translated with spirv_specialize_memexport.
+  static bool GetMemExportSpecializationInfo(uint64_t ucode_data_hash,
+                                             uint32_t& per_stream_sites_out,
+                                             uint32_t& generic_sites_out,
+                                             bool& specialization_used_out);
+  enum class TextureSignState : uint32_t {
+    // Signedness taken from the system constants.
+    kDynamic,
+    // All 4 fetch constant component signs are kUnsigned - every swizzled
+    // component (including constant 0/1 ones) is kUnsigned.
+    kAllUnsigned,
+    // All 4 fetch constant component signs are kSigned - every swizzled
+    // component (including constant 0/1 ones) is kSigned.
+    kAllSigned,
+    // No fetch constant component sign is kSigned (but there's kUnsignedBiased
+    // or kGamma) - only the unsigned view is needed, bias and gamma are still
+    // dynamic as they depend on the swizzle.
+    kNoneSigned,
+  };
+  static constexpr uint32_t kTextureSignStateBits = 2;
+  static constexpr uint32_t kTextureSignStateFetchConstantCount = 16;
+  // Exact mapping of the 8 sign bits of the fetch constant (dword_0 bits 2:9,
+  // X/Y/Z/W, pre-swizzle) to a TextureSignState. The runtime swizzled signs
+  // (texture_util::SwizzleSigns, or all kUnsigned for an invalid binding, which
+  // then uses the same null image view for both signednesses) never
+  // contradict the result.
+  static TextureSignState GetTextureSignState(uint32_t fetch_signs) {
+    fetch_signs &= 0xFF;
+    if (fetch_signs == uint32_t(xenos::TextureSign::kUnsigned) * 0b01010101) {
+      return TextureSignState::kAllUnsigned;
+    }
+    if (fetch_signs == uint32_t(xenos::TextureSign::kSigned) * 0b01010101) {
+      return TextureSignState::kAllSigned;
+    }
+    for (uint32_t i = 0; i < 4; ++i) {
+      if (((fetch_signs >> (i * 2)) & 0b11) ==
+          uint32_t(xenos::TextureSign::kSigned)) {
+        return TextureSignState::kDynamic;
+      }
+    }
+    return TextureSignState::kNoneSigned;
+  }
+  // Whether pixel shaders read the kSpecConstantTextureSignStates
+  // specialization constant (spirv_specialize_texture_sign).
+  static bool IsTextureSignSpecializationEnabled();
 
   enum ConstantBuffer : uint32_t {
     kConstantBufferSystem,
@@ -516,6 +699,7 @@ class SpirvShaderTranslator : public ShaderTranslator {
   void PostTranslation() override;
 
   void ProcessLabel(uint32_t cf_index) override;
+  void ProcessControlFlowInstructionBegin(uint32_t cf_index) override;
 
   void ProcessExecInstructionBegin(const ParsedExecInstruction& instr) override;
   void ProcessExecInstructionEnd(const ParsedExecInstruction& instr) override;
@@ -565,7 +749,8 @@ class SpirvShaderTranslator : public ShaderTranslator {
   bool IsSpirvVertexShader() const {
     return is_vertex_shader() &&
            !Shader::IsHostVertexShaderTypeDomain(
-               GetSpirvShaderModification().vertex.host_vertex_shader_type);
+               GetSpirvShaderModification().vertex.host_vertex_shader_type) &&
+           !IsSpirvComputeShader();
   }
   bool IsSpirvTessEvalShader() const {
     return is_vertex_shader() &&
@@ -638,6 +823,9 @@ class SpirvShaderTranslator : public ShaderTranslator {
   spv::Id GetStorageAddressingIndex(
       InstructionStorageAddressingMode addressing_mode, uint32_t storage_index,
       bool is_float_constant = false);
+  spv::Id LoadRegisterVec4(uint32_t reg, uint32_t component_mask = 0b1111);
+  void StoreRegisterVec4(uint32_t reg, spv::Id value);
+  void StoreRegisterScalar(uint32_t reg, uint32_t component, spv::Id value);
   // Loads unswizzled operand without sign modifiers as float4.
   spv::Id LoadOperandStorage(const InstructionOperand& operand);
   spv::Id ApplyOperandModifiers(spv::Id operand_value,
@@ -680,8 +868,38 @@ class SpirvShaderTranslator : public ShaderTranslator {
   // replaces the value with +0 if the minimum of the two operands is 0. This
   // must be called with absolute values of operands - use GetAbsoluteOperand!
   bool IsGuestZeroMultiplyEnabled() const;
+  // spirv_fast_finite_zero_multiply - the zero multiplication rule is
+  // approximated without touching any product: all guest products are raw IEEE
+  // multiplications, and the results of the scalar instructions that can
+  // return infinity or NaN for finite operands (rcp, rsq, log, exp, sqrt and
+  // their variants) are made finite with SanitizeFiniteFloat instead, so 0
+  // multiplied by them is 0 anyway.
+  bool IsFastFiniteZeroMultiplyActive() const;
+  // Whether the zero multiplication rule is applied to the products
+  // themselves - in vector mul / mad, and in dot products, dst and scalar
+  // multiplications (the callers of ZeroIfAnyOperandIsZero). Both are false if
+  // the rule is disabled or IsFastFiniteZeroMultiplyActive.
+  bool IsVectorZeroMultiplyRuleActive() const;
+  bool IsDotAndScalarZeroMultiplyRuleActive() const;
+  // With spirv_guest_zero_multiply_nan_to_zero and allow_nan_to_zero, only
+  // replaces NaN with +0 (cheaper approximation). Returns the value as is if
+  // not IsDotAndScalarZeroMultiplyRuleActive.
   spv::Id ZeroIfAnyOperandIsZero(spv::Id value, spv::Id operand_0_abs,
-                                 spv::Id operand_1_abs);
+                                 spv::Id operand_1_abs,
+                                 bool allow_nan_to_zero = true);
+  // The magnitude that SanitizeFiniteFloat clamps to. The square of it (and it
+  // multiplied by any usual shading value) is still finite, so a clamped value
+  // squared or scaled, and only then multiplied by 0, still gives 0. Also the
+  // threshold from which muls_prev2 treats its operands as not finite with
+  // IsFastFiniteZeroMultiplyActive.
+  static constexpr float kFastFiniteLimit = 1.0e18f;
+  // For a scalar float, clamps finite values and infinities to
+  // +-kFastFiniteLimit and replaces NaN with +0, or, if nan_to_negative_limit,
+  // with -kFastFiniteLimit (for logc, so muls_prev2 treats the logarithm of a
+  // negative number the same as of 0). Doesn't check
+  // IsFastFiniteZeroMultiplyActive.
+  spv::Id SanitizeFiniteFloat(spv::Id value,
+                              bool nan_to_negative_limit = false);
   // Reduces floating-point precision by truncating mantissa bits with rounding.
   // Used to match Xbox 360 Xenos GPU hardware approximation instructions
   // (RCP, RSQ, EXP, LOG, SQRT) that provide ~2^-21 relative error tolerance
@@ -711,6 +929,14 @@ class SpirvShaderTranslator : public ShaderTranslator {
   spv::Id EndianSwap128Uint4(spv::Id value, spv::Id endian);
 
   spv::Id LoadUint32FromSharedMemory(spv::Id address_dwords_int);
+  // Loads the words at `base_address_dwords_int + word_offsets[i]` (offsets
+  // ascending, at most 4, spanning at most 4 dwords) into `values_out`. With
+  // the memory split into storage buffers selected by a switch, all the words
+  // are loaded in one switch when they're in the same buffer, falling back to
+  // per-word loads in the switch default otherwise.
+  void LoadUint32sFromSharedMemory(spv::Id base_address_dwords_int,
+                                   const int32_t* word_offsets,
+                                   uint32_t word_count, spv::Id* values_out);
   // If `replace_mask` is provided, the bits specified in the mask will be
   // replaced with those from the value via OpAtomicAnd/Or.
   // Bits of `value` not in `replace_mask` will be ignored.
@@ -729,7 +955,74 @@ class SpirvShaderTranslator : public ShaderTranslator {
     return current_shader().memexport_eM_written() && IsMemoryExportSupported();
   }
 
-  void ExportToMemory(uint8_t export_eM);
+  // Performs the memory export of the eM# in export_eM at the current point of
+  // main (checks whether the export is allowed in the invocation, loads the
+  // eA and eM# variables, and either calls a helper function, or with
+  // spirv_memexport_function disabled, emits the export inline).
+  // stream_slot is the memory export stream slot (see
+  // kMaxMemExportSpecStreams) eA is statically known to have been written
+  // for at this point, or kUnknownMemExportStreamSlot.
+  void ExportToMemory(uint8_t export_eM,
+                      uint32_t stream_slot = kUnknownMemExportStreamSlot);
+  // Address validation, packing and storing. eA_vector is uint4, eM_written is
+  // uint, eM_original is the float4 values indexed by the eM# index (only the
+  // ones in export_eM are used). Must be called in the function the values
+  // belong to.
+  void ExportToMemoryBody(uint8_t export_eM, spv::Id eA_vector,
+                          spv::Id eM_written, const spv::Id* eM_original,
+                          bool allow_specialization);
+  // bool - whether eA_vector (uint4) has the correct signs and exponents, and
+  // the index doesn't overflow the mantissa bits.
+  spv::Id GetMemExportAddressValid(spv::Id eA_vector);
+  // The body of a per-stream memory export helper function - with the slot's
+  // specialization constant provided by the pipeline, the address validation,
+  // packing and storing for the exact format of the stream, otherwise calls
+  // generic_function (with the same parameters as the function being built).
+  void ExportToMemoryStreamBody(uint8_t export_eM, uint32_t stream_slot,
+                                spv::Id eA_vector, spv::Id eM_written,
+                                const spv::Id* eM_original,
+                                bool allow_specialization,
+                                spv::Function* generic_function);
+  // Specialization constant booleans (spv::NoResult if not guarded) removing
+  // the unneeded parts of the dynamic format path in
+  // ExportToMemoryFormatAndStore.
+  struct MemExportFormatGuards {
+    // Whether the format switch case is needed.
+    std::array<spv::Id, kMemExportFormatCaseCount> format_case_enabled;
+    // Whether storing of elements of the size (log2 of bytes) is needed.
+    std::array<spv::Id, 5> element_size_enabled;
+    // For fixed-point formats.
+    spv::Id any_signed;
+    spv::Id none_unsigned;
+    spv::Id any_normalized;
+    spv::Id none_integer;
+    spv::Id any_swap_red_blue;
+    spv::Id none_no_swap_red_blue;
+    // Whether xenos::Endian128 with the index is the only one used.
+    std::array<spv::Id, 6> endian_only;
+  };
+  // Packing and storing for a specific format_info (uint, eA.z or a constant).
+  // With guards (for the eA.z format_info), the parts of the code not needed
+  // according to the kSpecConstantMemExportFormatMask and
+  // kSpecConstantMemExportFlags specialization constants can be eliminated by
+  // the driver (nothing is stored for the formats not enabled in them).
+  void ExportToMemoryFormatAndStore(uint8_t export_eM, spv::Id eA_vector,
+                                    spv::Id eM_written,
+                                    const spv::Id* eM_original,
+                                    spv::Id format_info,
+                                    const MemExportFormatGuards* guards);
+  // Emits the bodies of the memory export helper functions referenced by
+  // ExportToMemory. Must be called after leaving main.
+  void CompleteMemExportFunctions();
+  spv::Id GetMemExportFormatSpecConstant();
+  spv::Id GetMemExportStreamFormatSpecConstant(uint32_t stream_slot);
+  spv::Id GetMemExportFormatMaskSpecConstant();
+  spv::Id GetMemExportFlagsSpecConstant();
+  // Creates the specialization constant operations for the level B guards.
+  void GetMemExportFormatGuards(MemExportFormatGuards& guards_out);
+  // The stream slot of a memory export stream float constant, or
+  // kUnknownMemExportStreamSlot if it can't be specialized per-stream.
+  uint32_t GetMemExportStreamSlot(uint32_t stream_constant) const;
 
   // The source may be a floating-point scalar or a vector.
   spv::Id PWLGammaToLinear(spv::Id gamma, bool gamma_pre_saturated);
@@ -976,6 +1269,8 @@ class SpirvShaderTranslator : public ShaderTranslator {
 
   // VS as VS only - int.
   spv::Id input_vertex_index_;
+  // VS as compute (kMemExportCompute) only - uint3.
+  spv::Id input_global_invocation_id_;
   // VS as TES only - int.
   spv::Id input_primitive_id_;
   // VS as TES only - float3 (barycentric coordinates).
@@ -1081,8 +1376,17 @@ class SpirvShaderTranslator : public ShaderTranslator {
   spv::Id var_main_tfetch_gradients_v_;
   // float4[register_count()].
   spv::Id var_main_registers_;
+  // When spirv_scalar_registers is active and registers aren't dynamically
+  // indexed: individual Function-scoped float variables [reg * 4 + comp] so
+  // mobile compilers (Adreno) can promote live channels to SSA registers
+  // without spilling a large vec4[N] local array to private scratch memory.
+  bool use_scalar_registers_ = false;
+  std::vector<spv::Id> var_main_register_scalars_;
   // spirv_debug_ps_output <= -200: raw unsigned sample of one fetch.
   spv::Id var_debug_fetch_ = spv::NoResult;
+  // kSpecConstantTextureSignStates, created on the first use.
+  spv::Id spec_texture_sign_states_ = spv::NoResult;
+  spv::Id GetTextureSignStatesSpecConstant();
   bool IsDebugPsTarget() const;
   // Memory export variables are created only when needed.
   // float4.
@@ -1099,6 +1403,60 @@ class SpirvShaderTranslator : public ShaderTranslator {
   // in the current execution of the translated code.
   // bool.
   spv::Id main_memexport_allowed_;
+  // Memory export helper functions (spirv_memexport_function) by the export_eM
+  // mask, and by 0 for the generic function (the stream is not known
+  // statically), or 1 + the stream slot for the per-stream function, with the
+  // body emitted in CompleteTranslation. Parameters: eA (uint4), eM_written
+  // (uint), then a float4 for each eM# in the mask, ascending.
+  struct MemExportFunction {
+    spv::Function* function = nullptr;
+    spv::Block* entry = nullptr;
+  };
+  std::array<std::array<MemExportFunction, 1 + kMaxMemExportSpecStreams>,
+             size_t(1) << ucode::kMaxMemExportElementCount>
+      memexport_functions_;
+  // Returns the function for the export_eM mask and the stream slot (or the
+  // generic one for kUnknownMemExportStreamSlot), creating its entry if
+  // needed (the build point is preserved).
+  MemExportFunction& GetMemExportFunction(uint8_t export_eM,
+                                          uint32_t stream_slot);
+  // For spirv_specialize_memexport per-stream specialization - the stream slot
+  // of the stream constant the current eA value is known to have been written
+  // from by a canonical eA write, at the current point of the guest control
+  // flow (tracked in the order of translation), or
+  // kUnknownMemExportStreamSlot. Only valid along straight-line control flow -
+  // an unconditional, non-predicated canonical eA write sets it, and anything
+  // that may make the eA value different or unknown (any other eA write, a
+  // label that may be jumped to, loops, calls, returns, jumps, `alloc export`
+  // that resets eA) resets it.
+  uint32_t current_memexport_stream_slot_ = kUnknownMemExportStreamSlot;
+  // Whether the exec control flow instruction currently being translated is
+  // unconditional.
+  bool current_exec_unconditional_ = false;
+  // The numbers of calls to per-stream and to generic memory export functions
+  // emitted (for diagnostics).
+  uint32_t memexport_per_stream_sites_ = 0;
+  uint32_t memexport_generic_sites_ = 0;
+  // Whether an eA write in the shader that is not the canonical
+  // `mad eA, r#, c#, c#stream` (ParsedAluInstruction::
+  // GetMemExportStreamConstant) may be used for exporting eM# data, so the
+  // stream constants may not describe all the possible export formats.
+  // Non-canonical eA writes are harmless if no eM# may have been written since
+  // the last flush before them, and no eM# write follows them before the next
+  // `alloc export` (which resets eA) or an unconditional end, in the
+  // straight-line control flow (like the `mad eA, c#.yyyy, c#.yyyy, c#.yyyy`
+  // at the end of Halo: Reach memory exporting vertex shaders) - any other
+  // control flow instruction while pending is treated as tainting.
+  bool memexport_eA_noncanonical_ = false;
+  bool memexport_eA_noncanonical_pending_ = false;
+  // kSpecConstantMemExportFormat, created on the first use.
+  spv::Id spec_memexport_format_ = spv::NoResult;
+  // kSpecConstantMemExportStreamBase + slot, created on the first use.
+  std::array<spv::Id, kMaxMemExportSpecStreams> spec_memexport_stream_format_;
+  // kSpecConstantMemExportFormatMask and kSpecConstantMemExportFlags, created
+  // on the first use.
+  spv::Id spec_memexport_format_mask_ = spv::NoResult;
+  spv::Id spec_memexport_flags_ = spv::NoResult;
   // VS only - float3 (special exports).
   spv::Id var_main_point_size_edge_flag_kill_vertex_;
   // PS, only when needed - bool.
@@ -1176,6 +1534,38 @@ class SpirvShaderTranslator : public ShaderTranslator {
     uint32_t body_address;
   };
   std::vector<StructuredLoop> structured_loops_;
+  // spirv_structurize_forward_jumps_nested: in forward_jump_mode_, if the
+  // jumps can be expressed as properly nested if / if-else constructs (see
+  // BuildNestedJumpPlan), they're translated this way instead of skip_target
+  // guards around every segment.
+  bool nested_jump_mode_ = false;
+  struct NestedJumpAction {
+    // false - open `if (!taken) { ... }` merging at merge_cf_index.
+    // true - this unconditional jump ends the then-part of the innermost
+    // construct (merging right after the jump); turn it into an if-else, with
+    // the else-part merging at merge_cf_index.
+    bool begin_else;
+    uint32_t merge_cf_index;
+  };
+  // Keyed by the control flow index of the jump.
+  std::unordered_map<uint32_t, NestedJumpAction> nested_jump_actions_;
+  struct NestedJumpConstruct {
+    // The selection header is finished when the construct is closed, as the
+    // false target (else or merge) is not known until then.
+    spv::Block* header;
+    spv::Id condition_not_taken;
+    spv::Block* then_block;
+    spv::Block* else_block;
+    spv::Block* merge_block;
+    uint32_t else_cf_index;
+    uint32_t merge_cf_index;
+  };
+  std::vector<NestedJumpConstruct> nested_jump_constructs_;
+  bool BuildNestedJumpPlan();
+  // Closes constructs merging at cf_index, and begins the else-part if needed.
+  void NestedJumpsEnterControlFlowIndex(uint32_t cf_index);
+  void CloseNestedJumpConstruct();
+  spv::SelectionControlMask GetGuestBranchSelectionControl() const;
   spv::Block* main_switch_merge_;
   std::vector<spv::Id> main_switch_next_pc_phi_operands_;
 

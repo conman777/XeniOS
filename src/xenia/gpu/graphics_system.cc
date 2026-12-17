@@ -9,6 +9,9 @@
 
 #include "xenia/gpu/graphics_system.h"
 
+#include <chrono>
+#include <thread>
+
 #include "xenia/base/byte_stream.h"
 #include "xenia/base/clock.h"
 #include "xenia/base/logging.h"
@@ -28,6 +31,7 @@
 #include <system_error>
 
 #include "xenia/base/filesystem.h"
+DECLARE_path(android_external_files_dir);
 #endif  // XE_PLATFORM_ANDROID
 
 DEFINE_uint32(internal_display_resolution, 8,
@@ -69,6 +73,30 @@ DEFINE_bool(
 
 namespace xe {
 namespace gpu {
+
+namespace {
+std::atomic<void (*)()> g_guest_frame_observer{nullptr};
+std::atomic<int64_t (*)()> g_replay_frame_getter{nullptr};
+}  // namespace
+
+void GraphicsSystem::SetGuestFrameObserver(void (*on_frame)(),
+                                           int64_t (*get_replay_frame)()) {
+  g_guest_frame_observer.store(on_frame, std::memory_order_release);
+  g_replay_frame_getter.store(get_replay_frame, std::memory_order_release);
+}
+
+void GraphicsSystem::NotifyGuestFramePresented() {
+  if (auto cb = g_guest_frame_observer.load(std::memory_order_acquire)) {
+    cb();
+  }
+}
+
+int64_t GraphicsSystem::GetActiveReplayFrame() {
+  if (auto getter = g_replay_frame_getter.load(std::memory_order_acquire)) {
+    return getter();
+  }
+  return -1;
+}
 
 // Nvidia Optimus/AMD PowerXpress support.
 // These exports force the process to trigger the discrete GPU in multi-GPU
@@ -243,9 +271,30 @@ X_STATUS GraphicsSystem::Setup(cpu::Processor* processor,
                   threading::NanoSleep(sleep_ns);
                 }
 #else
-                // Linux: simplified timing to avoid oversleeping
+                // Deadline-paced vblank so MarkVblank() + kernel timer slack
+                // cannot accumulate and drift 60 Hz down to ~58.5 Hz.
+                static thread_local std::chrono::steady_clock::time_point
+                    next_vblank_tp{};
+                const auto period_ns = std::chrono::nanoseconds(sleep_ns);
+                auto now_tp = std::chrono::steady_clock::now();
+                if (next_vblank_tp.time_since_epoch().count() == 0 ||
+                    now_tp > next_vblank_tp + period_ns * 2) {
+                  next_vblank_tp = now_tp;
+                }
                 MarkVblank();
-                threading::NanoSleep(sleep_ns);
+                next_vblank_tp += period_ns;
+                now_tp = std::chrono::steady_clock::now();
+                if (next_vblank_tp > now_tp) {
+                  const auto remaining = next_vblank_tp - now_tp;
+                  constexpr auto kSpinMargin = std::chrono::microseconds(1000);
+                  if (remaining > kSpinMargin) {
+                    threading::NanoSleep(static_cast<uint64_t>(
+                        (remaining - kSpinMargin).count()));
+                  }
+                  while (std::chrono::steady_clock::now() < next_vblank_tp) {
+                    std::this_thread::yield();
+                  }
+                }
 #endif
               } else {
                 // Unlimited mode (vsync=false) - fire vblanks as fast as
@@ -413,25 +462,15 @@ void GraphicsSystem::MarkVblank() {
   static uint32_t android_trace_request_poll = 0;
   if (++android_trace_request_poll >= 30) {
     android_trace_request_poll = 0;
-    static const char* const kAndroidFilesDirs[] = {
-        "/sdcard/Android/data/jp.xenios.emulator.github.debug/files",
-        "/sdcard/Android/data/jp.xenios.emulator.github/files",
-    };
-    for (const char* files_dir : kAndroidFilesDirs) {
-      const std::filesystem::path request =
-          std::filesystem::path(files_dir) / "android_trace_frame.txt";
-      std::error_code error;
-      if (!std::filesystem::exists(request, error)) {
-        continue;
-      }
-      std::filesystem::remove(request, error);
-      const std::filesystem::path trace_dir =
-          std::filesystem::path(files_dir) / "traces";
+    const auto& files_dir = cvars::android_external_files_dir;
+    std::error_code error;
+    if (!files_dir.empty() &&
+        std::filesystem::remove(files_dir / "android_trace_frame.txt", error)) {
+      const auto trace_dir = files_dir / "traces";
       std::filesystem::create_directories(trace_dir, error);
       XELOGI("Android frame trace requested -> {}",
              xe::path_to_utf8(trace_dir));
       command_processor_->RequestFrameTrace(trace_dir);
-      break;
     }
   }
 #endif  // XE_PLATFORM_ANDROID

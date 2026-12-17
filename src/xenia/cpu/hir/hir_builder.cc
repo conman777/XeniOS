@@ -1363,6 +1363,18 @@ void HIRBuilder::SetRoundingMode(Value* value) {
   Instr* i = AppendInstr(OPCODE_SET_ROUNDING_MODE_info, 0);
   i->set_src1(value);
 }
+void HIRBuilder::ClearFPExceptions() {
+  AppendInstr(OPCODE_CLEAR_FP_EXCEPTIONS_info, 0);
+}
+
+Value* HIRBuilder::GetFPExceptions(Value* result) {
+  assert_true(result->type == FLOAT64_TYPE);
+  Instr* i =
+      AppendInstr(OPCODE_GET_FP_EXCEPTIONS_info, 0, AllocValue(INT32_TYPE));
+  i->set_src1(result);
+  return i->dest;
+}
+
 void HIRBuilder::SetNJM(Value* value) {
   ASSERT_INTEGER_TYPE(value);
   Instr* i = AppendInstr(OPCODE_SET_NJM_info, 0);
@@ -1735,22 +1747,26 @@ Value* HIRBuilder::Div(Value* value1, Value* value2,
   return i->dest;
 }
 
-Value* HIRBuilder::MulAdd(Value* value1, Value* value2, Value* value3) {
+Value* HIRBuilder::MulAdd(Value* value1, Value* value2, Value* value3,
+                          uint32_t arithmetic_flags) {
   ASSERT_TYPES_EQUAL(value1, value2);
   ASSERT_TYPES_EQUAL(value1, value3);
 
-  Instr* i = AppendInstr(OPCODE_MUL_ADD_info, 0, AllocValue(value1->type));
+  Instr* i = AppendInstr(OPCODE_MUL_ADD_info, arithmetic_flags,
+                         AllocValue(value1->type));
   i->set_src1(value1);
   i->set_src2(value2);
   i->set_src3(value3);
   return i->dest;
 }
 
-Value* HIRBuilder::MulSub(Value* value1, Value* value2, Value* value3) {
+Value* HIRBuilder::MulSub(Value* value1, Value* value2, Value* value3,
+                          uint32_t arithmetic_flags) {
   ASSERT_TYPES_EQUAL(value1, value2);
   ASSERT_TYPES_EQUAL(value1, value3);
 
-  Instr* i = AppendInstr(OPCODE_MUL_SUB_info, 0, AllocValue(value1->type));
+  Instr* i = AppendInstr(OPCODE_MUL_SUB_info, arithmetic_flags,
+                         AllocValue(value1->type));
   i->set_src1(value1);
   i->set_src2(value2);
   i->set_src3(value3);

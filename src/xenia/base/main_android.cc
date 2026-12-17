@@ -22,6 +22,10 @@
 #include "xenia/base/system.h"
 #include "xenia/base/threading.h"
 
+DEFINE_transient_path(android_external_files_dir, "",
+                      "External files directory of the running Activity.",
+                      "Android");
+
 namespace xe {
 
 static size_t android_initializations_ = 0;
@@ -110,8 +114,10 @@ void InitializeAndroidAppFromMainThread(int32_t api_level,
 
   xe::filesystem::AndroidInitialize();
 
-  // Initialize the cvars before logging.
-  cvar::ClearAndroidLaunchArgumentOverrides();
+  // Console tools have already parsed argv and have no Activity launch bundle.
+  if (main_thread_jni_env) {
+    cvar::ClearAndroidLaunchArgumentOverrides();
+  }
   if (launch_arguments_bundle) {
     cvar::ParseLaunchArgumentsFromAndroidBundle(launch_arguments_bundle);
   }

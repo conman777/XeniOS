@@ -36,6 +36,8 @@ DECLARE_bool(gamma_render_target_as_unorm16);
 DECLARE_bool(native_2x_msaa);
 DECLARE_bool(native_stencil_value_output);
 DECLARE_bool(snorm16_render_target_full_range);
+DECLARE_bool(rt_transfer_skip_clean_copy);
+DECLARE_bool(vulkan_skip_zero_stencil_transfers);
 
 namespace xe {
 namespace gpu {
@@ -239,7 +241,38 @@ class RenderTargetCache {
   uint32_t GetLastUpdateBoundRenderTargets(
       uint32_t* depth_and_color_formats_out = nullptr) const;
 
+  // Cumulative rt_transfer_skip_clean_copy statistics (for per-swap logging,
+  // differences between snapshots are used).
+  struct CleanCopySkipCounts {
+    // Ownership transfers not emitted because the destination still held a
+    // valid copy.
+    uint64_t skipped = 0;
+    uint64_t skipped_tiles = 0;
+    // The destination was the clean copy, but the current owner was written
+    // since, classified by the owner's last write.
+    uint64_t blocked_depth = 0;
+    uint64_t blocked_stencil = 0;
+    uint64_t blocked_color = 0;
+    // The destination itself changed, the owner was marked unreliable, or the
+    // owner's last write was a clear or creation.
+    uint64_t blocked_other = 0;
+  };
+  static CleanCopySkipCounts& clean_copy_skip_counts();
+
  protected:
+  // How a ChangeOwnership caller modifies the stencil of a depth destination
+  // after claiming, for vulkan_skip_zero_stencil_transfers tracking.
+  enum class StencilZeroUpdate : uint32_t {
+    // Only ownership transfers (or no change) - the contents are carried.
+    kNone,
+    // A draw that may produce non-zero stencil values.
+    kMayWriteNonZero,
+    // A resolve clear (within the cutout rectangle) with stencil 0.
+    kClearZero,
+    // A resolve clear (within the cutout rectangle) with non-zero stencil.
+    kClearNonZero,
+  };
+
   RenderTargetCache(const RegisterFile& register_file, const Memory& memory,
                     TraceWriter* trace_writer, uint32_t draw_resolution_scale_x,
                     uint32_t draw_resolution_scale_y)
@@ -354,6 +387,17 @@ class RenderTargetCache {
     }
   };
 
+  // What last modified a render target, for rt_transfer_skip_clean_copy
+  // statistics.
+  enum class RenderTargetWriteKind : uint32_t {
+    kCreated,
+    kDepth,
+    kStencil,
+    kColor,
+    kClear,
+    kOther,
+  };
+
   class RenderTarget {
    public:
     virtual ~RenderTarget() = default;
@@ -364,11 +408,23 @@ class RenderTargetCache {
     RenderTarget& operator=(RenderTarget&& render_target) = delete;
     RenderTargetKey key() const { return key_; }
 
+    // Assigned from a cache-wide, only-increasing counter on creation and on
+    // every modification by guest draws and clears (not by ownership transfers
+    // into the render target, which only touch the transferred range). Never
+    // 0 for a render target created by GetOrCreateRenderTarget, and never
+    // repeated, even for a render target deleted and recreated with the same
+    // key.
+    uint64_t write_generation() const { return write_generation_; }
+    RenderTargetWriteKind last_write_kind() const { return last_write_kind_; }
+
    protected:
     RenderTarget(RenderTargetKey key) : key_(key) {}
 
    private:
+    friend class RenderTargetCache;
     RenderTargetKey key_;
+    uint64_t write_generation_ = 0;
+    RenderTargetWriteKind last_write_kind_ = RenderTargetWriteKind::kCreated;
   };
 
   struct Transfer {
@@ -376,6 +432,11 @@ class RenderTargetCache {
     uint32_t end_tiles;
     RenderTarget* source;
     RenderTarget* host_depth_source;
+    // vulkan_skip_zero_stencil_transfers: whether the stencil of the source
+    // (a depth render target) within the whole transfer range is known to be
+    // 0, so stencil doesn't need to be copied - only cleared to 0. Always false
+    // if the tracking is disabled or the source is not depth.
+    bool source_stencil_known_zero = false;
     Transfer(uint32_t start_tiles, uint32_t end_tiles, RenderTarget* source,
              RenderTarget* host_depth_source)
         : start_tiles(start_tiles),
@@ -633,6 +694,51 @@ class RenderTargetCache {
   // EDRAM memory are committed with a memory barrier.
   void PixelShaderInterlockFullEdramBarrierPlaced();
 
+  // For rt_transfer_skip_clean_copy (host render targets). If the
+  // implementation didn't perform the transfers returned by the last ownership
+  // changes (for instance, failed to set up the render pass for the draw),
+  // forget all clean copy records, as the destinations may not hold the data
+  // they were assumed to receive.
+  void InvalidateAllCleanCopies();
+  // For rt_transfer_skip_clean_copy (host render targets). To be called by the
+  // implementation whenever it deliberately drops or alters a transfer to dest
+  // for the range [start_tiles, end_tiles) (absolute EDRAM tile indices, as in
+  // Transfer), so dest is not considered to be holding an exact copy of the
+  // transfer source there.
+  void MarkOwnerContentUnreliable(RenderTargetKey dest, uint32_t start_tiles,
+                                  uint32_t end_tiles);
+  // For vulkan_skip_zero_stencil_transfers (host render targets). To be called
+  // by the implementation if it failed to perform (or altered) a resolve clear
+  // or transfers of a depth render target, so its stencil is not assumed to be
+  // 0 anywhere it owns.
+  void InvalidateStencilKnownZero(RenderTargetKey owner);
+
+  // Returns the existing RenderTarget for `key` if every EDRAM tile in
+  // [start_tiles_base_relative, start_tiles_base_relative + length_tiles) is
+  // already owned by `key` (including host depth ownership if depth), or
+  // nullptr otherwise.
+  RenderTarget* FindRenderTargetOwningFullRange(
+      RenderTargetKey key, uint32_t start_tiles_base_relative,
+      uint32_t length_tiles) const;
+  // Updates write-generation and known-zero stencil tracking after an in-place
+  // depth/stencil clear on an already-owning render target.
+  void NoteInPlaceDepthStencilClear(RenderTarget* rt, bool writes_depth,
+                                    bool writes_stencil,
+                                    uint32_t stencil_value);
+
+  // Whether the render target cache tracks known-zero stencil of EDRAM ranges
+  // (vulkan_skip_zero_stencil_transfers on the host render target path).
+  bool IsStencilKnownZeroTracked() const;
+
+  // For direct host render target -> texture resolves: if exactly one render
+  // target (not counting empty ranges) owns all of the resolve EDRAM span
+  // (base, row_length_used, rows, pitch in tiles, as from
+  // ResolveInfo::GetCopyEdramTileSpan), returns it, otherwise nullptr.
+  RenderTarget* GetSingleOwnerOfResolveSpan(uint32_t base,
+                                            uint32_t row_length_used,
+                                            uint32_t rows,
+                                            uint32_t pitch) const;
+
 #if XE_PLATFORM_ANDROID
   // WO27 phantom-owner diagnostics: logs the current tile-ownership map
   // entries overlapping [watch_start_tiles, watch_end_tiles), one OWNSNAP line
@@ -649,6 +755,19 @@ class RenderTargetCache {
   uint32_t draw_resolution_scale_y_;
 
   DrawExtentEstimator draw_extent_estimator_;
+
+ public:
+  // See DrawExtentEstimator::EstimateSingleRectangleCoveredPixels.
+  bool EstimateSingleRectangleDrawCoveredPixels(
+      const Shader& vertex_shader, int32_t& left_out, int32_t& top_out,
+      int32_t& right_out, int32_t& bottom_out, float* z_out = nullptr,
+      bool* exact_pixel_aligned_out = nullptr) {
+    return draw_extent_estimator_.EstimateSingleRectangleCoveredPixels(
+        vertex_shader, left_out, top_out, right_out, bottom_out, z_out,
+        exact_pixel_aligned_out);
+  }
+
+ private:
 
   // For host render targets.
 
@@ -677,13 +796,38 @@ class RenderTargetCache {
     // empty too.
     RenderTargetKey host_depth_render_target_unorm24;
     RenderTargetKey host_depth_render_target_float24;
+    // For rt_transfer_skip_clean_copy (only recorded when it's enabled on the
+    // host render target path, otherwise always empty / 0, so range merging is
+    // unchanged). If clean_copy is not empty, its contents in this range were
+    // identical to those of render_target when render_target took ownership of
+    // the range (either because clean_copy was the source of the transfer, or
+    // because the transfer from clean_copy was skipped as render_target still
+    // held an identical copy). This still holds if neither has been modified
+    // since, which is checked by comparing the write generations of the render
+    // targets with the ones recorded at the ownership change. owner_generation
+    // of 0 means that the contents of render_target are not reliable (a
+    // transfer to it has been dropped or altered).
+    RenderTargetKey clean_copy;
+    uint64_t clean_copy_generation;
+    uint64_t owner_generation;
+    // For vulkan_skip_zero_stencil_transfers (only recorded when it's enabled
+    // on the host render target path, otherwise always false, so range merging
+    // is unchanged). Whether render_target is depth and its stencil in the
+    // whole range is known to be 0 (cleared to 0 by a resolve clear covering
+    // the range, and since then only carried by exact transfers from depth
+    // render targets and draws not able to produce non-zero stencil). false is
+    // always safe.
+    bool stencil_known_zero;
     OwnershipRange(uint32_t end_tiles, RenderTargetKey render_target,
                    RenderTargetKey host_depth_render_target_unorm24,
                    RenderTargetKey host_depth_render_target_float24)
         : end_tiles(end_tiles),
           render_target(render_target),
           host_depth_render_target_unorm24(host_depth_render_target_unorm24),
-          host_depth_render_target_float24(host_depth_render_target_float24) {}
+          host_depth_render_target_float24(host_depth_render_target_float24),
+          clean_copy_generation(0),
+          owner_generation(0),
+          stencil_known_zero(false) {}
     const RenderTargetKey& GetHostDepthRenderTarget(
         xenos::DepthRenderTargetFormat resource_format) const {
       assert_true(
@@ -720,7 +864,11 @@ class RenderTargetCache {
              host_depth_render_target_unorm24 ==
                  other_range.host_depth_render_target_unorm24 &&
              host_depth_render_target_float24 ==
-                 other_range.host_depth_render_target_float24;
+                 other_range.host_depth_render_target_float24 &&
+             clean_copy == other_range.clean_copy &&
+             clean_copy_generation == other_range.clean_copy_generation &&
+             owner_generation == other_range.owner_generation &&
+             stencil_known_zero == other_range.stencil_known_zero;
     }
   };
 
@@ -745,16 +893,41 @@ class RenderTargetCache {
                                             uint32_t start_tiles_base_relative,
                                             uint32_t length_tiles) const;
   // Updates ownership_ranges_, adds the transfers needed for the ownership
-  // change to transfers_append_out if it's not null.
+  // change to transfers_append_out if it's not null. dest_will_write is
+  // whether the caller is about to modify dest (a draw writing to it or a
+  // clear), so the claimed ranges are immediately recorded as not holding a
+  // clean copy of the previous owner anymore (the write generation bump done
+  // by the caller has the same effect, this is for robustness).
+  // stencil_update is how the caller modifies the stencil of a depth dest in
+  // the claimed range after the ownership change (for
+  // vulkan_skip_zero_stencil_transfers tracking).
   void ChangeOwnership(
       RenderTargetKey dest, uint32_t start_tiles_base_relative,
       uint32_t length_tiles, std::vector<Transfer>* transfers_append_out,
-      const Transfer::Rectangle* resolve_clear_cutout = nullptr);
+      const Transfer::Rectangle* resolve_clear_cutout = nullptr,
+      bool dest_will_write = false,
+      StencilZeroUpdate stencil_update = StencilZeroUpdate::kNone);
+
+  // Assigns a new write generation to the render target (rt may be null).
+  void MarkRenderTargetWritten(RenderTarget* rt,
+                               RenderTargetWriteKind write_kind) {
+    if (!rt) {
+      return;
+    }
+    rt->write_generation_ = ++render_target_write_generation_counter_;
+    rt->last_write_kind_ = write_kind;
+  }
 
   // If failed to create, may contain nullptr to prevent attempting to create a
   // render target twice.
   std::unordered_map<RenderTargetKey, RenderTarget*, RenderTargetKey::Hasher>
       render_targets_;
+
+  // Source of RenderTarget write generations. Only increases (never reset,
+  // including by ClearCache and DestroyAllRenderTargets), so a generation
+  // recorded in an OwnershipRange can never match a render target that has
+  // been deleted and recreated since. 0 is never assigned.
+  uint64_t render_target_write_generation_counter_ = 0;
 
   // Map of host render targets currently containing the most up-to-date version
   // of the tile. Has no gaps, unused parts are represented by empty render

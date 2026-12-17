@@ -10,7 +10,7 @@
 #ifndef XENIA_VFS_DEVICES_XCONTENT_DEVICES_SVOD_CONTAINER_DEVICE_H_
 #define XENIA_VFS_DEVICES_XCONTENT_DEVICES_SVOD_CONTAINER_DEVICE_H_
 
-#include <map>
+#include <unordered_set>
 
 #include "xenia/vfs/devices/stfs_xbox.h"
 #include "xenia/vfs/devices/xcontent_container_device.h"
@@ -43,25 +43,16 @@ class SvodContainerDevice : public XContentContainerDevice {
     kSingleFile = 0x4,
     kMultipleFiles = 0x8,
   };
-  const char* MEDIA_MAGIC = "MICROSOFT*XBOX*MEDIA";
+  static constexpr char kMediaMagic[] = "MICROSOFT*XBOX*MEDIA";
 
   Result LoadHostFiles() override;
 
   Result Read() override;
-  Result ReadEntry(uint32_t sector, uint32_t ordinal,
-                   SvodContainerEntry* parent);
-  void BlockToOffset(size_t sector, size_t* address, size_t* file_index) const;
-
-  Result SetLayout(FILE* header, size_t& magic_offset);
-  Result SetEDGFLayout(FILE* header, size_t& magic_offset);
-  Result SetXSFLayout(FILE* header, size_t& magic_offset);
-  Result SetNormalLayout(FILE* header, size_t& magic_offset);
-
-  const bool IsEDGFLayout() const {
-    return header_->content_metadata.volume_descriptor.svod.features.bits
-        .enhanced_gdf_layout;
-  }
-  const bool IsXSFLayout(FILE* header) const;
+  Result ReadEntry(uint32_t block, uint32_t directory_size, uint32_t ordinal,
+                   SvodContainerEntry* parent,
+                   std::unordered_set<uint64_t>& seen, size_t depth);
+  bool BlockToOffset(size_t sector, size_t* address, size_t* file_index) const;
+  Result SetLayout(const SvodFragment& header, size_t& magic_offset);
 
   size_t svod_base_offset_;
   SvodLayoutType svod_layout_;

@@ -26,6 +26,10 @@ constexpr const char* kAllowedAndroidLaunchCvars[] = {
     "storage_root",
     "content_root",
     "cache_root",
+    "android_native_library_dir",
+    "android_adrenotools_tmp_dir",
+    "android_custom_driver_dir",
+    "android_external_files_dir",
     "apu",
     "gpu",
     "hid",
@@ -34,6 +38,7 @@ constexpr const char* kAllowedAndroidLaunchCvars[] = {
     "log_undefined_extern_args",
     "a64_watch_store_address",
     "framerate_limit",
+    "vulkan_coarse_shading",
     "async_shader_compilation",
     "vulkan_pipeline_creation_threads",
     "xma_decoder",
@@ -54,11 +59,10 @@ void ClearAndroidLaunchArgumentOverrides() {
   if (!ConfigVars) {
     return;
   }
-  for (const char* name : kAllowedAndroidLaunchCvars) {
-    auto cvar_it = ConfigVars->find(name);
-    if (cvar_it != ConfigVars->end()) {
-      cvar_it->second->ClearCommandLineValue();
-    }
+  // Profiles may override settings outside the Intent allowlist, and game
+  // TOMLs have a separate priority level. Neither may affect the next title.
+  for (const auto& entry : *ConfigVars) {
+    entry.second->ClearLaunchOverrides();
   }
 }
 

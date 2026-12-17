@@ -38,7 +38,7 @@ class XIOCompletion : public XObject {
   void QueueNotification(IONotification& notification);
 
   // Returns true if the wait ended because a notification was received.
-  bool WaitForNotification(uint64_t wait_ticks, IONotification* notify);
+  bool WaitForNotification(const uint64_t* wait_ticks, IONotification* notify);
 
   bool Save(ByteStream* stream) override;
   static object_ref<XIOCompletion> Restore(KernelState* kernel_state,

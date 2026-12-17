@@ -27,6 +27,11 @@
 #include "xenia/gpu/vulkan/android_halo_experiment.h"
 #endif
 
+// true on every platform. The ALWAYS test (false) lets Android depth transfer
+// passes skip loading the destination (vulkan_render_pass_load_elision), but
+// on the Odin2 (Adreno 740) it measured as a net regression: Halo Reach
+// transfers rose from 5.21 to 5.78 ms per frame, likely from the arbitrary
+// depth output disabling depth compression for the subsequent guest draws.
 DEFINE_bool(
     depth_transfer_not_equal_test, true,
     "When transferring data between depth render targets, use the \"not "
@@ -203,9 +208,48 @@ DEFINE_bool(
     "If this is enabled, excessive barriers may be eliminated when switching "
     "between different render targets in separate EDRAM locations.",
     "GPU");
+// Measured on Adreno 740 (Halo Reach, 2026-11-16): 4 transfers skipped per
+// frame, about +0.1 fps. Only valid with host render targets on Vulkan.
+#if XE_PLATFORM_ANDROID
+#define XE_RT_TRANSFER_SKIP_CLEAN_COPY_DEFAULT true
+#else
+#define XE_RT_TRANSFER_SKIP_CLEAN_COPY_DEFAULT false
+#endif
+DEFINE_bool(
+    rt_transfer_skip_clean_copy, XE_RT_TRANSFER_SKIP_CLEAN_COPY_DEFAULT,
+    "With host render targets, skip an ownership transfer of an EDRAM range "
+    "back to a render target that still holds an exact copy of the current "
+    "owner's data there (the range was transferred between the two, and "
+    "neither has been written since - for instance, when a game aliases the "
+    "same depth buffer with different MSAA sample counts without drawing to "
+    "one of the aliases).",
+    "GPU");
+#if XE_PLATFORM_ANDROID
+#define XE_VULKAN_SKIP_ZERO_STENCIL_TRANSFERS_DEFAULT true
+#else
+#define XE_VULKAN_SKIP_ZERO_STENCIL_TRANSFERS_DEFAULT false
+#endif
+DEFINE_bool(
+    vulkan_skip_zero_stencil_transfers,
+    XE_VULKAN_SKIP_ZERO_STENCIL_TRANSFERS_DEFAULT,
+    "With host render targets on Vulkan without VK_EXT_shader_stencil_export, "
+    "track EDRAM ranges whose depth render target stencil is known to be 0 "
+    "(cleared to 0 by a resolve, and since then only drawn to without "
+    "operations able to produce non-zero stencil, or copied between depth "
+    "render targets), and for depth to depth ownership transfers from such "
+    "ranges, only clear the destination stencil to 0 instead of copying it "
+    "bit by bit with 8 draws per sample. Results are unchanged.",
+    "Vulkan");
+#undef XE_VULKAN_SKIP_ZERO_STENCIL_TRANSFERS_DEFAULT
 
 namespace xe {
 namespace gpu {
+
+RenderTargetCache::CleanCopySkipCounts&
+RenderTargetCache::clean_copy_skip_counts() {
+  static CleanCopySkipCounts counts;
+  return counts;
+}
 
 void RenderTargetCache::GetPSIColorFormatInfo(
     xenos::ColorRenderTargetFormat format, uint32_t write_mask,
@@ -892,6 +936,98 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
     }
   }
 
+  // Whether the draw may modify depth / stencil (conservatively), for
+  // rt_transfer_skip_clean_copy write tracking. Stencil is considered written
+  // if any of the operations that may be used is not KEEP and any of the write
+  // masks that may be used is not 0.
+  RenderTargetWriteKind depth_write_kind = RenderTargetWriteKind::kOther;
+  bool depth_written = false;
+  if (normalized_depth_control.z_enable &&
+      normalized_depth_control.z_write_enable) {
+    depth_write_kind = RenderTargetWriteKind::kDepth;
+    depth_written = true;
+  } else if (normalized_depth_control.stencil_enable) {
+    auto is_stencil_op_writing = [](xenos::StencilOp op) {
+      return op != xenos::StencilOp::kKeep;
+    };
+    bool stencil_ops_writing =
+        is_stencil_op_writing(normalized_depth_control.stencilfail) ||
+        is_stencil_op_writing(normalized_depth_control.stencilzpass) ||
+        is_stencil_op_writing(normalized_depth_control.stencilzfail);
+    uint32_t stencil_write_mask =
+        regs.Get<reg::RB_STENCILREFMASK>().stencilwritemask;
+    if (normalized_depth_control.backface_enable) {
+      stencil_ops_writing =
+          stencil_ops_writing ||
+          is_stencil_op_writing(normalized_depth_control.stencilfail_bf) ||
+          is_stencil_op_writing(normalized_depth_control.stencilzpass_bf) ||
+          is_stencil_op_writing(normalized_depth_control.stencilzfail_bf);
+      stencil_write_mask |=
+          regs.Get<reg::RB_STENCILREFMASK>(XE_GPU_REG_RB_STENCILREFMASK_BF)
+              .stencilwritemask;
+    }
+    if (stencil_ops_writing && stencil_write_mask) {
+      depth_write_kind = RenderTargetWriteKind::kStencil;
+      depth_written = true;
+    }
+  }
+
+  // Whether the draw may turn stencil values that are 0 into non-zero ones,
+  // for vulkan_skip_zero_stencil_transfers tracking (independent of depth
+  // writing, which doesn't affect stencil). With 0 as the current value (and
+  // masked writes new = (old & ~mask) | (result & mask)), KEEP, ZERO and
+  // DECREMENT_CLAMP keep 0, REPLACE gives ref & mask, and all the others may
+  // give a non-zero value if the mask is not 0.
+  bool stencil_may_write_nonzero = false;
+  if (normalized_depth_control.stencil_enable) {
+    auto may_stencil_op_write_nonzero = [](xenos::StencilOp op,
+                                           uint32_t ref_masked,
+                                           uint32_t write_mask) -> bool {
+      if (!write_mask) {
+        return false;
+      }
+      switch (op) {
+        case xenos::StencilOp::kKeep:
+        case xenos::StencilOp::kZero:
+        case xenos::StencilOp::kDecrementClamp:
+          return false;
+        case xenos::StencilOp::kReplace:
+          return ref_masked != 0;
+        default:
+          return true;
+      }
+    };
+    reg::RB_STENCILREFMASK stencil_ref_mask =
+        regs.Get<reg::RB_STENCILREFMASK>();
+    uint32_t front_write_mask = stencil_ref_mask.stencilwritemask;
+    uint32_t front_ref_masked =
+        stencil_ref_mask.stencilref & front_write_mask;
+    stencil_may_write_nonzero =
+        may_stencil_op_write_nonzero(normalized_depth_control.stencilfail,
+                                     front_ref_masked, front_write_mask) ||
+        may_stencil_op_write_nonzero(normalized_depth_control.stencilzpass,
+                                     front_ref_masked, front_write_mask) ||
+        may_stencil_op_write_nonzero(normalized_depth_control.stencilzfail,
+                                     front_ref_masked, front_write_mask);
+    if (normalized_depth_control.backface_enable) {
+      reg::RB_STENCILREFMASK stencil_ref_mask_bf =
+          regs.Get<reg::RB_STENCILREFMASK>(XE_GPU_REG_RB_STENCILREFMASK_BF);
+      uint32_t back_write_mask = stencil_ref_mask_bf.stencilwritemask;
+      uint32_t back_ref_masked =
+          stencil_ref_mask_bf.stencilref & back_write_mask;
+      stencil_may_write_nonzero =
+          stencil_may_write_nonzero ||
+          may_stencil_op_write_nonzero(normalized_depth_control.stencilfail_bf,
+                                       back_ref_masked, back_write_mask) ||
+          may_stencil_op_write_nonzero(
+              normalized_depth_control.stencilzpass_bf, back_ref_masked,
+              back_write_mask) ||
+          may_stencil_op_write_nonzero(
+              normalized_depth_control.stencilzfail_bf, back_ref_masked,
+              back_write_mask);
+    }
+  }
+
   // From now on ownership transfers should succeed for simplicity and
   // consistency, even if they fail in the implementation (just ignore that and
   // draw with whatever contents currently are in the render target in this
@@ -900,10 +1036,15 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
   for (uint32_t i = 0; i < edram_bases_sorted_count; ++i) {
     const std::pair<uint32_t, uint32_t>& rt_base_index = edram_bases_sorted[i];
     uint32_t rt_bit_index = rt_base_index.second;
+    // Color render targets are bound only with a non-zero write mask.
     ChangeOwnership(rt_keys[rt_bit_index], 0, rt_lengths_tiles[i],
                     interlock_barrier_only
                         ? nullptr
-                        : &last_update_transfers_[rt_bit_index]);
+                        : &last_update_transfers_[rt_bit_index],
+                    nullptr, rt_bit_index ? true : depth_written,
+                    (!rt_bit_index && stencil_may_write_nonzero)
+                        ? StencilZeroUpdate::kMayWriteNonZero
+                        : StencilZeroUpdate::kNone);
   }
 
   if (interlock_barrier_only) {
@@ -979,6 +1120,34 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
                 last_update_used_render_targets_,
                 sizeof(last_update_accumulated_render_targets_));
     are_accumulated_render_targets_valid_ = true;
+  }
+
+  // Record the writes done by this draw for rt_transfer_skip_clean_copy, after
+  // the ownership changes (so the transfer skipping decisions are made for the
+  // contents before the draw). Using the accumulated render targets, which
+  // include the ones actually used by this draw, as the implementation may
+  // keep previously bound render targets bound, and they may receive writes
+  // if they were dropped from this draw's bindings due to an EDRAM base
+  // conflict, but the draw still writes to their slots.
+  for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
+    RenderTarget* accumulated_rt = last_update_accumulated_render_targets_[i];
+    if (!accumulated_rt) {
+      continue;
+    }
+    if (i) {
+      if (normalized_color_mask & (uint32_t(0b1111) << (4 * (i - 1)))) {
+        MarkRenderTargetWritten(accumulated_rt, RenderTargetWriteKind::kColor);
+      }
+    } else {
+      if (depth_written) {
+        MarkRenderTargetWritten(accumulated_rt, depth_write_kind);
+      }
+      // vulkan_skip_zero_stencil_transfers: an accumulated depth render target
+      // other than the one claimed above may also receive the stencil writes.
+      if (stencil_may_write_nonzero && accumulated_rt->key() != rt_keys[0]) {
+        InvalidateStencilKnownZero(accumulated_rt->key());
+      }
+    }
   }
 
   return true;
@@ -1355,17 +1524,27 @@ bool RenderTargetCache::PrepareHostRenderTargetsResolveClear(
   depth_render_target_out = depth_render_target;
   depth_transfers_out.clear();
   if (depth_render_target) {
+    // The stencil clear value is in the low 8 bits of RB_DEPTH_CLEAR (see
+    // PerformTransfersAndResolveClears in the implementations).
     ChangeOwnership(
         depth_render_target_key, depth_clear_start_tiles_base_relative,
-        depth_clear_length_tiles, &depth_transfers_out, &clear_rectangle);
+        depth_clear_length_tiles, &depth_transfers_out, &clear_rectangle,
+        true,
+        (resolve_info.rb_depth_clear & 0xFF) ? StencilZeroUpdate::kClearNonZero
+                                             : StencilZeroUpdate::kClearZero);
   }
   color_render_target_out = color_render_target;
   color_transfers_out.clear();
   if (color_render_target) {
     ChangeOwnership(
         color_render_target_key, color_clear_start_tiles_base_relative,
-        color_clear_length_tiles, &color_transfers_out, &clear_rectangle);
+        color_clear_length_tiles, &color_transfers_out, &clear_rectangle,
+        true);
   }
+  // The clears modify the render targets (after the ownership changes, so the
+  // transfer skipping decisions are made for the contents before the clear).
+  MarkRenderTargetWritten(depth_render_target, RenderTargetWriteKind::kClear);
+  MarkRenderTargetWritten(color_render_target, RenderTargetWriteKind::kClear);
   return true;
 }
 
@@ -1403,6 +1582,8 @@ RenderTargetCache::PrepareFullEdram1280xRenderTargetForSnapshotRestoration(
   if (!render_target) {
     return nullptr;
   }
+  // The contents will be replaced by the snapshot.
+  MarkRenderTargetWritten(render_target, RenderTargetWriteKind::kOther);
   // Change ownership, but don't transfer the contents - they will be replaced
   // anyway.
   ownership_ranges_.clear();
@@ -1433,6 +1614,99 @@ void RenderTargetCache::PixelShaderInterlockFullEdramBarrierPlaced() {
   ownership_ranges_.emplace(0, empty_range);
 }
 
+void RenderTargetCache::InvalidateAllCleanCopies() {
+  // Not merging the ranges that may become the same - not required for
+  // correctness, and they will be merged when claimed again.
+  for (auto& ownership_range_pair : ownership_ranges_) {
+    OwnershipRange& ownership_range = ownership_range_pair.second;
+    ownership_range.clean_copy = RenderTargetKey();
+    ownership_range.clean_copy_generation = 0;
+    ownership_range.owner_generation = 0;
+    // The known-zero stencil may have been carried by transfers that won't be
+    // performed.
+    ownership_range.stencil_known_zero = false;
+  }
+}
+
+void RenderTargetCache::InvalidateStencilKnownZero(RenderTargetKey owner) {
+  if (owner.IsEmpty() || !owner.is_depth) {
+    return;
+  }
+  // Not merging the ranges that may become the same - not required for
+  // correctness, and they will be merged when claimed again.
+  for (auto& ownership_range_pair : ownership_ranges_) {
+    OwnershipRange& ownership_range = ownership_range_pair.second;
+    if (ownership_range.render_target == owner) {
+      ownership_range.stencil_known_zero = false;
+    }
+  }
+}
+
+bool RenderTargetCache::IsStencilKnownZeroTracked() const {
+  return cvars::vulkan_skip_zero_stencil_transfers &&
+         GetPath() == Path::kHostRenderTargets;
+}
+
+RenderTargetCache::RenderTarget*
+RenderTargetCache::GetSingleOwnerOfResolveSpan(uint32_t base,
+                                               uint32_t row_length_used,
+                                               uint32_t rows,
+                                               uint32_t pitch) const {
+  if (GetPath() != Path::kHostRenderTargets || !row_length_used || !rows ||
+      row_length_used > pitch) {
+    return nullptr;
+  }
+  std::vector<ResolveCopyDumpRectangle> rectangles;
+  GetResolveCopyRectanglesToDump(base, row_length_used, rows, pitch,
+                                 rectangles);
+  if (rectangles.size() != 1) {
+    return nullptr;
+  }
+  const ResolveCopyDumpRectangle& rectangle = rectangles.front();
+  // A single contiguous owned range from the first tile of the first row to
+  // the last used tile of the last row (GetResolveCopyRectanglesToDump stops
+  // merging at any range with a different owner, including empty ones).
+  if (rectangle.row_first != 0 || rectangle.rows != rows ||
+      rectangle.row_first_start != 0 ||
+      rectangle.row_last_end != row_length_used) {
+    return nullptr;
+  }
+  return rectangle.render_target;
+}
+
+void RenderTargetCache::MarkOwnerContentUnreliable(RenderTargetKey dest,
+                                                   uint32_t start_tiles,
+                                                   uint32_t end_tiles) {
+  if (dest.IsEmpty() || start_tiles >= end_tiles) {
+    return;
+  }
+  // Ranges owned by dest - dest doesn't hold a copy of the previous owner.
+  auto it = ownership_ranges_.lower_bound(start_tiles);
+  if (it != ownership_ranges_.begin()) {
+    auto it_pre = std::prev(it);
+    if (it_pre->second.end_tiles > start_tiles) {
+      it = it_pre;
+    }
+  }
+  for (; it != ownership_ranges_.end() && it->first < end_tiles; ++it) {
+    if (it->second.render_target == dest) {
+      it->second.owner_generation = 0;
+    }
+    // vulkan_skip_zero_stencil_transfers: whatever owns the range now, its
+    // stencil may have been derived from the transfer that was not performed
+    // exactly.
+    it->second.stencil_known_zero = false;
+  }
+  InvalidateStencilKnownZero(dest);
+  // The transfer may be performed later than the ownership change (for
+  // instance, queued to be done in the draw's render pass), so ownership may
+  // have been changed further already, with dest being recorded as a clean copy
+  // of a newer owner, and the dropped or altered transfer may have touched
+  // pixels outside the range. Treat dest as modified, which invalidates all
+  // records involving it.
+  MarkRenderTargetWritten(FindRenderTarget(dest), RenderTargetWriteKind::kOther);
+}
+
 RenderTargetCache::RenderTarget* RenderTargetCache::GetOrCreateRenderTarget(
     RenderTargetKey key) {
   assert_true(GetPath() == Path::kHostRenderTargets);
@@ -1446,6 +1720,9 @@ RenderTargetCache::RenderTarget* RenderTargetCache::GetOrCreateRenderTarget(
     uint32_t height =
         GetRenderTargetHeight(key.pitch_tiles_at_32bpp, key.msaa_samples);
     if (render_target) {
+      // A generation never used before, so clean copy records referring to a
+      // previously deleted render target with the same key never match.
+      MarkRenderTargetWritten(render_target, RenderTargetWriteKind::kCreated);
       XELOGGPU(
           "Created a {}x{} {}xMSAA {} render target with guest format {} at "
           "EDRAM base {}",
@@ -1533,10 +1810,78 @@ bool RenderTargetCache::WouldOwnershipChangeRequireTransfers(
   return false;
 }
 
+RenderTargetCache::RenderTarget*
+RenderTargetCache::FindRenderTargetOwningFullRange(
+    RenderTargetKey key, uint32_t start_tiles_base_relative,
+    uint32_t length_tiles) const {
+  if (length_tiles == 0 || length_tiles > xenos::kEdramTileCount ||
+      start_tiles_base_relative >= xenos::kEdramTileCount) {
+    return nullptr;
+  }
+  RenderTarget* rt = FindRenderTarget(key);
+  if (!rt) {
+    return nullptr;
+  }
+  bool host_depth_encoding_different =
+      key.is_depth && GetPath() == Path::kHostRenderTargets &&
+      IsHostDepthEncodingDifferent(key.GetDepthFormat());
+  auto extent_fully_owned = [&](uint32_t extent_start,
+                                uint32_t extent_end) -> bool {
+    uint32_t cursor = extent_start;
+    auto it = ownership_ranges_.lower_bound(extent_start);
+    if (it != ownership_ranges_.begin()) {
+      auto it_pre = std::prev(it);
+      if (it_pre->second.end_tiles > extent_start) {
+        it = it_pre;
+      }
+    }
+    for (; it != ownership_ranges_.end() && cursor < extent_end; ++it) {
+      if (it->first > cursor) {
+        return false;
+      }
+      if (!it->second.IsOwnedBy(key, host_depth_encoding_different)) {
+        return false;
+      }
+      cursor = it->second.end_tiles;
+    }
+    return cursor >= extent_end;
+  };
+  uint32_t start_tiles = (key.base_tiles + start_tiles_base_relative) &
+                         (xenos::kEdramTileCount - 1);
+  uint32_t end_tiles = start_tiles + length_tiles;
+  if (!extent_fully_owned(start_tiles,
+                          std::min(end_tiles, xenos::kEdramTileCount))) {
+    return nullptr;
+  }
+  if (end_tiles > xenos::kEdramTileCount) {
+    if (!extent_fully_owned(
+            0, std::min(end_tiles & (xenos::kEdramTileCount - 1),
+                        start_tiles))) {
+      return nullptr;
+    }
+  }
+  return rt;
+}
+
+void RenderTargetCache::NoteInPlaceDepthStencilClear(RenderTarget* rt,
+                                                     bool writes_depth,
+                                                     bool writes_stencil,
+                                                     uint32_t stencil_value) {
+  if (!rt) {
+    return;
+  }
+  MarkRenderTargetWritten(rt, writes_depth ? RenderTargetWriteKind::kDepth
+                                           : RenderTargetWriteKind::kStencil);
+  if (writes_stencil && stencil_value != 0) {
+    InvalidateStencilKnownZero(rt->key());
+  }
+}
+
 void RenderTargetCache::ChangeOwnership(
     RenderTargetKey dest, uint32_t start_tiles_base_relative,
     uint32_t length_tiles, std::vector<Transfer>* transfers_append_out,
-    const Transfer::Rectangle* resolve_clear_cutout) {
+    const Transfer::Rectangle* resolve_clear_cutout, bool dest_will_write,
+    StencilZeroUpdate stencil_update) {
   // xenos::kEdramTileCount with length 0 is fine if both the start and the end
   // are clamped to xenos::kEdramTileCount.
   assert_true(start_tiles_base_relative <=
@@ -1550,6 +1895,45 @@ void RenderTargetCache::ChangeOwnership(
   bool host_depth_encoding_different =
       dest.is_depth && GetPath() == Path::kHostRenderTargets &&
       IsHostDepthEncodingDifferent(dest.GetDepthFormat());
+  // rt_transfer_skip_clean_copy - only valid with host render targets, where
+  // the transfers actually copy the data. If not tracking, the claimed ranges
+  // get empty clean copy records, so range merging is the same as without the
+  // tracking.
+  bool track_clean_copies = cvars::rt_transfer_skip_clean_copy &&
+                            GetPath() == Path::kHostRenderTargets &&
+                            transfers_append_out != nullptr;
+  RenderTarget* dest_rt = track_clean_copies ? FindRenderTarget(dest) : nullptr;
+  // vulkan_skip_zero_stencil_transfers - only valid with host render targets,
+  // where the transfers actually copy the data. If not tracking, all ranges
+  // have stencil_known_zero == false, so range merging is the same as without
+  // the tracking.
+  bool track_stencil_zero = IsStencilKnownZeroTracked() &&
+                            transfers_append_out != nullptr && dest.is_depth;
+  // Applies the caller's modification of the stencil of dest to the known-zero
+  // state of a range in [range_start, range_end) that dest owns after the
+  // ownership change, with stencil_known_zero being the state of the contents
+  // dest has there before the modification.
+  auto apply_stencil_update = [&](uint32_t range_start, uint32_t range_end,
+                                  bool stencil_known_zero) -> bool {
+    if (!track_stencil_zero) {
+      return false;
+    }
+    switch (stencil_update) {
+      case StencilZeroUpdate::kNone:
+        return stencil_known_zero;
+      case StencilZeroUpdate::kClearZero:
+        // Clearing to 0 within the cutout rectangle - the range is fully 0 if
+        // it's fully within the rectangle, or if it was 0 already.
+        return stencil_known_zero ||
+               (resolve_clear_cutout &&
+                !Transfer::GetRangeRectangles(
+                    range_start, range_end, dest.base_tiles, dest_pitch_tiles,
+                    dest.msaa_samples, dest_is_64bpp, nullptr,
+                    resolve_clear_cutout));
+      default:
+        return false;
+    }
+  };
   auto change_ownership_in_extent = [&](uint32_t extent_start,
                                         uint32_t extent_end) {
     // The map contains consecutive ranges, merged if the adjacent ones are the
@@ -1560,14 +1944,23 @@ void RenderTargetCache::ChangeOwnership(
     auto it = ownership_ranges_.lower_bound(extent_start);
     if (it != ownership_ranges_.begin()) {
       auto it_pre = std::prev(it);
-      if (it_pre->second.end_tiles > extent_start &&
-          !it_pre->second.IsOwnedBy(dest, host_depth_encoding_different)) {
-        // Different render target overlapping the range - split the head.
-        ownership_ranges_.emplace(extent_start, it_pre->second);
-        it_pre->second.end_tiles = extent_start;
-        // Let the next loop do the transfer and needed merging and splitting
-        // starting from the added tail.
-        it = std::next(it_pre);
+      if (it_pre->second.end_tiles > extent_start) {
+        if (!it_pre->second.IsOwnedBy(dest, host_depth_encoding_different)) {
+          // Different render target overlapping the range - split the head.
+          ownership_ranges_.emplace(extent_start, it_pre->second);
+          it_pre->second.end_tiles = extent_start;
+          // Let the next loop do the transfer and needed merging and splitting
+          // starting from the added tail.
+          it = std::next(it_pre);
+        } else if (track_stencil_zero) {
+          // Already owned by dest, not visited by the loop below, but the
+          // caller may modify the stencil in it. Applying to the whole range
+          // (also outside the extent) is conservative: only becomes 0 if the
+          // whole range is cleared.
+          it_pre->second.stencil_known_zero =
+              apply_stencil_update(it_pre->first, it_pre->second.end_tiles,
+                                   it_pre->second.stencil_known_zero);
+        }
       }
     }
     while (it != ownership_ranges_.end()) {
@@ -1577,7 +1970,13 @@ void RenderTargetCache::ChangeOwnership(
       }
       if (it->second.IsOwnedBy(dest, host_depth_encoding_different)) {
         // Already owned by the needed render target - no need to transfer
-        // anything.
+        // anything. The caller may still modify the stencil in it (applied to
+        // the whole range, conservatively, as above).
+        if (track_stencil_zero) {
+          it->second.stencil_known_zero =
+              apply_stencil_update(it->first, it->second.end_tiles,
+                                   it->second.stencil_known_zero);
+        }
         ++it;
         continue;
       }
@@ -1588,6 +1987,22 @@ void RenderTargetCache::ChangeOwnership(
         ownership_ranges_.emplace(extent_end, it->second);
         it->second.end_tiles = extent_end;
       }
+      // Clean copy record for the range after claiming it - empty unless
+      // tracking and the contents of dest will be a copy of the previous owner.
+      RenderTargetKey new_clean_copy;
+      uint64_t new_clean_copy_generation = 0;
+      // vulkan_skip_zero_stencil_transfers: whether the stencil of the previous
+      // owner (if it's depth) in the range is known to be 0, and whether dest
+      // will have that stencil after the ownership change (before the caller's
+      // own modification) - only if dest is depth, and its contents will be the
+      // same as the previous owner's (an exact depth to depth copy or the same
+      // render target). Otherwise, the contents of dest in the range, or the
+      // bits interpreted as stencil, are unknown.
+      bool source_stencil_known_zero =
+          track_stencil_zero && it->second.render_target.is_depth &&
+          it->second.stencil_known_zero;
+      bool new_stencil_known_zero =
+          it->second.render_target == dest && source_stencil_known_zero;
       if (transfers_append_out) {
         RenderTargetKey transfer_source = it->second.render_target;
         // Only perform the copying when actually changing the latest owner, not
@@ -1596,11 +2011,69 @@ void RenderTargetCache::ChangeOwnership(
         if (!transfer_source.IsEmpty() && transfer_source != dest) {
           uint32_t transfer_end_tiles =
               std::min(it->second.end_tiles, extent_end);
-          if (!resolve_clear_cutout ||
-              Transfer::GetRangeRectangles(it->first, transfer_end_tiles,
-                                           dest.base_tiles, dest_pitch_tiles,
-                                           dest.msaa_samples, dest_is_64bpp,
-                                           nullptr, resolve_clear_cutout)) {
+          // Skip the transfer if dest still holds an exact copy of the current
+          // owner's data in the range: the range was last handed between the
+          // two of them (with dest's data being copied to the owner, or dest
+          // already holding the owner's data), and neither has been modified
+          // since (write generations unchanged - dest's generation also
+          // changes if it has been deleted and recreated).
+          bool clean_copy_skipped = false;
+          RenderTarget* transfer_source_rt =
+              track_clean_copies ? FindRenderTarget(transfer_source) : nullptr;
+          if (track_clean_copies && it->second.clean_copy == dest) {
+            CleanCopySkipCounts& skip_counts = clean_copy_skip_counts();
+            if (dest_rt && transfer_source_rt &&
+                dest_rt->write_generation() ==
+                    it->second.clean_copy_generation) {
+              if (it->second.owner_generation &&
+                  transfer_source_rt->write_generation() ==
+                      it->second.owner_generation) {
+                clean_copy_skipped = true;
+                ++skip_counts.skipped;
+                skip_counts.skipped_tiles += transfer_end_tiles - it->first;
+              } else {
+                // Only the owner has been modified (or was written right when
+                // it took the range, or its contents were marked unreliable).
+                switch (transfer_source_rt->last_write_kind()) {
+                  case RenderTargetWriteKind::kDepth:
+                    ++skip_counts.blocked_depth;
+                    break;
+                  case RenderTargetWriteKind::kStencil:
+                    ++skip_counts.blocked_stencil;
+                    break;
+                  case RenderTargetWriteKind::kColor:
+                    ++skip_counts.blocked_color;
+                    break;
+                  default:
+                    ++skip_counts.blocked_other;
+                    break;
+                }
+              }
+            } else {
+              // dest has been modified or recreated since.
+              ++skip_counts.blocked_other;
+            }
+          }
+          if (clean_copy_skipped) {
+            // dest keeps its own data, which is identical to the data of the
+            // previous owner, so the previous owner is now a clean copy of
+            // dest. The host depth ownership is updated below when claiming
+            // the range, the same way as when transferring.
+            new_clean_copy = transfer_source;
+            new_clean_copy_generation =
+                transfer_source_rt->write_generation();
+            // dest's contents are identical to the previous owner's.
+            new_stencil_known_zero = source_stencil_known_zero;
+          } else if (!resolve_clear_cutout ||
+                     Transfer::GetRangeRectangles(
+                         it->first, transfer_end_tiles, dest.base_tiles,
+                         dest_pitch_tiles, dest.msaa_samples, dest_is_64bpp,
+                         nullptr, resolve_clear_cutout)) {
+            size_t transfer_count_before = transfers_append_out->size();
+            uint32_t transfer_last_end_tiles_before =
+                transfers_append_out->empty()
+                    ? 0
+                    : transfers_append_out->back().end_tiles;
             RenderTargetKey transfer_host_depth_source =
                 host_depth_encoding_different
                     ? it->second.GetHostDepthRenderTarget(dest.GetDepthFormat())
@@ -1643,9 +2116,41 @@ void RenderTargetCache::ChangeOwnership(
                 }
               }
             }
+            // If the transfer has been added (or the previous one has been
+            // extended to this range), dest will receive a copy of the
+            // previous owner's data.
+            bool transfer_emitted =
+                transfers_append_out->size() != transfer_count_before ||
+                (!transfers_append_out->empty() &&
+                 transfers_append_out->back().end_tiles !=
+                     transfer_last_end_tiles_before);
+            if (transfer_emitted && transfer_source_rt) {
+              new_clean_copy = transfer_source;
+              new_clean_copy_generation =
+                  transfer_source_rt->write_generation();
+            }
+            if (transfer_emitted) {
+              Transfer& emitted_transfer = transfers_append_out->back();
+              if (transfers_append_out->size() != transfer_count_before) {
+                emitted_transfer.source_stencil_known_zero =
+                    source_stencil_known_zero;
+              } else {
+                // Extended - must be known for the whole transfer.
+                emitted_transfer.source_stencil_known_zero =
+                    emitted_transfer.source_stencil_known_zero &&
+                    source_stencil_known_zero;
+              }
+              // An exact depth to depth copy (with only the stencil cleared to 0
+              // instead of copied if known to be 0) - or color to depth, where
+              // source_stencil_known_zero is false.
+              new_stencil_known_zero = source_stencil_known_zero;
+            }
           }
         }
       }
+      // The caller's own modification of the stencil in the claimed range.
+      new_stencil_known_zero = apply_stencil_update(
+          it->first, it->second.end_tiles, new_stencil_known_zero);
 #if XE_PLATFORM_ANDROID
       {
         const vulkan::AndroidHaloExperiment& android_experiment =
@@ -1691,6 +2196,15 @@ void RenderTargetCache::ChangeOwnership(
       if (host_depth_encoding_different) {
         it->second.GetHostDepthRenderTarget(dest.GetDepthFormat()) = dest;
       }
+      // Always false if not tracking (apply_stencil_update returns false).
+      it->second.stencil_known_zero = new_stencil_known_zero;
+      // Empty unless tracking clean copies (new_clean_copy is only set then).
+      it->second.clean_copy = new_clean_copy;
+      it->second.clean_copy_generation = new_clean_copy_generation;
+      it->second.owner_generation =
+          (!new_clean_copy.IsEmpty() && dest_rt && !dest_will_write)
+              ? dest_rt->write_generation()
+              : 0;
       // Check if can merge with the next range after claiming.
       std::map<uint32_t, OwnershipRange>::iterator it_next;
       if (it != ownership_ranges_.end()) {

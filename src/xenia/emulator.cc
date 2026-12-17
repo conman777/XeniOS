@@ -11,6 +11,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <memory>
+
 #include "config.h"
 #include "third_party/fmt/include/fmt/format.h"
 #include "third_party/tabulate/single_include/tabulate/tabulate.hpp"
@@ -428,6 +431,9 @@ X_STATUS Emulator::Setup(
     if (result) {
       return result;
     }
+    xe::gpu::GraphicsSystem::SetGuestFrameObserver(
+        &xe::hid::InputSystem::NotifyGuestFramePresented,
+        &xe::hid::InputSystem::GetActiveReplayFrame);
   }
 
   // Add inputSystem to UI (if imgui is enabled)
@@ -598,26 +604,17 @@ X_STATUS Emulator::MountPath(const std::filesystem::path& path,
 
 Emulator::FileSignatureType Emulator::GetFileSignature(
     const std::filesystem::path& path) {
-  FILE* file = xe::filesystem::OpenFile(path, "rb");
-
-  if (!file) {
+  // Probe one open file. Short reads and storage errors are possible even
+  // when the file was visible to the launcher only a moment ago.
+  std::unique_ptr<FILE, decltype(&std::fclose)> file(
+      xe::filesystem::OpenFile(path, "rb"), &std::fclose);
+  char file_magic[4];
+  if (!file || std::fread(file_magic, sizeof(file_magic), 1, file.get()) != 1) {
     return FileSignatureType::Unknown;
   }
-
-  const uint64_t file_size = std::filesystem::file_size(path);
-  constexpr int64_t header_size = 4;
-
-  if (file_size < header_size) {
-    return FileSignatureType::Unknown;
-  }
-
-  char file_magic[header_size];
-  fread(file_magic, sizeof(file_magic), 1, file);
 
   fourcc_t magic_value =
       make_fourcc(file_magic[0], file_magic[1], file_magic[2], file_magic[3]);
-
-  fclose(file);
 
   switch (magic_value) {
     case xe::cpu::kXEX1Signature:
@@ -644,10 +641,12 @@ Emulator::FileSignatureType Emulator::GetFileSignature(
     return FileSignatureType::EXE;
   }
 
-  file = xe::filesystem::OpenFile(path, "rb");
-  xe::filesystem::Seek(file, -header_size, SEEK_END);
-  fread(file_magic, 1, header_size, file);
-  fclose(file);
+  if (!xe::filesystem::Seek(file.get(), -int64_t(sizeof(file_magic)),
+                            SEEK_END) ||
+      std::fread(file_magic, sizeof(file_magic), 1, file.get()) != 1) {
+    return FileSignatureType::Unknown;
+  }
+  file.reset();
 
   magic_value =
       make_fourcc(file_magic[0], file_magic[1], file_magic[2], file_magic[3]);
@@ -1857,6 +1856,9 @@ bool Emulator::RestoreFromFile(const std::filesystem::path& path,
   }
   processor_->ReleaseSaveStateBoundary();
   kernel_state_->TerminateTitle(true);
+  // Release our reference to the pre-restore main thread before Memory::Restore
+  // replaces guest heaps so its destructor cannot free into restored memory.
+  main_thread_.reset();
   auto lock = global_critical_region::AcquireDirect();
 
   auto restore_failed = [&](const char* subsystem) {
@@ -1910,6 +1912,9 @@ bool Emulator::RestoreFromFile(const std::filesystem::path& path,
 
   lock.unlock();
   Resume();
+  if (input_system_) {
+    input_system_->OnSaveStateRestored();
+  }
   restore_fence_.Signal();
   restoring_ = false;
   XELOGI("Diagnostic restore state: complete");

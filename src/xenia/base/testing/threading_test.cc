@@ -8,6 +8,7 @@
 */
 
 #include <array>
+#include <atomic>
 
 #include "xenia/base/threading.h"
 
@@ -301,6 +302,131 @@ TEST_CASE("HighResolutionTimer") {
         time_points.cbegin(), time_points.cend(),
         [](auto& left, auto& right) { return left.second < right.second; }));
   }
+}
+
+TEST_CASE("Querying an event preserves its signaled state", "[event][state]") {
+  auto manual = Event::CreateManualResetEvent(false);
+  auto automatic = Event::CreateAutoResetEvent(true);
+  REQUIRE(manual);
+  REQUIRE(automatic);
+  CHECK(manual->Query().type == 0);
+  CHECK(automatic->Query().type == 1);
+  CHECK(manual->Query().state == 0);
+  CHECK(automatic->Query().state == 1);
+  CHECK(automatic->Query().state == 1);
+  CHECK(Wait(automatic.get(), false, 0ms) == WaitResult::kSuccess);
+  CHECK(automatic->Query().state == 0);
+  manual->Set();
+  CHECK(Wait(manual.get(), false, 0ms) == WaitResult::kSuccess);
+  CHECK(manual->Query().state == 1);
+  manual->Reset();
+  CHECK(manual->Query().state == 0);
+}
+
+TEST_CASE("Event changes report the previous state", "[event][previous]") {
+  auto event = Event::CreateManualResetEvent(false);
+  REQUIRE(event);
+  CHECK_FALSE(event->Set());
+  CHECK(event->Set());
+  CHECK(event->Reset());
+  CHECK_FALSE(event->Reset());
+  CHECK_FALSE(event->Pulse());
+  CHECK_FALSE(event->Set());
+  CHECK(event->Pulse());
+  CHECK(event->Query().state == 0);
+
+  std::array<std::thread, 8> threads;
+  std::atomic<unsigned> transitions{0};
+  for (auto& thread : threads) {
+    thread = std::thread([&] {
+      if (!event->Set()) {
+        ++transitions;
+      }
+    });
+  }
+  for (auto& thread : threads) {
+    thread.join();
+  }
+  CHECK(transitions.load() == 1);
+}
+
+#if XE_PLATFORM_ANDROID
+TEST_CASE("Repeated handles cannot stall a multiple wait",
+          "[wait][multi_duplicate]") {
+  auto event = Event::CreateAutoResetEvent(true);
+  REQUIRE(event);
+  auto any = WaitAny({event.get(), event.get()}, false, 0ms);
+  CHECK(any.first == WaitResult::kSuccess);
+  CHECK(any.second == 0);
+  CHECK(WaitAll({event.get(), event.get()}, false, 1ms) == WaitResult::kFailed);
+  CHECK(WaitAny({}, false, 0ms).first == WaitResult::kFailed);
+}
+#endif
+
+TEST_CASE("Waiting on multiple handles honors order and never loses a signal",
+          "[wait][multi_signal]") {
+  auto a = Event::CreateAutoResetEvent(true);
+  auto b = Event::CreateAutoResetEvent(true);
+  auto done = Event::CreateAutoResetEvent(false);
+  REQUIRE(a);
+  REQUIRE(b);
+  REQUIRE(done);
+  auto first = WaitAny({b.get(), a.get()}, false, 0ms);
+  CHECK(first.first == WaitResult::kSuccess);
+  CHECK(first.second == 0);
+  // A timed-out wait-all must leave the other event signaled.
+  CHECK(WaitAll({a.get(), b.get()}, false, 1ms) == WaitResult::kTimeout);
+  CHECK(Wait(a.get(), false, 0ms) == WaitResult::kSuccess);
+  std::atomic<bool> ok{true};
+  constexpr size_t kCount = 256;
+  std::thread consumer([&] {
+    for (size_t i = 0; i < kCount; ++i) {
+      auto result = WaitAny({a.get(), b.get()}, false, 1s);
+      if (result.first != WaitResult::kSuccess || result.second != (i & 1)) {
+        ok = false;
+        done->Set();
+        break;
+      }
+      done->Set();
+    }
+  });
+  for (size_t i = 0; i < kCount && ok; ++i) {
+    (i & 1 ? b : a)->Set();
+    if (Wait(done.get(), false, 1s) != WaitResult::kSuccess) {
+      ok = false;
+      break;
+    }
+  }
+  consumer.join();
+  CHECK(ok.load());
+}
+
+TEST_CASE("Multiple overlapping waits wake in either handle order",
+          "[wait][multi_signal]") {
+  auto a = Event::CreateManualResetEvent(false);
+  auto b = Event::CreateManualResetEvent(false);
+  REQUIRE(a);
+  REQUIRE(b);
+  std::atomic<unsigned> ready{0}, finished{0};
+  std::array<std::thread, 6> waiters;
+  for (size_t i = 0; i < waiters.size(); ++i) {
+    waiters[i] = std::thread([&, i] {
+      ++ready;
+      WaitHandle* handles[] = {(i & 1 ? a : b).get(), (i & 1 ? b : a).get()};
+      if (WaitAll(handles, 2, false, 2s) == WaitResult::kSuccess) {
+        ++finished;
+      }
+    });
+  }
+  const bool started = spin_wait_until(std::chrono::steady_clock::now() + 2s,
+                                       [&] { return ready == waiters.size(); });
+  b->Set();
+  a->Set();
+  for (auto& thread : waiters) {
+    thread.join();
+  }
+  CHECK(started);
+  CHECK(finished.load() == waiters.size());
 }
 
 TEST_CASE("Wait on Multiple Handles", "[wait]") {
@@ -872,8 +998,17 @@ TEST_CASE("Wait on Multiple Timers", "[timer]") {
   REQUIRE(timer0->SetOnceAfter(1ms));
   all_result = WaitAll({timer0.get(), timer1.get()}, false, 100ms);
   REQUIRE(all_result == WaitResult::kSuccess);
+#if XE_PLATFORM_ANDROID
+  // This checks the ordering when both timers are signaled. Sleeping for
+  // 2 ms doesn't guarantee the Android timer thread has run. Observe the
+  // callback without consuming the synchronization timer's signal.
+  std::shared_ptr<Event> fired = Event::CreateManualResetEvent(false);
+  REQUIRE(timer0->SetOnceAfter(1ms, [fired] { fired->Set(); }));
+  REQUIRE(Wait(fired.get(), false, 1s) == WaitResult::kSuccess);
+#else
   REQUIRE(timer0->SetOnceAfter(1ms));
   Sleep(2ms);
+#endif
   any_result = WaitAny({timer0.get(), timer1.get()}, false, 100ms);
   REQUIRE(any_result.first == WaitResult::kSuccess);
   REQUIRE(any_result.second == 0);
@@ -1002,66 +1137,219 @@ TEST_CASE("Create and Run Thread", "[thread]") {
   // TODO(bwrsandman): Test setting and getting thread affinity
 }
 
-TEST_CASE("Test Suspending Thread", "[thread]") {
-  std::unique_ptr<Thread> thread;
-  WaitResult result;
+TEST_CASE("A suspended thread can be resumed immediately after creation",
+          "[thread]") {
   Thread::CreationParameters params = {};
-  auto func = [] { Sleep(20ms); };
-
-  // Create initially suspended
   params.create_suspended = true;
-  thread = threading::Thread::Create(params, func);
-  result = threading::Wait(thread.get(), false, 50ms);
-  REQUIRE(result == threading::WaitResult::kTimeout);
-  thread->Resume();
-  result = threading::Wait(thread.get(), false, 50ms);
-  REQUIRE(result == threading::WaitResult::kSuccess);
+  // Exercise the startup handoff without the 50 ms wait in the suspend test.
+  // An early Resume must always observe exactly one pending suspension.
+  for (int i = 0; i < 256; ++i) {
+    std::atomic<int> runs{0};
+    auto thread = Thread::Create(params, [&runs] { ++runs; });
+    REQUIRE(thread);
+    REQUIRE(runs.load() == 0);
+    uint32_t previous = 0;
+    REQUIRE(thread->Resume(&previous));
+    REQUIRE(previous == 1);
+    REQUIRE(Wait(thread.get(), false, 2s) == WaitResult::kSuccess);
+    REQUIRE(runs.load() == 1);
+  }
+}
+
+#if XE_PLATFORM_ANDROID
+TEST_CASE("A joined thread has no schedulable host thread",
+          "[thread][schedule_done]") {
+  auto thread = Thread::Create({}, [] {});
+  REQUIRE(thread);
+  REQUIRE(Wait(thread.get(), false, 2s) == WaitResult::kSuccess);
+  CHECK(thread->priority() == -1);
+  CHECK(thread->affinity_mask() == 0);
+  thread->set_priority(0);
+  thread->set_affinity_mask(1);
+}
+
+TEST_CASE("A joined thread rejects suspension", "[thread][suspend_done]") {
+  auto thread = Thread::Create({}, [] {});
+  REQUIRE(thread);
+  REQUIRE(Wait(thread.get(), false, 2s) == WaitResult::kSuccess);
+  uint32_t count = 9;
+  CHECK_FALSE(thread->Suspend(&count));
+  CHECK(count == 0);
+  CHECK_FALSE(thread->Resume(&count));
+  CHECK(count == 0);
+}
+#endif
+
+TEST_CASE("Test Suspending Thread", "[thread]") {
+  Thread::CreationParameters params = {};
+  // Arrange for a live target even if the creator is preempted. A 20 ms
+  // sleep alone can expire before the first call to Suspend.
+  std::atomic<bool> finish{false};
+  auto func = [&] {
+    spin_wait([&] { return finish.load(); });
+    Sleep(20ms);
+  };
+
+  params.create_suspended = true;
+  finish = true;
+  auto thread = Thread::Create(params, func);
+  REQUIRE(thread);
+  REQUIRE(Wait(thread.get(), false, 50ms) == WaitResult::kTimeout);
+  REQUIRE(thread->Resume());
+  REQUIRE(Wait(thread.get(), false, 2s) == WaitResult::kSuccess);
   params.create_suspended = false;
 
-  // Create and then suspend
-  thread = threading::Thread::Create(params, func);
-  thread->Suspend();
-  result = threading::Wait(thread.get(), false, 50ms);
-  REQUIRE(result == threading::WaitResult::kTimeout);
-  thread->Resume();
-  result = threading::Wait(thread.get(), false, 50ms);
-  REQUIRE(result == threading::WaitResult::kSuccess);
+  finish = false;
+  thread = Thread::Create(params, func);
+  REQUIRE(thread);
+  REQUIRE(thread->Suspend());
+  finish = true;
+  REQUIRE(Wait(thread.get(), false, 50ms) == WaitResult::kTimeout);
+  REQUIRE(thread->Resume());
+  REQUIRE(Wait(thread.get(), false, 2s) == WaitResult::kSuccess);
 
-  // Test recursive suspend
-  thread = threading::Thread::Create(params, func);
-  thread->Suspend();
-  thread->Suspend();
-  result = threading::Wait(thread.get(), false, 50ms);
-  REQUIRE(result == threading::WaitResult::kTimeout);
-  thread->Resume();
-  result = threading::Wait(thread.get(), false, 50ms);
-  REQUIRE(result == threading::WaitResult::kTimeout);
-  thread->Resume();
-  result = threading::Wait(thread.get(), false, 50ms);
-  REQUIRE(result == threading::WaitResult::kSuccess);
+  finish = false;
+  thread = Thread::Create(params, func);
+  REQUIRE(thread);
+  REQUIRE(thread->Suspend());
+  REQUIRE(thread->Suspend());
+  finish = true;
+  REQUIRE(Wait(thread.get(), false, 50ms) == WaitResult::kTimeout);
+  REQUIRE(thread->Resume());
+  REQUIRE(Wait(thread.get(), false, 50ms) == WaitResult::kTimeout);
+  REQUIRE(thread->Resume());
+  REQUIRE(Wait(thread.get(), false, 2s) == WaitResult::kSuccess);
 
-  // Test suspend count
+  finish = false;
   uint32_t suspend_count = 0;
-  thread = threading::Thread::Create(params, func);
-  thread->Suspend(&suspend_count);
+  thread = Thread::Create(params, func);
+  REQUIRE(thread);
+  for (uint32_t i = 0; i < 3; ++i) {
+    REQUIRE(thread->Suspend(&suspend_count));
+    REQUIRE(suspend_count == i);
+  }
+  for (uint32_t i = 3; i > 0; --i) {
+    REQUIRE(thread->Resume(&suspend_count));
+    REQUIRE(suspend_count == i);
+  }
+  REQUIRE(thread->Suspend(&suspend_count));
   REQUIRE(suspend_count == 0);
-  thread->Suspend(&suspend_count);
+  finish = true;
+  REQUIRE(thread->Resume(&suspend_count));
   REQUIRE(suspend_count == 1);
-  thread->Suspend(&suspend_count);
-  REQUIRE(suspend_count == 2);
-  thread->Resume(&suspend_count);
-  REQUIRE(suspend_count == 3);
-  thread->Resume(&suspend_count);
-  REQUIRE(suspend_count == 2);
-  thread->Resume(&suspend_count);
-  REQUIRE(suspend_count == 1);
-  thread->Suspend(&suspend_count);
-  REQUIRE(suspend_count == 0);
-  thread->Resume(&suspend_count);
-  REQUIRE(suspend_count == 1);
-  result = threading::Wait(thread.get(), false, 50ms);
-  REQUIRE(result == threading::WaitResult::kSuccess);
+  REQUIRE(Wait(thread.get(), false, 2s) == WaitResult::kSuccess);
 }
+
+TEST_CASE("Alertable waits dispatch pending callbacks in queue order",
+          "[thread][callback_wait]") {
+  auto gate = Event::CreateManualResetEvent(false);
+  auto ready = Event::CreateManualResetEvent(false);
+  auto first = Event::CreateAutoResetEvent(true);
+  auto second = Event::CreateAutoResetEvent(false);
+  REQUIRE(gate);
+  REQUIRE(ready);
+  REQUIRE(first);
+  REQUIRE(second);
+  unsigned order = 0;
+  bool ran_on_target = false;
+  bool premature = false;
+  WaitResult result = WaitResult::kFailed;
+  SleepResult next = SleepResult::kAlerted;
+  auto thread = Thread::Create({}, [&] {
+    ready->Set();
+    Wait(gate.get(), false, 2s);
+    premature = order != 0;
+    result = WaitAll({first.get(), second.get()}, true, 150ms);
+    next = AlertableSleep(0ms);
+  });
+  REQUIRE(thread);
+  REQUIRE(Wait(ready.get(), false, 2s) == WaitResult::kSuccess);
+  thread->QueueUserCallback([&] {
+    ran_on_target = Thread::GetCurrentThread() == thread.get();
+    order = order * 10 + 1;
+  });
+  thread->QueueUserCallback([&] { order = order * 10 + 2; });
+  gate->Set();
+  REQUIRE(Wait(thread.get(), false, 3s) == WaitResult::kSuccess);
+  CHECK_FALSE(premature);
+  CHECK(ran_on_target);
+  CHECK(order == 12);
+  CHECK(result == WaitResult::kUserCallback);
+  CHECK(next == SleepResult::kSuccess);
+  CHECK(Wait(first.get(), false, 0ms) == WaitResult::kSuccess);
+}
+
+TEST_CASE("A callback wakes an alertable thread without signaling its objects",
+          "[thread][callback_wait]") {
+  for (unsigned mode = 0; mode < 4; ++mode) {
+    CAPTURE(mode);
+    auto ready = Event::CreateManualResetEvent(false);
+    auto a = Event::CreateAutoResetEvent(false);
+    auto b = Event::CreateAutoResetEvent(false);
+    REQUIRE(ready);
+    REQUIRE(a);
+    REQUIRE(b);
+    WaitResult result = WaitResult::kFailed;
+    unsigned calls = 0;
+    auto thread = Thread::Create({}, [&] {
+      ready->Set();
+      switch (mode) {
+        case 0:
+          result = Wait(a.get(), true, 400ms);
+          break;
+        case 1:
+          result = WaitAny({a.get(), b.get()}, true, 400ms).first;
+          break;
+        case 2:
+          result = SignalAndWait(a.get(), b.get(), true, 400ms);
+          break;
+        case 3:
+          if (AlertableSleep(400ms) == SleepResult::kAlerted) {
+            result = WaitResult::kUserCallback;
+          }
+          break;
+      }
+    });
+    REQUIRE(thread);
+    REQUIRE(Wait(ready.get(), false, 2s) == WaitResult::kSuccess);
+    Sleep(10ms);
+    thread->QueueUserCallback([&] { ++calls; });
+    REQUIRE(Wait(thread.get(), false, 2s) == WaitResult::kSuccess);
+    CHECK(calls == 1);
+    CHECK(result == WaitResult::kUserCallback);
+    CHECK(a->Query().state == (mode == 2 ? 1u : 0u));
+    CHECK(b->Query().state == 0);
+  }
+}
+
+#if XE_PLATFORM_ANDROID
+TEST_CASE("Guest APC wakeups follow queue state and cancellation",
+          "[thread][callback_wait]") {
+  auto* self = Thread::GetCurrentThread();
+  auto event = Event::CreateAutoResetEvent(false);
+  REQUIRE(self);
+  REQUIRE(event);
+  self->SetGuestApcPending(true);
+  self->SetGuestApcPending(true);
+  CHECK(Wait(event.get(), false, 0ms) == WaitResult::kTimeout);
+  CHECK(Wait(event.get(), true, 0ms) == WaitResult::kUserCallback);
+  CHECK(AlertableSleep(0ms) == SleepResult::kAlerted);
+  self->SetGuestApcPending(false);
+  CHECK(AlertableSleep(0ms) == SleepResult::kSuccess);
+  self->SetGuestApcPending(true);
+  self->SetGuestApcPending(false);
+  CHECK(Wait(event.get(), true, 0ms) == WaitResult::kTimeout);
+
+  unsigned nested = 0;
+  self->QueueUserCallback([&] {
+    ++nested;
+    self->QueueUserCallback([&] { ++nested; });
+  });
+  CHECK(Wait(event.get(), true, 0ms) == WaitResult::kUserCallback);
+  CHECK(nested == 2);
+  CHECK(Wait(event.get(), true, 0ms) == WaitResult::kTimeout);
+}
+#endif
 
 TEST_CASE("Test Thread QueueUserCallback", "[thread]") {
   std::unique_ptr<Thread> thread;
